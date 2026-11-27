@@ -242,10 +242,13 @@ fn test_exclusive_staging_concurrent_no_clobber_and_inode_verified_crash_recover
     )
     .unwrap();
     assert!(matches!(out_d, FinalizeOutcome::FinalizedDurabilityUncertain { .. }));
-    // Replace decoy.bin with a freshly created different inode containing identical bytes.
+    // Replace decoy.bin with a freshly created file holding a strictly distinct inode/FileIndex:
+    // create `decoy.new` WHILE `decoy.bin` still exists so ext4/NTFS cannot reuse the freed inode!
     let decoy_path = root.root_path().join("decoy.bin");
+    let decoy_new = root.root_path().join("decoy.new");
+    std::fs::write(&decoy_new, payload).unwrap();
     std::fs::remove_file(&decoy_path).unwrap();
-    std::fs::write(&decoy_path, payload).unwrap();
+    std::fs::rename(&decoy_new, &decoy_path).unwrap();
     assert!(
         recover_post_finalization_crash(&root, tid_decoy).is_err(),
         "unrelated decoy file with identical content MUST fail FileIdentity verification"
