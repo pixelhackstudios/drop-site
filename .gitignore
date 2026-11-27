@@ -1,0 +1,28 @@
+# Rust build artifacts
+/target/
+/spikes/target/
+**/*.rs.bk
+*.pdb
+*.profraw
+*.profdata
+
+# Python / scripts
+__pycache__/
+*.py[cod]
+
+# Local harness output & logs
+.harness/evidence.jsonl
+*.log
+
+# Local environment / secrets
+.env
+.env.*
+
+# Editor & OS files
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

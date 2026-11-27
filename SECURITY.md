@@ -1,0 +1,47 @@
+# DropSite — Security Architecture & Policy
+
+## 1. Confidentiality Boundaries
+
+DropSite explicitly separates three distinct security layers and documents them transparently in UI and docs:
+
+| Scope | Mechanism | Confidentiality Guarantee |
+| :--- | :--- | :--- |
+| **Network Transport (M1+)** | Authenticated QUIC / TLS 1.3 + `IdentityHandshake` proof-of-possession | End-to-end encrypted and authenticated between the two connected endpoints (including over any future relay). |
+| **Direct P2P Transfers (M1+)** | Authenticated QUIC + pair-first trust + per-transfer consent + BLAKE3 verified streaming | End-to-end between sender and receiver; receiver rejects tampered chunks immediately. |
+| **Community Servers (M2–M3)** | Transport encryption + server-side `dropsite-authz` + local moderation | **Not E2EE.** Community servers read room messages, boards, and shared libraries to persist, search, and moderate them. |
+| **Private Messages (M4+)** | Dedicated vetted E2EE protocol (deferred; candidates: OpenMLS, Signal-style) | End-to-end encrypted across offline delivery servers. Custom E2EE crypto is strictly prohibited. |
+
+## 2. Cryptographic Primitives (Proposed for M1)
+
+Use established, audited cryptographic primitives only:
+- **Signatures / Identity (`UserId`, `DeviceId`):** Ed25519 (`ed25519-dalek` / standard library-backed crates). Keys are algorithm-tagged in wire encodings to support future algorithm agility.
+- **Transport Encryption & Session Binding:** QUIC + TLS 1.3, using RFC 5705 `export_keying_material` for session binding. Replayable 0-RTT application data is forbidden for pairing, trust mutations, and transfer authorization.
+- **Hashing & Verified Streaming:** BLAKE3 (`blake3` / `bao-tree` pending Phase 0 Spike A evaluation).
+- **Local Keystore Encryption (Fallback):** Argon2id KDF + authenticated encryption (ChaCha20-Poly1305 / AES-256-GCM).
+- **Randomness:** OS CSPRNG (`getrandom` / `OsRng`) exclusively.
+
+## 3. Identity Semantics & Secret Storage
+
+- A `UserId` proves control of a cryptographic root key, **not** the real-world identity of a human being.
+- `DeviceId` private keys are generated per device and never leave the device.
+- **OS Secret Storage:**
+  - Linux: Secret Service / D-Bus keyring (evaluated in Phase 0).
+  - macOS: Keychain (unverified on Linux host; requires macOS hardware verification).
+  - Windows: Credential Manager / DPAPI (unverified on Linux host; requires Windows hardware verification).
+- **Unavailable Keyring Policy:** If no OS keyring is available (e.g., headless Linux), DropSite must never silently write unencrypted keys to disk. Require either a passphrase-encrypted local keystore or an explicit ephemeral/test mode.
+
+## 4. `unsafe` Rust Policy
+
+- `#![forbid(unsafe_code)]` is mandatory in `dropsite-identity`, `dropsite-protocol`, and `dropsite-core`.
+- Any `unsafe` required for OS filesystem primitives (e.g., `renameat2`, `renameatx_np`, Windows handle-based rename/reparse checks) must live in tiny, isolated, heavily documented platform wrapper modules inside `dropsite-transfers` with dedicated safety tests.
+
+## 5. Diagnostic Logging & Privacy Redaction
+
+- All runtime diagnostics use structured Rust `tracing` events with bounded log rotation.
+- **Strictly Prohibited in Logs:** Private keys, seed phrases, TLS exporter material, pairing SAS codes, raw file contents, and full sensitive user paths unless explicitly sanitized/redacted under a documented diagnostic contract.
+- Wrap secret types in zeroizing, non-`Debug` (redacted `Debug`) newtypes so accidental `{:?}` logging cannot leak secrets.
+
+## 6. Dependency & Vulnerability Governance
+
+- `deny.toml` restricts transitive dependencies to commercially compatible permissive licenses and denies yanked crates or unreviewed advisories.
+- New cryptographic or networking dependencies require explicit justification in the relevant ADR.
