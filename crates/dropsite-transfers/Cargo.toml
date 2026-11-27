@@ -7,16 +7,24 @@ publish.workspace = true
 
 [dependencies]
 bao-tree.workspace = true
+blake3.workspace = true
 bytes.workspace = true
+cap-std.workspace = true
+ciborium.workspace = true
 dropsite-identity = { path = "../dropsite-identity" }
 dropsite-protocol = { path = "../dropsite-protocol" }
+iroh-io.workspace = true
+serde.workspace = true
+serde_bytes.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
-
-[dev-dependencies]
-tempfile.workspace = true

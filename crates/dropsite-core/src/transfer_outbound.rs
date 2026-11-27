@@ -12,6 +12,7 @@ use tokio::sync::watch;
 
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::transfer_inbound_active::{finalize_transfer_record, send_protocol_error};
+use crate::transfer_io::classify_control_read_error;
 use crate::transfer_outbound_active::{run_post_accept_sender, send_cancel};
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{TransferState, TransferView, WireTransferKey};
@@ -197,14 +198,17 @@ pub(crate) async fn run_outbound_transfer(
                                     TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
                                 }
                                 Ok(()) => {
-                                    let sp = source_path.clone();
-                                    let verify = pinned.verify_unchanged(&sp);
+                                    let pinned_arc = Arc::new(pinned);
+                                    let verify = pinned_arc.verify_unchanged(&source_path);
                                     if let Err(e) = verify {
                                         send_cancel(&mut send, transfer_id, TransferCancelReason::SourceMutated, setup_timeout).await;
                                         TransferState::Cancelled { reason: format!("SourceMutated: {e}") }
                                     } else {
                                         run_post_accept_sender(
                                             &shared,
+                                            &conn,
+                                            &source_path,
+                                            pinned_arc,
                                             &mut fsm,
                                             &mut view,
                                             transfer_id,
@@ -245,7 +249,7 @@ pub(crate) async fn run_outbound_transfer(
                         }
                     }
                 }
-                Err(e) => TransferState::Failed { reason: e.to_string() },
+                Err(e) => classify_control_read_error(e, &mut send, transfer_id, setup_timeout, "offer-reply").await,
             }
         }
     };

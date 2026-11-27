@@ -10,17 +10,20 @@ use dropsite_protocol::{
 use dropsite_transfers::{PendingOfferPermit, StreamAdmissionPermit, same_filesystem};
 use dropsite_transport::{IrohRecvStream, IrohSendStream};
 
-use crate::CoreError;
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::state::CoreEvent;
+use crate::transfer_io::{ControlWriteAbort, write_control_cancellable};
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{
     TransferState, TransferView, WireTransferKey, record_terminal_transfer,
 };
+use crate::transfer_stream_recv::run_receiver_streaming;
 use crate::wire::{read_cbor_frame_with_timeout, write_cbor_frame_with_timeout};
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_post_consent_receiver(
     shared: &Arc<RuntimeShared>,
+    wire_key: WireTransferKey,
     fsm: &mut ReceiverTransferFsm,
     view: &mut TransferView,
     pending_permit: PendingOfferPermit,
@@ -32,16 +35,16 @@ pub(crate) async fn run_post_consent_receiver(
     let tid = TransferId::from_hex(&view.transfer_id_hex).expect("internal transfer_id hex valid");
     let peer_id = view.peer_device_id;
 
-    // P1-02: Query live free space off async workers (never holding registry lock across I/O)
-    // and atomically reserve staging space against aggregate reservations + free-space floor.
+    // P1-02: Query live free space off async workers and atomically reserve staging space.
     let Some(receive_dir) = shared.config.receive_dir.clone() else {
         send_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
         return TransferState::Rejected { reason: "InsufficientStorage".into() };
     };
     let fs = shared.free_space.clone();
+    let dir_for_space = receive_dir.clone();
     let avail_and_shared = tokio::task::spawn_blocking(move || {
-        let avail = fs.available_bytes(&receive_dir)?;
-        let shared_fs = same_filesystem(&receive_dir, &std::env::temp_dir());
+        let avail = fs.available_bytes(&dir_for_space)?;
+        let shared_fs = same_filesystem(&dir_for_space, &std::env::temp_dir());
         Ok::<(u64, bool), dropsite_transfers::TransferError>((avail, shared_fs))
     })
     .await;
@@ -86,23 +89,13 @@ pub(crate) async fn run_post_consent_receiver(
         return TransferState::Failed { reason: "invalid accept state".into() };
     };
     let accept_msg = TransferMessage::Accept(accept);
-    tokio::select! {
-        biased;
-        Ok(()) = cancel_rx.changed() => {
-            let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
-            send_transfer_cancel(send, tid, reason, setup_timeout).await;
-            return TransferState::Cancelled { reason: format!("{reason:?}") };
-        }
-        res = write_cbor_frame_with_timeout(
-            send,
-            &accept_msg,
-            MAX_CONTROL_FRAME_BYTES,
-            setup_timeout,
-        ) => {
-            if let Err(e) = res {
-                return TransferState::Failed { reason: format!("send TransferAccept failed: {e}") };
+    if let Err(abort) = write_control_cancellable(send, &accept_msg, setup_timeout, cancel_rx).await {
+        return match abort {
+            ControlWriteAbort::Cancelled(r) => TransferState::Cancelled { reason: format!("{r:?}") },
+            ControlWriteAbort::Error(e) => {
+                TransferState::Failed { reason: format!("send TransferAccept failed: {e}") }
             }
-        }
+        };
     }
     drop(pending_permit);
 
@@ -119,61 +112,18 @@ pub(crate) async fn run_post_consent_receiver(
         state: TransferState::Preparing,
     });
 
-    // Slice 1 gate: validate every peer control frame through `fsm` (P1-04).
-    tokio::select! {
-        biased;
-        Ok(()) = cancel_rx.changed() => {
-            let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
-            send_transfer_cancel(send, tid, reason, setup_timeout).await;
-            TransferState::Cancelled { reason: format!("{reason:?}") }
-        }
-        msg = read_cbor_frame_with_timeout::<TransferMessage>(
-            recv,
-            MAX_CONTROL_FRAME_BYTES,
-            shared.config.transfer_idle_timeout,
-        ) => {
-            match msg {
-                Ok(m) => validate_post_consent_peer_msg(fsm, &m, send, tid, setup_timeout).await,
-                Err(CoreError::TimedOut(_)) => TransferState::Failed { reason: "transfer idle timeout".into() },
-                Err(e) => TransferState::Cancelled { reason: format!("peer closed: {e}") },
-            }
-        }
-    }
-}
-
-async fn validate_post_consent_peer_msg(
-    fsm: &mut ReceiverTransferFsm,
-    msg: &TransferMessage,
-    send: &mut IrohSendStream,
-    tid: TransferId,
-    timeout: Duration,
-) -> TransferState {
-    if let Err(e) = msg.validate_bounds() {
-        send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "bounds violation", timeout).await;
-        return TransferState::Failed {
-            reason: format!("ProtocolViolation: {e}"),
-        };
-    }
-    match msg {
-        TransferMessage::Cancel(c) => match fsm.on_remote_cancel(c) {
-            Ok(()) => TransferState::Cancelled { reason: format!("{:?}", c.reason) },
-            Err(e) => {
-                send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid cancel frame", timeout).await;
-                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
-            }
-        },
-        TransferMessage::Error(err) => match fsm.on_remote_error(err) {
-            Ok(()) => TransferState::Failed { reason: format!("{:?}: {}", err.code, err.detail) },
-            Err(e) => {
-                send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid error frame", timeout).await;
-                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
-            }
-        },
-        _ => {
-            send_protocol_error(send, Some(tid), ErrorCode::InvalidStateTransition, "unexpected frame in Preparing", timeout).await;
-            TransferState::Failed { reason: "ProtocolViolation: unexpected frame in Preparing".into() }
-        }
-    }
+    run_receiver_streaming(
+        shared,
+        receive_dir,
+        wire_key,
+        fsm,
+        view,
+        tid,
+        send,
+        recv,
+        cancel_rx,
+    )
+    .await
 }
 
 /// Handle an inbound unidirectional `STREAM_KIND_TRANSFER_DATA` (`0x05`) stream.

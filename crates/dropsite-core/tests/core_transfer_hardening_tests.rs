@@ -179,7 +179,7 @@ async fn test_unsolicited_data_stream_rejected_and_terminal_history_gap_detected
     let core_no_cap = start_core_with_config(
         LocalIdentity::generate("no-cap").unwrap(),
         Arc::new(FileTrustStore::ephemeral()),
-        CoreConfig { transport: loopback_cfg(), ..CoreConfig::default() },
+        CoreConfig { transport: loopback_cfg(), advertise_single_file_transfer: false, ..CoreConfig::default() },
     )
     .await
     .unwrap();

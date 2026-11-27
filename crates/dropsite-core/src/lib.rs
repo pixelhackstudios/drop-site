@@ -14,10 +14,14 @@ mod session;
 pub mod state;
 mod transfer_inbound;
 mod transfer_inbound_active;
+mod transfer_io;
 mod transfer_outbound;
 mod transfer_outbound_active;
 mod transfer_registry;
 pub mod transfer_state;
+mod transfer_stream_recv;
+mod transfer_stream_recv_fin;
+mod transfer_stream_send;
 pub mod wire;
 
 use thiserror::Error;
@@ -27,7 +31,7 @@ pub use dropsite_identity::{
     TrustStore, TrustedDeviceRecord, UserId,
 };
 pub use dropsite_transfers::{
-    BudgetSnapshot, FreeSpaceProvider, MockFreeSpaceProvider, OsFreeSpaceProvider,
+    BudgetSnapshot, FreeSpaceProvider, MockFreeSpaceProvider, OsFreeSpaceProvider, RecoveryOutcome,
     TransferBudgetConfig, TransferError,
 };
 pub use dropsite_transport::{InterfacePolicy, LanTransportConfig};

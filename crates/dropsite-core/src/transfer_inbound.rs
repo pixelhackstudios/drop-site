@@ -18,6 +18,7 @@ use crate::transfer_inbound_active::{
     finalize_transfer_record, run_post_consent_receiver, send_protocol_error, send_reject,
     send_transfer_cancel,
 };
+use crate::transfer_io::classify_control_read_error;
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{TransferDirection, TransferState, TransferView, WireTransferKey};
 use crate::wire::{
@@ -196,6 +197,7 @@ pub(crate) async fn handle_inbound_transfer_control(
                 Ok(true) => {
                     run_post_consent_receiver(
                         &shared,
+                        wire_key,
                         &mut fsm,
                         &mut view,
                         pending_permit,
@@ -224,7 +226,7 @@ pub(crate) async fn handle_inbound_transfer_control(
         remote = read_cbor_frame::<TransferMessage>(&mut recv, MAX_CONTROL_FRAME_BYTES) => {
             match remote {
                 Ok(m) => validate_consent_peer_msg(&mut fsm, &m, &mut send, validated.transfer_id, setup_timeout).await,
-                Err(e) => TransferState::Cancelled { reason: format!("peer closed during consent: {e}") },
+                Err(e) => classify_control_read_error(e, &mut send, validated.transfer_id, setup_timeout, "consent").await,
             }
         }
         () = &mut consent_deadline => {

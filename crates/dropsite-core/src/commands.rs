@@ -161,6 +161,13 @@ pub(crate) async fn handle_command(
             }
         }
         CoreCommand::SendFile { ticket, source_path } => {
+            if !shared.config.advertise_single_file_transfer {
+                return CommandResult {
+                    command_id: id,
+                    accepted: false,
+                    message: "single-file transfer capability is disabled in CoreConfig".into(),
+                };
+            }
             let t = match ConnectionTicket::decode_string(&ticket) {
                 Ok(t) => t,
                 Err(e) => {

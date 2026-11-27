@@ -2,11 +2,13 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use serde::{Deserialize, Serialize};
+
 use crate::TransferError;
 
 /// Kernel file identity preserved across atomic rename and used to detect path replacement
 /// (`INV-FS-05`) and verify finalized target identity on crash recovery (`INV-FS-04`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FileIdentity {
     Unix {
         dev: u64,
@@ -130,7 +132,7 @@ pub fn check_space_budget(
     Ok(())
 }
 
-/// Returns `true` if `path_a` and `path_b` reside on the same filesystem (or conservatively
+/// Returns `true` if `path_a` and `path_b` reside on the same filesystem/volume (or conservatively
 /// `true` if either filesystem cannot be distinguished, so aggregate disk budgets never undercount).
 pub fn same_filesystem(path_a: &Path, path_b: &Path) -> bool {
     #[cfg(unix)]
@@ -141,11 +143,35 @@ pub fn same_filesystem(path_a: &Path, path_b: &Path) -> bool {
             _ => true,
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        match (windows_volume_root(path_a), windows_volume_root(path_b)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+            _ => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (path_a, path_b);
         true
     }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+fn windows_volume_root(path: &Path) -> Option<String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut out = vec![0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `out` is a valid writable buffer of `out.len()` u16s.
+    let ok = unsafe { GetVolumePathNameW(wide.as_ptr(), out.as_mut_ptr(), out.len() as u32) };
+    if ok == 0 {
+        return None;
+    }
+    let len = out.iter().position(|&c| c == 0).unwrap_or(out.len());
+    Some(String::from_utf16_lossy(&out[..len]))
 }
 
 /// Transport-independent outgoing byte stream abstraction implemented by `dropsite-core`

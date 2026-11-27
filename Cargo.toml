@@ -29,10 +29,12 @@ ciborium = "0.2"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
 iroh = "1.5"
+iroh-io = "0.6"
 iroh-mdns-address-lookup = "0.6"
+libc = "0.2"
 n0-future = "0.1"
 rand = "0.8"
-rustix = { version = "1", features = ["fs"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 subtle = "2.6"

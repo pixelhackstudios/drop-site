@@ -1,0 +1,150 @@
+use std::fs::{File, OpenOptions};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::Path;
+
+use cap_std::fs::Dir;
+use windows_sys::Win32::Foundation::{
+    ERROR_ALREADY_EXISTS, ERROR_INVALID_FUNCTION, ERROR_NOT_SUPPORTED, HANDLE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_RENAME_INFO, FILE_RENAME_INFO_0, FileRenameInfoEx, FlushFileBuffers,
+    GetFileInformationByHandle, SYNCHRONIZE, SetFileInformationByHandle,
+};
+
+use crate::platform::RenameOutcome;
+use crate::{FileIdentity, FreeSpaceProvider, OsFreeSpaceProvider, TransferError};
+
+/// Windows handle-based staging verification, durable flush, and atomic no-clobber rename
+/// (`SetFileInformationByHandle(FileRenameInfoEx)` with `RootDirectory = root_dir` and
+/// `Flags = 0` / `ReplaceIfExists = false`). Isolated `#[allow(unsafe_code)]` per `SECURITY.md` §4.
+pub(crate) fn verify_staging_dir_security(dir: &Dir) -> Result<(), TransferError> {
+    let meta = dir
+        .dir_metadata()
+        .map_err(|e| TransferError::Io(format!("staging dir metadata failed: {e}")))?;
+    if !meta.is_dir() {
+        return Err(TransferError::Io("staging entry is not a directory".into()));
+    }
+    Ok(())
+}
+
+pub(crate) fn sync_dir_handle(_dir: &Dir) -> Result<(), TransferError> {
+    // On Windows/NTFS, `FlushFileBuffers` on a non-WRITE_DATA directory handle returns
+    // `ERROR_ACCESS_DENIED`; file data is flushed via `FlushFileBuffers` prior to rename and
+    // NTFS metadata transactions are journaled by the filesystem.
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn sync_file_durable(file: &File) -> Result<(), TransferError> {
+    // SAFETY: `file.as_raw_handle()` is a live Win32 file handle opened for write.
+    let ok = unsafe { FlushFileBuffers(file.as_raw_handle() as HANDLE) };
+    if ok == 0 {
+        return Err(TransferError::Io(format!(
+            "FlushFileBuffers failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn file_identity_from_handle(file: &File) -> Result<FileIdentity, TransferError> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file.as_raw_handle()` is a live Win32 handle and `info` is valid writable memory.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+    if ok == 0 {
+        return Err(TransferError::Io(format!(
+            "GetFileInformationByHandle failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok(FileIdentity::Windows {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index_high: info.nFileIndexHigh,
+        file_index_low: info.nFileIndexLow,
+    })
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn atomic_rename_noreplace(
+    root_dir: &Dir,
+    root_path: &Path,
+    src_rel: &str,
+    dst_rel: &str,
+    expected_id: FileIdentity,
+) -> Result<RenameOutcome, TransferError> {
+    let src_path = root_path.join(src_rel);
+    let src_file = OpenOptions::new()
+        .access_mode(DELETE | SYNCHRONIZE)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&src_path)
+        .map_err(|e| TransferError::Io(format!("open staged file for rename failed: {e}")))?;
+
+    let meta = src_file
+        .metadata()
+        .map_err(|e| TransferError::Io(format!("staged file metadata failed: {e}")))?;
+    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !meta.is_file() {
+        return Err(TransferError::Io("staged file became a reparse point or non-regular file".into()));
+    }
+    let actual_id = file_identity_from_handle(&src_file)?;
+    if actual_id != expected_id {
+        return Err(TransferError::Io(
+            "staged file identity changed before atomic rename; refusing finalize".into(),
+        ));
+    }
+
+    let wide_dst: Vec<u16> = std::ffi::OsStr::new(dst_rel).encode_wide().collect();
+    let name_bytes = wide_dst
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| TransferError::InvalidFileName("destination filename too long".into()))?;
+
+    let header_size = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let total_size = header_size + (wide_dst.len() + 1) * 2;
+    let align = std::mem::align_of::<FILE_RENAME_INFO>();
+    let padded_words = total_size.div_ceil(align) * (align / std::mem::size_of::<u64>().min(align));
+    let mut backing = vec![0u64; padded_words.max(8)];
+
+    // SAFETY: `backing` is properly aligned (>= align_of::<FILE_RENAME_INFO>()) and has length
+    // >= `total_size` bytes. We populate `FILE_RENAME_INFO` with `Flags = 0` (no-clobber,
+    // `ReplaceIfExists = false`) and `RootDirectory = root_dir.as_raw_handle()`.
+    let ok = unsafe {
+        let info_ptr = backing.as_mut_ptr() as *mut FILE_RENAME_INFO;
+        (*info_ptr).Anonymous = FILE_RENAME_INFO_0 { Flags: 0 };
+        (*info_ptr).RootDirectory = root_dir.as_raw_handle() as HANDLE;
+        (*info_ptr).FileNameLength = name_bytes;
+        let dst_name_ptr = std::ptr::addr_of_mut!((*info_ptr).FileName) as *mut u16;
+        std::ptr::copy_nonoverlapping(wide_dst.as_ptr(), dst_name_ptr, wide_dst.len());
+        *dst_name_ptr.add(wide_dst.len()) = 0;
+
+        SetFileInformationByHandle(
+            src_file.as_raw_handle() as HANDLE,
+            FileRenameInfoEx,
+            info_ptr as *const core::ffi::c_void,
+            total_size as u32,
+        )
+    };
+    if ok != 0 {
+        return Ok(RenameOutcome::Renamed);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error().map(|c| c as u32) {
+        Some(ERROR_ALREADY_EXISTS) => Ok(RenameOutcome::AlreadyExists),
+        Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED) => Err(
+            TransferError::UnsupportedPlatform(
+                "Windows filesystem does not support FileRenameInfoEx no-clobber; refusing clobbering fallback".into(),
+            ),
+        ),
+        _ => Err(TransferError::Io(format!(
+            "SetFileInformationByHandle(FileRenameInfoEx) failed: {err}"
+        ))),
+    }
+}
+
+pub(crate) fn available_bytes_for_dir(_dir: &Dir, path: &Path) -> Result<u64, TransferError> {
+    OsFreeSpaceProvider.available_bytes(path)
+}

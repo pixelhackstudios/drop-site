@@ -168,6 +168,15 @@ impl TransferRegistry {
         count
     }
 
+    pub fn register_data_rendezvous(
+        &mut self,
+        wire_key: WireTransferKey,
+    ) -> oneshot::Receiver<IrohRecvStream> {
+        let (tx, rx) = oneshot::channel();
+        self.data_rendezvous.insert(wire_key, tx);
+        rx
+    }
+
     pub fn take_data_rendezvous(
         &mut self,
         wire_key: &WireTransferKey,

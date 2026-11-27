@@ -110,19 +110,24 @@ async fn test_p1_05_and_p2_early_cancel_dispatcher_responsiveness_and_default_ga
     let f = src_dir.path().join("big.txt");
     std::fs::write(&f, b"payload").unwrap();
 
-    // P2: Default CoreConfig (advertise_single_file_transfer=false) rejects inbound 0x04 with UnsupportedCapability.
+    // P2: Disabled capability (advertise_single_file_transfer=false) rejects BOTH inbound 0x04 and local SendFile!
     let id_a = LocalIdentity::generate("alice").unwrap();
     let id_b = LocalIdentity::generate("bob-default").unwrap();
     let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
-    let core_default = start_core_with_config(
+    let core_disabled = start_core_with_config(
         id_b,
         trust_b,
-        CoreConfig { transport: loopback_cfg(), ..CoreConfig::default() },
+        CoreConfig { transport: loopback_cfg(), advertise_single_file_transfer: false, ..CoreConfig::default() },
     )
     .await
     .unwrap();
-    let def_ticket = ConnectionTicket::decode_string(&core_default.snapshot().connection_ticket).unwrap();
+    let def_ticket_str = core_disabled.snapshot().connection_ticket;
+    let local_send_disabled = core_disabled
+        .send(1, CoreCommand::SendFile { ticket: def_ticket_str.clone(), source_path: f.clone() })
+        .await;
+    assert!(!local_send_disabled.accepted, "local SendFile must be rejected when capability is disabled");
+    let def_ticket = ConnectionTicket::decode_string(&def_ticket_str).unwrap();
     let ep_a = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn_a = ep_a.connect_ticket(&def_ticket).await.unwrap();
     run_identity_handshake_with_caps(&conn_a, ep_a.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
@@ -131,10 +136,10 @@ async fn test_p1_05_and_p2_early_cancel_dispatcher_responsiveness_and_default_ga
     let rep_def: TransferMessage = read_cbor_frame(&mut r_def, MAX_CONTROL_FRAME_BYTES).await.unwrap();
     assert!(
         matches!(rep_def, TransferMessage::Error(ref e) if e.code == ErrorCode::UnsupportedCapability),
-        "default config must reject inbound 0x04 with UnsupportedCapability, got {rep_def:?}"
+        "disabled capability must reject inbound 0x04 with UnsupportedCapability, got {rep_def:?}"
     );
     ep_a.close().await;
-    core_default.shutdown().await;
+    core_disabled.shutdown().await;
 
     // P1-05 + P2: Early outbound cancel during stalled handshake + non-blocking PingTrustedPeer.
     let stalled_ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();

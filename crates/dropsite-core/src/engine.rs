@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use dropsite_identity::{LocalIdentity, TrustStore};
 use dropsite_transfers::{
-    BudgetSnapshot, FreeSpaceProvider, OsFreeSpaceProvider, ResourceBudgetManager,
-    TransferBudgetConfig,
+    BudgetSnapshot, FreeSpaceProvider, OsFreeSpaceProvider, RecoveryOutcome,
+    ResourceBudgetManager, TransferBudgetConfig,
 };
 use dropsite_transport::{DiscoveryEvent, IrohEndpoint, LanTransportConfig};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
@@ -25,6 +25,7 @@ pub const DEFAULT_STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_TRANSFER_OFFER_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_TRANSFER_CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_FINALIZE_ACK_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct CoreConfig {
@@ -36,11 +37,11 @@ pub struct CoreConfig {
     pub transfer_offer_timeout: Duration,
     pub transfer_consent_timeout: Duration,
     pub transfer_idle_timeout: Duration,
+    pub finalize_ack_timeout: Duration,
     pub receive_dir: Option<PathBuf>,
     pub transfer_budgets: TransferBudgetConfig,
     pub free_space: Option<Arc<dyn FreeSpaceProvider>>,
-    /// Advertise `Capability::SingleFileTransferV1` in `IdentityHello`.
-    /// Defaults to `false` in Slice 1 until Slice 2 full streaming is wired.
+    /// Advertise `Capability::SingleFileTransferV1` in `IdentityHello` and enable M1.2 transfers.
     pub advertise_single_file_transfer: bool,
 }
 
@@ -70,10 +71,11 @@ impl Default for CoreConfig {
             transfer_offer_timeout: DEFAULT_TRANSFER_OFFER_TIMEOUT,
             transfer_consent_timeout: DEFAULT_TRANSFER_CONSENT_TIMEOUT,
             transfer_idle_timeout: DEFAULT_TRANSFER_IDLE_TIMEOUT,
+            finalize_ack_timeout: DEFAULT_FINALIZE_ACK_TIMEOUT,
             receive_dir: None,
             transfer_budgets: TransferBudgetConfig::default(),
             free_space: None,
-            advertise_single_file_transfer: false,
+            advertise_single_file_transfer: true,
         }
     }
 }
@@ -115,25 +117,20 @@ impl CoreHandle {
         self.shared.rate_limiter.lock().await.active_count()
     }
 
-    /// Live aggregate resource budget counters (`INV-PERF-03`).
     pub fn budget_snapshot(&self) -> BudgetSnapshot {
         self.shared.budgets.snapshot()
+    }
+
+    pub async fn recover_receive_dir(&self) -> Result<Vec<(String, RecoveryOutcome)>, CoreError> {
+        crate::transfer_io::run_startup_recovery(self.shared.config.receive_dir.clone()).await
     }
 
     pub async fn send(&self, command_id: u64, cmd: CoreCommand) -> CommandResult {
         let (tx, rx) = oneshot::channel();
         if self.cmd_tx.send((command_id, cmd, tx)).await.is_err() {
-            return CommandResult {
-                command_id,
-                accepted: false,
-                message: "core runtime shut down".into(),
-            };
+            return CommandResult { command_id, accepted: false, message: "core runtime shut down".into() };
         }
-        rx.await.unwrap_or(CommandResult {
-            command_id,
-            accepted: false,
-            message: "core command channel dropped".into(),
-        })
+        rx.await.unwrap_or(CommandResult { command_id, accepted: false, message: "core command channel dropped".into() })
     }
 
     pub async fn shutdown(&self) {
@@ -164,6 +161,11 @@ pub async fn start_core_with_config(
     config: CoreConfig,
 ) -> Result<CoreHandle, CoreError> {
     let endpoint = IrohEndpoint::bind(config.transport.clone()).await?;
+    if let Ok(recovered) = crate::transfer_io::run_startup_recovery(config.receive_dir.clone()).await
+        && !recovered.is_empty()
+    {
+        tracing::info!(count = recovered.len(), "recovered post-finalization transfers on startup");
+    }
     let ticket_str = endpoint.connection_ticket()?.encode_string()?;
     let trusted_devices = trust.list_trusted()?;
     let initial = CoreSnapshot {
@@ -266,12 +268,9 @@ pub async fn start_core_with_config(
     tokio::spawn(async move {
         while let Some((id, cmd, reply)) = cmd_rx.recv().await {
             let is_shutdown = matches!(cmd, CoreCommand::Shutdown);
-            // P2: Never block unrelated consent/cancel/revoke commands on network-bound ping I/O.
-            if matches!(cmd, CoreCommand::PingTrustedPeer { .. }) {
+            if matches!(cmd, CoreCommand::PingTrustedPeer { .. } | CoreCommand::SendFile { .. }) {
                 let s = cmd_shared.clone();
-                tokio::spawn(async move {
-                    let _ = reply.send(handle_command(s, id, cmd).await);
-                });
+                tokio::spawn(async move { let _ = reply.send(handle_command(s, id, cmd).await); });
                 continue;
             }
             let _ = reply.send(handle_command(cmd_shared.clone(), id, cmd).await);

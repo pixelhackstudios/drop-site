@@ -1,0 +1,295 @@
+use std::io::{Seek, SeekFrom, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+
+use dropsite_transfers::{
+    ConfinedReceiveRoot, DEFAULT_SLAB_BYTES, DiskBackedOutboard, FinalizeFaultHooks,
+    FinalizeOutcome, PinnedSourceFile, RecoveryOutcome, ResourceBudgetManager,
+    TransferBudgetConfig, TransferDataSink, TransferDataSource, TransferError,
+    finalize_transfer_durable, finalize_transfer_durable_with_hooks, recover_all_finalizing,
+    recover_post_finalization_crash, stream_blake3_file, stream_recv_verified, stream_send_verified,
+};
+
+struct MemSink(Vec<u8>);
+impl TransferDataSink for MemSink {
+    async fn write_all(&mut self, buf: &[u8]) -> Result<(), TransferError> {
+        self.0.extend_from_slice(buf);
+        Ok(())
+    }
+    fn finish(&mut self) -> Result<(), TransferError> {
+        Ok(())
+    }
+}
+
+struct MemSource {
+    data: Vec<u8>,
+    pos: usize,
+}
+impl TransferDataSource for MemSource {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, TransferError> {
+        if self.pos >= self.data.len() {
+            return Ok(None);
+        }
+        let n = buf.len().min(self.data.len() - self.pos);
+        buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(Some(n))
+    }
+}
+
+#[tokio::test]
+async fn test_bao_disk_backed_roundtrip_tamper_truncation_trailing_and_source_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let recv_root = ConfinedReceiveRoot::open(&dir.path().join("recv")).unwrap();
+    let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
+
+    // 1. Roundtrip 0-byte, 1-byte, exact 16 KiB, unaligned 16 KiB + 7, and 512 KiB payloads.
+    for (idx, size) in [0usize, 1, 16 * 1024, 16 * 1024 + 7, 512 * 1024].into_iter().enumerate() {
+        let src_path = dir.path().join(format!("src_{idx}.bin"));
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 31 + idx) & 0xFF) as u8).collect();
+        std::fs::write(&src_path, &payload).unwrap();
+        let expected_blake3 = *blake3::hash(&payload).as_bytes();
+
+        let pinned = PinnedSourceFile::open(&src_path, budgets.try_acquire_open_file().unwrap()).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hashed = Arc::new(AtomicU64::new(0));
+        let ob = DiskBackedOutboard::build(
+            &pinned,
+            &src_path,
+            &cancel,
+            &hashed,
+            None,
+            budgets.try_acquire_hash_worker().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(ob.root(), expected_blake3, "Bao root must equal standard BLAKE3 root");
+
+        let mut sink = MemSink(Vec::new());
+        let sent = Arc::new(AtomicU64::new(0));
+        stream_send_verified(
+            &pinned,
+            &src_path,
+            ob,
+            &mut sink,
+            cancel.clone(),
+            sent,
+            budgets.try_reserve_buffer_bytes(DEFAULT_SLAB_BYTES).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let tid = format!("{idx:032x}");
+        let mut staged = recv_root
+            .create_staged_transfer(&tid, budgets.try_acquire_open_file().unwrap())
+            .unwrap();
+        let mut src = MemSource { data: sink.0.clone(), pos: 0 };
+        let recvd = Arc::new(AtomicU64::new(0));
+        stream_recv_verified(
+            &mut src,
+            expected_blake3,
+            size as u64,
+            &mut staged.payload_file,
+            cancel.clone(),
+            recvd,
+            budgets.try_reserve_buffer_bytes(DEFAULT_SLAB_BYTES).unwrap(),
+        )
+        .await
+        .unwrap();
+
+        let out = finalize_transfer_durable(
+            &recv_root, staged, &format!("out_{idx}.bin"), size as u64, expected_blake3, &cancel,
+        )
+        .unwrap();
+        assert_eq!(out, FinalizeOutcome::DurablyCompleted { final_name: format!("out_{idx}.bin") });
+        assert_eq!(std::fs::read(recv_root.root_path().join(format!("out_{idx}.bin"))).unwrap(), payload);
+
+        // On the 512 KiB payload, verify tamper (1-bit flip), trailing byte, and truncation all fail!
+        if size == 512 * 1024 {
+            let mut tampered = sink.0.clone();
+            let mid = tampered.len() / 2;
+            tampered[mid] ^= 0x01;
+            let mut trailing = sink.0.clone();
+            trailing.push(0x42);
+            let truncated = sink.0[..sink.0.len() - 10].to_vec();
+            for (n, bad_wire) in [(100u32, tampered), (101, trailing), (102, truncated)] {
+                let btid = format!("{n:032x}");
+                let mut st_bad = recv_root.create_staged_transfer(&btid, budgets.try_acquire_open_file().unwrap()).unwrap();
+                let err = stream_recv_verified(
+                    &mut MemSource { data: bad_wire, pos: 0 },
+                    expected_blake3,
+                    size as u64,
+                    &mut st_bad.payload_file,
+                    cancel.clone(),
+                    Arc::new(AtomicU64::new(0)),
+                    budgets.try_reserve_buffer_bytes(DEFAULT_SLAB_BYTES).unwrap(),
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(err, TransferError::IntegrityMismatch(_)), "case {n} got {err:?}");
+                drop(st_bad);
+                recv_root.cleanup_transfer_staging(&btid).unwrap();
+            }
+        }
+    }
+
+    // 2. Same-length in-place mutation AFTER outboard build MUST be detected by stream_send_verified!
+    let mut_path = dir.path().join("mut_inplace.bin");
+    std::fs::write(&mut_path, vec![0xAA; 64 * 1024]).unwrap();
+    let pinned = PinnedSourceFile::open(&mut_path, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let ob = DiskBackedOutboard::build(
+        &pinned,
+        &mut_path,
+        &cancel,
+        &AtomicU64::new(0),
+        None,
+        budgets.try_acquire_hash_worker().unwrap(),
+    )
+    .unwrap();
+    // Overwrite 1 byte in place (identical length!).
+    let mut rw = std::fs::OpenOptions::new().write(true).open(&mut_path).unwrap();
+    rw.seek(SeekFrom::Start(32 * 1024)).unwrap();
+    rw.write_all(&[0xBB]).unwrap();
+    drop(rw);
+    let err = stream_send_verified(
+        &pinned, &mut_path, ob, &mut MemSink(Vec::new()), cancel, Arc::new(AtomicU64::new(0)),
+        budgets.try_reserve_buffer_bytes(DEFAULT_SLAB_BYTES).unwrap(),
+    ).await.unwrap_err();
+    assert!(matches!(err, TransferError::SourceMutated(_)), "got {err:?}");
+    // 3. Mid-prep cancel on DiskBackedOutboard::build MUST terminate immediately (never spin on EINTR!).
+    let pinned_fresh = PinnedSourceFile::open(&mut_path, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let can_err = DiskBackedOutboard::build(
+        &pinned_fresh, &mut_path, &AtomicBool::new(true), &AtomicU64::new(0), None, budgets.try_acquire_hash_worker().unwrap(),
+    ).err().expect("cancelled outboard build must fail");
+    assert!(matches!(can_err, TransferError::Cancelled), "got {can_err:?}");
+}
+
+#[test]
+fn test_exclusive_staging_concurrent_no_clobber_and_inode_verified_crash_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = Arc::new(ConfinedReceiveRoot::open(&dir.path().join("recv")).unwrap());
+    let budgets = Arc::new(ResourceBudgetManager::new(TransferBudgetConfig::default()));
+
+    // 1. Exclusive staging refuses duplicate transfer dir (never truncates an existing staged file).
+    let tid_dup = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let mut s1 = root.create_staged_transfer(tid_dup, budgets.try_acquire_open_file().unwrap()).unwrap();
+    s1.payload_file.write_all(b"precious").unwrap();
+    assert!(root.create_staged_transfer(tid_dup, budgets.try_acquire_open_file().unwrap()).is_err());
+    drop(s1);
+    root.cleanup_transfer_staging(tid_dup).unwrap();
+
+    // 2. 16-thread concurrent atomic no-clobber finalization produces 16 unique files, zero overwrites.
+    let mut handles = Vec::new();
+    for i in 0..16u32 {
+        let r = root.clone();
+        let b = budgets.clone();
+        handles.push(std::thread::spawn(move || {
+            let tid = format!("{:032x}", i + 1000);
+            let data = format!("worker-{i:02}-payload").into_bytes();
+            let hash = *blake3::hash(&data).as_bytes();
+            let mut st = r.create_staged_transfer(&tid, b.try_acquire_open_file().unwrap()).unwrap();
+            st.payload_file.write_all(&data).unwrap();
+            let res = finalize_transfer_durable(&r, st, "report.txt", data.len() as u64, hash, &AtomicBool::new(false)).unwrap();
+            match res {
+                FinalizeOutcome::DurablyCompleted { final_name } => final_name,
+                other => panic!("unexpected finalize outcome: {other:?}"),
+            }
+        }));
+    }
+    let names: std::collections::BTreeSet<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+    assert_eq!(names.len(), 16, "16 concurrent racers must produce 16 unique files");
+
+    // 3. Collision-renamed crash recovery (report.txt already exists -> renames to report (16).txt!).
+    let tid_crash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let payload = b"crash-recovery-verified-content";
+    let hash = *blake3::hash(payload).as_bytes();
+    let mut st = root.create_staged_transfer(tid_crash, budgets.try_acquire_open_file().unwrap()).unwrap();
+    st.payload_file.write_all(payload).unwrap();
+    let out = finalize_transfer_durable_with_hooks(
+        &root,
+        st,
+        "report.txt",
+        payload.len() as u64,
+        hash,
+        &AtomicBool::new(false),
+        FinalizeFaultHooks { simulate_crash_after_rename: true, simulate_post_rename_sync_failure: false },
+    )
+    .unwrap();
+    let crash_name = match out {
+        FinalizeOutcome::FinalizedDurabilityUncertain { final_name, .. } => final_name,
+        other => panic!("expected FinalizedDurabilityUncertain, got {other:?}"),
+    };
+    assert_eq!(crash_name, "report (16).txt");
+
+    // Recovery verifies exact FileIdentity + incremental 64 KiB BLAKE3 hash and completes cleanly.
+    let recovered = recover_all_finalizing(&root).unwrap();
+    assert_eq!(recovered, vec![(tid_crash.into(), RecoveryOutcome::RecoveredCompleted { final_name: crash_name.clone() })]);
+    let mut f = std::fs::File::open(root.root_path().join(&crash_name)).unwrap();
+    assert_eq!(stream_blake3_file(&mut f).unwrap(), (payload.len() as u64, hash));
+
+    // 4. Decoy file defense: unrelated file with SAME name & SAME content MUST be rejected by FileIdentity check!
+    let tid_decoy = "cccccccccccccccccccccccccccccccc";
+    let mut st_d = root.create_staged_transfer(tid_decoy, budgets.try_acquire_open_file().unwrap()).unwrap();
+    st_d.payload_file.write_all(payload).unwrap();
+    let out_d = finalize_transfer_durable_with_hooks(
+        &root,
+        st_d,
+        "decoy.bin",
+        payload.len() as u64,
+        hash,
+        &AtomicBool::new(false),
+        FinalizeFaultHooks { simulate_crash_after_rename: true, simulate_post_rename_sync_failure: false },
+    )
+    .unwrap();
+    assert!(matches!(out_d, FinalizeOutcome::FinalizedDurabilityUncertain { .. }));
+    // Replace decoy.bin with a freshly created different inode containing identical bytes.
+    let decoy_path = root.root_path().join("decoy.bin");
+    std::fs::remove_file(&decoy_path).unwrap();
+    std::fs::write(&decoy_path, payload).unwrap();
+    assert!(
+        recover_post_finalization_crash(&root, tid_decoy).is_err(),
+        "unrelated decoy file with identical content MUST fail FileIdentity verification"
+    );
+    root.cleanup_transfer_staging(tid_decoy).unwrap();
+
+    // 5. Pre-commit cancel aborts cleanly with zero file written to receive_root.
+    let tid_can = "dddddddddddddddddddddddddddddddd";
+    let mut st_c = root.create_staged_transfer(tid_can, budgets.try_acquire_open_file().unwrap()).unwrap();
+    st_c.payload_file.write_all(b"aborted").unwrap();
+    let can_out = finalize_transfer_durable(
+        &root,
+        st_c,
+        "never.bin",
+        7,
+        *blake3::hash(b"aborted").as_bytes(),
+        &AtomicBool::new(true),
+    )
+    .unwrap();
+    assert_eq!(can_out, FinalizeOutcome::CancelledBeforeCommit);
+    assert!(!root.root_path().join("never.bin").exists());
+
+    // 6. Post-rename dir-sync failure yields FinalizedDurabilityUncertain and preserves file + recovery record.
+    let tid_sync = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
+    let mut st_s = root.create_staged_transfer(tid_sync, budgets.try_acquire_open_file().unwrap()).unwrap();
+    st_s.payload_file.write_all(b"synced").unwrap();
+    let sync_out = finalize_transfer_durable_with_hooks(
+        &root, st_s, "sync_fail.bin", 6, *blake3::hash(b"synced").as_bytes(), &AtomicBool::new(false),
+        FinalizeFaultHooks { simulate_crash_after_rename: false, simulate_post_rename_sync_failure: true },
+    ).unwrap();
+    assert!(matches!(sync_out, FinalizeOutcome::FinalizedDurabilityUncertain { .. }));
+    assert_eq!(std::fs::read(root.root_path().join("sync_fail.bin")).unwrap(), b"synced");
+    let rec_s = recover_all_finalizing(&root).unwrap();
+    assert_eq!(rec_s, vec![(tid_sync.into(), RecoveryOutcome::RecoveredCompleted { final_name: "sync_fail.bin".into() })]);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_planted_symlink_at_staging_dir_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let recv = dir.path().join("recv");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&recv).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, recv.join(".dropsite-staging")).unwrap();
+    assert!(ConfinedReceiveRoot::open(&recv).is_err(), "symlinked .dropsite-staging MUST be rejected");
+}
