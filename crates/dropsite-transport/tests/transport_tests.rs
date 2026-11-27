@@ -149,6 +149,11 @@ async fn test_iroh_lan_connect_key_export_and_egress() {
 /// two-machine LAN discovery remains tracked separately until tested across two physical hosts.
 #[tokio::test]
 async fn test_mdns_local_discovery_announces_and_connects() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "warn".into()))
+        .with_test_writer()
+        .try_init();
+
     let cfg = LanTransportConfig {
         enable_mdns: true,
         interface_policy: InterfacePolicy::LanOnly,
@@ -173,7 +178,13 @@ async fn test_mdns_local_discovery_announces_and_connects() {
         None
     })
     .await
-    .expect("timed out waiting for local mDNS peer discovery")
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for local mDNS peer discovery (ep_b bound={:?}, ticket={:?})",
+            ep_b.bound_addrs(),
+            ep_b.connection_ticket()
+        )
+    })
     .expect("discovery stream closed unexpectedly");
 
     assert!(
