@@ -197,6 +197,11 @@ where
     match read_cbor_frame::<PairDecision>(recv, MAX_HANDSHAKE_FRAME_BYTES).await {
         Ok(PairDecision::Accept { mac }) => {
             verify_pair_confirm_mac(&sas_exp, role.opposite(), &h_pair, &mac)?;
+            // Best-effort wait for the peer's QUIC stack to acknowledge our FIN-terminated
+            // PairDecision::Accept before returning (prevents an immediate caller shutdown such
+            // as CLI `pair` exit from dropping the packet in flight, while never failing if the
+            // peer already read our Accept and closed the connection before flushing a final ACK).
+            let _ = tokio::time::timeout(Duration::from_millis(500), send.wait_acknowledged()).await;
             Ok(PairingOutcome::MutuallyAccepted)
         }
         Ok(PairDecision::Reject) => Ok(PairingOutcome::RemoteRejected),

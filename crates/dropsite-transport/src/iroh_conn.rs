@@ -70,6 +70,17 @@ impl IrohSendStream {
             .finish()
             .map_err(|e| TransportError::Stream(e.to_string()))
     }
+
+    /// Wait until the peer's QUIC stack acknowledges receipt of all FIN-terminated stream data.
+    pub async fn wait_acknowledged(&mut self) -> Result<(), TransportError> {
+        match self.inner.stopped().await {
+            Ok(None) => Ok(()),
+            Ok(Some(code)) => Err(TransportError::Stream(format!(
+                "peer stopped stream before completion (code {code})"
+            ))),
+            Err(e) => Err(TransportError::Stream(e.to_string())),
+        }
+    }
 }
 
 impl IrohRecvStream {

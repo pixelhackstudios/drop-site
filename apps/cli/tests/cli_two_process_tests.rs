@@ -78,6 +78,7 @@ fn test_two_process_cli_init_pair_ping_and_revoke() {
     let dir_b = tempfile::tempdir().unwrap();
 
     // 1. Initialize persistent encrypted identities for two separate processes via env var (no argv secret).
+    let mut dev_a = String::new();
     for (dir, label) in [(&dir_a, "proc-alpha"), (&dir_b, "proc-beta")] {
         let out = Command::new(bin)
             .env("DROPSITE_PASSPHRASE", "m1-test-pass")
@@ -91,6 +92,14 @@ fn test_two_process_cli_init_pair_ping_and_revoke() {
             .output()
             .unwrap();
         assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
+        if label == "proc-alpha" {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            dev_a = stdout
+                .lines()
+                .find_map(|l| l.strip_prefix("DEVICE_ID="))
+                .unwrap()
+                .to_string();
+        }
     }
 
     // 2. Start Process B in `listen` mode and read its live ConnectionTicket + DeviceId.
@@ -141,6 +150,20 @@ fn test_two_process_cli_init_pair_ping_and_revoke() {
     );
     let pair_stdout = String::from_utf8_lossy(&pair_out.stdout);
     assert!(pair_stdout.contains(&format!("PAIRED={dev_b}")));
+
+    // Confirm Process B also finished persisting trust and reported mutual pairing completion.
+    let mut b_paired = false;
+    for _ in 0..8 {
+        line.clear();
+        if reader_b.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        if line.trim() == format!("PAIRED={dev_a}") {
+            b_paired = true;
+            break;
+        }
+    }
+    assert!(b_paired, "Process B did not report PAIRED={dev_a} before ping");
 
     // 4. Process A runs a trusted control ping against live Process B.
     let ping_out = Command::new(bin)
