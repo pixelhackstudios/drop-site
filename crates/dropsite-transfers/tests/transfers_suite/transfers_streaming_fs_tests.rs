@@ -85,17 +85,13 @@ async fn test_bao_disk_backed_roundtrip_tamper_truncation_trailing_and_source_mu
             .create_staged_transfer(&tid, budgets.try_acquire_open_file().unwrap())
             .unwrap();
         let mut src = MemSource { data: sink.0.clone(), pos: 0 };
-        staged.payload_file = stream_recv_verified(
-            &mut src,
-            expected_blake3,
-            size as u64,
-            staged.payload_file,
-            cancel.clone(),
-            Arc::new(AtomicU64::new(0)),
+        let (synced_file, open_permit) = stream_recv_verified(
+            &mut src, expected_blake3, size as u64, staged.payload_file, staged._open_permit,
+            cancel.clone(), Arc::new(AtomicU64::new(0)),
             budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES).unwrap(),
-        )
-        .await
-        .unwrap();
+        ).await.unwrap();
+        staged.payload_file = synced_file;
+        staged._open_permit = open_permit;
 
         let out = finalize_transfer_durable(
             &recv_root, staged, &format!("out_{idx}.bin"), size as u64, expected_blake3, &cancel,
@@ -124,15 +120,17 @@ async fn test_bao_disk_backed_roundtrip_tamper_truncation_trailing_and_source_mu
                     expected_blake3,
                     size as u64,
                     st_bad.payload_file,
+                    st_bad._open_permit,
                     cancel.clone(),
                     Arc::new(AtomicU64::new(0)),
                     budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES).unwrap(),
                 )
                 .await
-                .unwrap_err();
+                .err()
+                .unwrap();
                 assert!(matches!(err, TransferError::IntegrityMismatch(_)), "case {n} got {err:?}");
+                drop(st_bad.lock_file);
                 drop(st_bad.transfer_dir);
-                drop(st_bad._open_permit);
                 recv_root.cleanup_transfer_staging(&btid).unwrap();
             }
         }

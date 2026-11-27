@@ -3,26 +3,19 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cap_std::fs::Dir;
+use dropsite_protocol::CompletionDurability;
 use serde::{Deserialize, Serialize};
 
 use crate::{FileIdentity, TransferError};
+
+/// Honest, OS-backed durability level achieved during finalization (`INV-FS-03`, `PROTOCOL.md` §5.2).
+/// Single canonical type shared with `dropsite-protocol::CompletionDurability` (`P1-16`).
+pub type DurabilityLevel = CompletionDurability;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RenameOutcome {
     Renamed,
     AlreadyExists,
-}
-
-/// Honest, OS-backed durability level achieved during finalization (`INV-FS-03`, `P1-10`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum DurabilityLevel {
-    /// File payload flushed AND parent directory metadata synchronously flushed
-    /// (Linux `fsync(dir_fd)`, macOS `F_FULLFSYNC` / `fsync`).
-    FullDirectoryAndFileSync,
-    /// Payload flushed pre-rename, atomic rename executed with `FILE_FLAG_WRITE_THROUGH`, and
-    /// renamed file handle flushed post-rename (`FlushFileBuffers`), but unprivileged Win32/NTFS
-    /// provides no user-mode guarantee that parent directory index buffers survive sudden power loss.
-    FileFlushedDirectorySyncUnavailable,
 }
 
 /// Persistent kernel metadata recorded before atomic rename to defend crash recovery against
@@ -100,7 +93,7 @@ pub(crate) fn sync_file_durable(file: &File) -> Result<(), TransferError> {
     imp::sync_file_durable(file)
 }
 
-pub(crate) fn file_evidence_from_handle(file: &File) -> Result<StagedFileEvidence, TransferError> {
+pub fn file_evidence_from_handle(file: &File) -> Result<StagedFileEvidence, TransferError> {
     imp::file_evidence_from_handle(file)
 }
 

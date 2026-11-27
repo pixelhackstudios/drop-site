@@ -22,10 +22,13 @@ pub mod source_pin;
 use thiserror::Error;
 
 pub use bao_slab::{
-    DEFAULT_SLAB_BYTES, OUTBOARD_SLAB_BYTES, RECEIVER_STREAM_BUFFER_BYTES,
-    SENDER_PREP_BUFFER_BYTES, SENDER_STREAM_BUFFER_BYTES,
+    BlockingIoTracker, DEFAULT_SLAB_BYTES, OUTBOARD_SLAB_BYTES, RECEIVER_STREAM_BUFFER_BYTES,
+    SENDER_PREP_BUFFER_BYTES, SENDER_STREAM_BUFFER_BYTES, StreamIoFaultHooks,
 };
-pub use bao_stream::{DiskBackedOutboard, stream_recv_verified, stream_send_verified};
+pub use bao_stream::{
+    DiskBackedOutboard, stream_recv_verified, stream_recv_verified_with_hooks, stream_send_verified,
+    stream_send_verified_with_hooks,
+};
 pub use budget::{
     ActiveTransferPermit, BudgetSnapshot, BufferPoolPermit, ConnectionPermit, HashWorkerPermit,
     OpenFilePermit, OutboardSpacePermit, PendingOfferPermit, ResourceBudgetManager,
@@ -33,7 +36,7 @@ pub use budget::{
 };
 pub use confinement::{
     ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES, STAGED_PAYLOAD_NAME, STAGING_DIR_NAME,
-    StagedTransfer, candidate_name,
+    STAGING_LOCK_NAME, StagedTransfer, candidate_name,
 };
 pub use durability::{
     FinalizationPhase, FinalizationRecord, FinalizeFaultHooks, FinalizeOutcome,
@@ -46,7 +49,7 @@ pub use fs::{
 };
 pub use metadata::{BAO_BLOCK_SIZE, ValidatedSingleFileOffer, expected_outboard_bytes};
 pub use path_guard::{ValidatedFileName, sanitize_terminal_text};
-pub use platform::{DurabilityLevel, RenameOutcome, StagedFileEvidence};
+pub use platform::{DurabilityLevel, RenameOutcome, StagedFileEvidence, file_evidence_from_handle};
 pub use recovery::{
     IdentityMatchQuality, RecoveryOutcome, RecoveryReport, recover_all_finalizing,
     recover_post_finalization_crash, verify_recovery_evidence,
@@ -77,8 +80,8 @@ pub enum TransferError {
     IntegrityMismatch(String),
     #[error("transfer cancelled")]
     Cancelled,
-    #[error("post-rename durability flush failed: {0}")]
-    PostRenameFlushFailed(String),
+    #[error("post-commit finalization failure: {0}")]
+    PostCommitFailure(String),
     #[error("filesystem error: {0}")]
     Io(String),
 }

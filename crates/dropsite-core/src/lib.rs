@@ -30,9 +30,11 @@ pub use dropsite_identity::{
     DeviceId, EncryptedFileSecretStore, FileTrustStore, LocalIdentity, SecretBytes, SecretStore,
     TrustStore, TrustedDeviceRecord, UserId,
 };
+pub use dropsite_protocol::CompletionDurability;
 pub use dropsite_transfers::{
     BudgetSnapshot, DurabilityLevel, FinalizeFaultHooks, FreeSpaceProvider, MockFreeSpaceProvider,
-    OsFreeSpaceProvider, RecoveryOutcome, RecoveryReport, TransferBudgetConfig, TransferError,
+    OsFreeSpaceProvider, RecoveryOutcome, RecoveryReport, StreamIoFaultHooks, TransferBudgetConfig,
+    TransferError,
 };
 pub use dropsite_transport::{InterfacePolicy, LanTransportConfig};
 pub use engine::{CoreConfig, CoreHandle, start_core, start_core_with_config};
@@ -42,6 +44,7 @@ pub use pairing::{
 };
 pub use state::{
     CommandResult, CoreCommand, CoreEvent, CoreSnapshot, PairingState, PendingPairingView,
+    StartupRecoveryItem,
 };
 pub use transfer_state::{
     MAX_RETAINED_TERMINAL_TRANSFERS, TerminalTransferRecord, TransferDirection, TransferState,

@@ -2,8 +2,9 @@ use subtle::ConstantTimeEq;
 
 use crate::ProtocolError;
 use crate::transfer::{
-    TransferAccept, TransferCancel, TransferCancelReason, TransferComplete, TransferErrorFrame,
-    TransferOffer, TransferReady, TransferReject, TransferStart, transfer_offer_commitment,
+    CompletionDurability, TransferAccept, TransferCancel, TransferCancelReason, TransferComplete,
+    TransferErrorFrame, TransferOffer, TransferReady, TransferReject, TransferStart,
+    transfer_offer_commitment,
 };
 use crate::transfer_fsm::{TransferWirePhase, check_id};
 
@@ -74,7 +75,10 @@ impl SenderTransferFsm {
         Ok(())
     }
 
-    pub fn on_complete(&mut self, msg: &TransferComplete) -> Result<(), ProtocolError> {
+    pub fn on_complete(
+        &mut self,
+        msg: &TransferComplete,
+    ) -> Result<CompletionDurability, ProtocolError> {
         self.expect_phase(TransferWirePhase::Finalizing, "TransferComplete")?;
         check_id(self.offer.transfer_id, msg.transfer_id)?;
         if msg.final_bytes != self.offer.total_bytes {
@@ -96,7 +100,7 @@ impl SenderTransferFsm {
             ));
         }
         self.phase = TransferWirePhase::Completed;
-        Ok(())
+        Ok(msg.durability)
     }
 
     pub fn on_remote_cancel(&mut self, msg: &TransferCancel) -> Result<(), ProtocolError> {

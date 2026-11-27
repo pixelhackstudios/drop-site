@@ -108,7 +108,7 @@ pub(crate) async fn run_receiver_finalize(
             // Commit boundary crossed! Preserve file even if a cancel raced post-rename.
             view.durability = Some(durability);
             if remote_abort.is_none()
-                && let Ok(complete) = fsm.on_durably_finalized()
+                && let Ok(complete) = fsm.on_durably_finalized(durability)
             {
                 let _ = write_cbor_frame_with_timeout(
                     send,
@@ -120,7 +120,7 @@ pub(crate) async fn run_receiver_finalize(
                 let _ = send.finish();
                 let _ = tokio::time::timeout(Duration::from_millis(250), send.wait_acknowledged()).await;
             }
-            TransferState::Completed { final_name }
+            TransferState::Completed { final_name, durability }
         }
         Ok(Ok(FinalizeOutcome::FinalizedDurabilityUncertain { final_name, reason })) => {
             // File committed on disk; NEVER send TransferComplete and NEVER delete recovery record!

@@ -94,15 +94,18 @@ async fn run_p1_12_case(hooks: FinalizeFaultHooks, action: &str, expect_complete
     }
 
     let term_b = wait_terminal(&mut ev_b).await;
-    let _ = wait_terminal(&mut ev_a).await;
+    let term_a = wait_terminal(&mut ev_a).await;
     if expect_completed {
-        assert_eq!(term_b, TransferState::Completed { final_name: "fin_case.bin".into() });
+        let expected_dur = if cfg!(windows) {
+            DurabilityLevel::FileFlushedDirectorySyncUnavailable
+        } else {
+            DurabilityLevel::FullDirectoryAndFileSync
+        };
+        assert_eq!(term_b, TransferState::Completed { final_name: "fin_case.bin".into(), durability: expected_dur });
+        let _ = term_a;
         assert_eq!(std::fs::read(recv_dir.path().join("fin_case.bin")).unwrap(), payload);
         let rec = core_b.snapshot().terminal_transfers.into_iter().find(|r| r.view.local_id == lid_b).unwrap();
-        #[cfg(unix)]
-        assert_eq!(rec.view.durability, Some(DurabilityLevel::FullDirectoryAndFileSync));
-        #[cfg(windows)]
-        assert_eq!(rec.view.durability, Some(DurabilityLevel::FileFlushedDirectorySyncUnavailable));
+        assert_eq!(rec.view.durability, Some(expected_dur));
     } else {
         assert!(matches!(term_b, TransferState::Cancelled { .. }), "{action}: expected Cancelled, got {term_b:?}");
         if action == "revoke_trust" {

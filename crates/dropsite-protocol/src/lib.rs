@@ -24,11 +24,12 @@ pub use messages::{
     PairChallenge, PairCommit, PairDecision, PairReveal,
 };
 pub use transfer::{
-    BAO_CHUNK_GROUP_LOG, MAX_TRANSFER_DATA_HEADER_BYTES, MAX_TRANSFER_ERROR_DETAIL_BYTES,
-    MAX_TRANSFER_FILENAME_BYTES, MIN_PREPARE_PROGRESS_STEP_BYTES, TransferAccept, TransferCancel,
-    TransferCancelReason, TransferComplete, TransferDataHeader, TransferErrorFrame, TransferId,
-    TransferMessage, TransferOffer, TransferPrepareProgress, TransferReady, TransferReject,
-    TransferRejectReason, TransferStart, transfer_offer_commitment, verify_offer_commitment,
+    BAO_CHUNK_GROUP_LOG, CompletionDurability, MAX_TRANSFER_DATA_HEADER_BYTES,
+    MAX_TRANSFER_ERROR_DETAIL_BYTES, MAX_TRANSFER_FILENAME_BYTES, MIN_PREPARE_PROGRESS_STEP_BYTES,
+    TransferAccept, TransferCancel, TransferCancelReason, TransferComplete, TransferDataHeader,
+    TransferErrorFrame, TransferId, TransferMessage, TransferOffer, TransferPrepareProgress,
+    TransferReady, TransferReject, TransferRejectReason, TransferStart, transfer_offer_commitment,
+    verify_offer_commitment,
 };
 pub use transfer_fsm::{ReceiverTransferFsm, SenderTransferFsm, TransferWirePhase};
 

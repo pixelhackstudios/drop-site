@@ -46,3 +46,11 @@ tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 unicode-normalization = "0.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 zeroize = { version = "1.9", features = ["derive"] }
+
+# Keep file:line panic backtraces in workspace crates while eliminating full DWARF/PDB
+# debuginfo across external dependencies to cut link time, disk footprint, and CI cache size.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = 0

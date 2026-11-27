@@ -99,8 +99,16 @@ async fn test_e2e_single_file_transfers_zero_small_multi_mib_collision_and_egres
         if prog_a || prog_b {
             saw_progress = true;
         }
-        assert!(matches!(term_a, TransferState::Completed { .. }), "sender terminal: {term_a:?}");
-        assert_eq!(term_b, TransferState::Completed { final_name: expected_final.into() });
+        let expected_dur = if cfg!(windows) {
+            dropsite_core::DurabilityLevel::FileFlushedDirectorySyncUnavailable
+        } else {
+            dropsite_core::DurabilityLevel::FullDirectoryAndFileSync
+        };
+        assert!(
+            matches!(term_a, TransferState::Completed { durability, .. } if durability == expected_dur),
+            "sender terminal: {term_a:?}"
+        );
+        assert_eq!(term_b, TransferState::Completed { final_name: expected_final.into(), durability: expected_dur });
     }
 
     assert!(saw_progress, "expected coalesced TransferProgress events for 4 MiB transfer");

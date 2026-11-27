@@ -199,7 +199,10 @@ pub(crate) async fn await_sender_complete(
         res = ctrl_rx.next_frame_with_timeout(shared.config.finalize_ack_timeout) => {
             match res {
                 Ok(TransferMessage::Complete(c)) => match fsm.on_complete(&c) {
-                    Ok(()) => TransferState::Completed { final_name: view.file_name.clone() },
+                    Ok(durability) => {
+                        view.durability = Some(durability);
+                        TransferState::Completed { final_name: view.file_name.clone(), durability }
+                    }
                     Err(e) => {
                         send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid TransferComplete", setup_timeout).await;
                         TransferState::Failed { reason: format!("ProtocolViolation: {e}") }

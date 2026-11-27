@@ -128,7 +128,12 @@ pub(crate) fn atomic_rename_noreplace(
         libc::renameatx_np(src_fd, src_c.as_ptr(), dst_fd, dst_c.as_ptr(), libc::RENAME_EXCL)
     };
     if rc == 0 {
-        verify_entry_identity(root_dir, dst_name, expected_id)?;
+        // P1-14: Commit boundary crossed! Post-rename verification failure MUST preserve recovery evidence.
+        verify_entry_identity(root_dir, dst_name, expected_id).map_err(|e| {
+            TransferError::PostCommitFailure(format!(
+                "post-rename identity verification failed: {e}"
+            ))
+        })?;
         return Ok(RenameOutcome::Renamed);
     }
     let err = std::io::Error::last_os_error();

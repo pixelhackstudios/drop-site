@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use dropsite_core::{
-    CoreCommand, CoreConfig, CoreEvent, CoreHandle, TransferState, start_core_with_config,
+    CoreCommand, CoreConfig, CoreEvent, CoreHandle, DurabilityLevel, TransferState,
+    start_core_with_config,
 };
 
 use crate::args::{
@@ -203,8 +204,12 @@ async fn run_send_flow(
 
     eprintln!();
     match final_state {
-        TransferState::Completed { final_name } => {
-            println!("TRANSFER_COMPLETED={}", escape_for_terminal(&final_name));
+        TransferState::Completed { final_name, durability } => {
+            println!(
+                "TRANSFER_COMPLETED={} durability={}",
+                escape_for_terminal(&final_name),
+                durability_label(durability)
+            );
             io::stdout().flush()?;
             Ok(())
         }
@@ -230,8 +235,12 @@ async fn run_send_flow(
 
 fn print_transfer_terminal(local_id: u64, state: &TransferState) {
     match state {
-        TransferState::Completed { final_name } => {
-            println!("TRANSFER_COMPLETED local_id={local_id} file={}", escape_for_terminal(final_name));
+        TransferState::Completed { final_name, durability } => {
+            println!(
+                "TRANSFER_COMPLETED local_id={local_id} file={} durability={}",
+                escape_for_terminal(final_name),
+                durability_label(*durability)
+            );
         }
         TransferState::FinalizedDurabilityUncertain { final_name, reason } => {
             println!("TRANSFER_UNCERTAIN local_id={local_id} file={} reason={reason}", escape_for_terminal(final_name));
@@ -249,6 +258,13 @@ fn print_transfer_terminal(local_id: u64, state: &TransferState) {
             println!("TRANSFER_FAILED local_id={local_id} reason={reason}");
         }
         _ => {}
+    }
+}
+
+fn durability_label(d: DurabilityLevel) -> &'static str {
+    match d {
+        DurabilityLevel::FullDirectoryAndFileSync => "full_dir_and_file_sync",
+        DurabilityLevel::FileFlushedDirectorySyncUnavailable => "file_flushed_dir_sync_unavailable",
     }
 }
 

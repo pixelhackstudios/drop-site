@@ -1,0 +1,6 @@
+mod transfers_suite {
+    mod transfers_foundation_tests;
+    mod transfers_p1_15_blocking_lifetime_tests;
+    mod transfers_p1_hardening_tests;
+    mod transfers_streaming_fs_tests;
+}

@@ -54,14 +54,12 @@ pub enum FinalizeOutcome {
     },
 }
 
-/// Fault-injection and deterministic timing hooks for automated crash-recovery & cancel tests.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FinalizeFaultHooks {
     pub simulate_crash_after_rename: bool,
     pub simulate_post_rename_sync_failure: bool,
-    /// Optional deterministic pause right BEFORE the atomic rename commit boundary (`P1-12` tests).
+    pub simulate_post_rename_verify_failure: bool,
     pub pre_rename_delay_ms: u64,
-    /// Optional deterministic pause right AFTER the atomic rename commit boundary (`P1-12` tests).
     pub post_rename_delay_ms: u64,
 }
 
@@ -119,6 +117,7 @@ pub fn finalize_transfer_durable_with_hooks(
         staging_key,
         transfer_dir,
         payload_file,
+        lock_file,
         _open_permit,
     } = staged;
 
@@ -156,6 +155,7 @@ pub fn finalize_transfer_durable_with_hooks(
 
         // Pre-commit cancel boundary: safe to abort cleanly before rename syscall executes.
         if cancel_flag.load(Ordering::SeqCst) {
+            drop(lock_file);
             drop(transfer_dir);
             let _ = root.cleanup_transfer_staging(&staging_key);
             return Ok(FinalizeOutcome::CancelledBeforeCommit);
@@ -171,8 +171,8 @@ pub fn finalize_transfer_durable_with_hooks(
                 }
                 cand = candidate_name(desired_name, attempt);
             }
-            Err(TransferError::PostRenameFlushFailed(reason)) => {
-                // Rename ALREADY succeeded on disk (commit boundary crossed!), post-rename flush failed!
+            Err(TransferError::PostCommitFailure(reason)) => {
+                // P1-14: Rename ALREADY succeeded on disk (commit boundary crossed!); preserve file & journal!
                 return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
                     final_name: cand,
                     reason,
@@ -181,6 +181,12 @@ pub fn finalize_transfer_durable_with_hooks(
             Err(e) => return Err(e),
             Ok(RenameOutcome::Renamed) => {
                 // COMMIT BOUNDARY CROSSED: finalized file exists in receive_root. Never delete it!
+                if hooks.simulate_post_rename_verify_failure {
+                    return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
+                        final_name: cand,
+                        reason: "simulated post-rename identity verification failure".into(),
+                    });
+                }
                 if hooks.post_rename_delay_ms > 0 {
                     std::thread::sleep(Duration::from_millis(hooks.post_rename_delay_ms));
                 }
@@ -193,35 +199,22 @@ pub fn finalize_transfer_durable_with_hooks(
 
                 let durability = if hooks.simulate_post_rename_sync_failure {
                     return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
-                        final_name: cand,
-                        reason: "simulated post-rename directory sync failure".into(),
+                        final_name: cand, reason: "simulated post-rename directory sync failure".into(),
                     });
                 } else {
                     match sync_all_post_rename(root, &transfer_dir) {
                         Ok(d) => d,
-                        Err(e) => {
-                            return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
-                                final_name: cand,
-                                reason: e.to_string(),
-                            });
-                        }
+                        Err(e) => return Ok(FinalizeOutcome::FinalizedDurabilityUncertain { final_name: cand, reason: e.to_string() }),
                     }
                 };
-
                 record.phase = FinalizationPhase::Completed { final_name: cand.clone() };
                 if let Err(e) = persist_record_durable(&transfer_dir, &record) {
-                    return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
-                        final_name: cand,
-                        reason: e.to_string(),
-                    });
+                    return Ok(FinalizeOutcome::FinalizedDurabilityUncertain { final_name: cand, reason: e.to_string() });
                 }
-
+                drop(lock_file);
                 drop(transfer_dir);
                 let _ = root.cleanup_transfer_staging(&staging_key);
-                return Ok(FinalizeOutcome::DurablyCompleted {
-                    final_name: cand,
-                    durability,
-                });
+                return Ok(FinalizeOutcome::DurablyCompleted { final_name: cand, durability });
             }
         }
     }

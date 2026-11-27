@@ -1,10 +1,11 @@
 use dropsite_protocol::{
-    BAO_CHUNK_GROUP_LOG, ErrorCode, MAX_CONTROL_FRAME_BYTES, MAX_TRANSFER_DATA_HEADER_BYTES,
-    MAX_TRANSFER_ERROR_DETAIL_BYTES, PROTOCOL_VERSION_V1, ReceiverTransferFsm, SenderTransferFsm,
-    TransferAccept, TransferCancel, TransferCancelReason, TransferComplete, TransferDataHeader,
-    TransferErrorFrame, TransferId, TransferMessage, TransferOffer, TransferPrepareProgress,
-    TransferReady, TransferReject, TransferRejectReason, TransferStart, TransferWirePhase,
-    decode_bounded, encode_cde_bounded, transfer_offer_commitment, verify_offer_commitment,
+    BAO_CHUNK_GROUP_LOG, CompletionDurability, ErrorCode, MAX_CONTROL_FRAME_BYTES,
+    MAX_TRANSFER_DATA_HEADER_BYTES, MAX_TRANSFER_ERROR_DETAIL_BYTES, PROTOCOL_VERSION_V1,
+    ReceiverTransferFsm, SenderTransferFsm, TransferAccept, TransferCancel, TransferCancelReason,
+    TransferComplete, TransferDataHeader, TransferErrorFrame, TransferId, TransferMessage,
+    TransferOffer, TransferPrepareProgress, TransferReady, TransferReject, TransferRejectReason,
+    TransferStart, TransferWirePhase, decode_bounded, encode_cde_bounded,
+    transfer_offer_commitment, verify_offer_commitment,
 };
 
 fn sample_offer(total_bytes: u64) -> TransferOffer {
@@ -136,8 +137,11 @@ fn test_happy_path_sender_and_receiver_fsms_stay_synchronized() {
     sender.on_stream_finished().unwrap();
     receiver.on_payload_verified().unwrap();
 
-    let complete = receiver.on_durably_finalized().unwrap();
-    sender.on_complete(&complete).unwrap();
+    let complete = receiver
+        .on_durably_finalized(CompletionDurability::FullDirectoryAndFileSync)
+        .unwrap();
+    let reported = sender.on_complete(&complete).unwrap();
+    assert_eq!(reported, CompletionDurability::FullDirectoryAndFileSync);
 
     assert_eq!(sender.phase(), TransferWirePhase::Completed);
     assert_eq!(receiver.phase(), TransferWirePhase::Completed);
@@ -202,7 +206,10 @@ fn test_illegal_state_orderings_and_commitment_mismatches_rejected() {
     assert!(rx.on_ready(&bad_commit).is_err());
 
     // Receiver: Complete before Streaming/Finalizing MUST fail.
-    assert!(rx.on_durably_finalized().is_err());
+    assert!(
+        rx.on_durably_finalized(CompletionDurability::FullDirectoryAndFileSync)
+            .is_err()
+    );
 
     // Sender: Start before Ready, Complete before FIN, or tampered Complete root/commitment MUST fail.
     let mut tx = SenderTransferFsm::new(h_id, offer.clone()).unwrap();
@@ -227,6 +234,7 @@ fn test_illegal_state_orderings_and_commitment_mismatches_rejected() {
         offer_commitment: commitment,
         final_bytes: offer.total_bytes,
         bao_root: root,
+        durability: CompletionDurability::FileFlushedDirectorySyncUnavailable,
     };
     assert!(tx.on_complete(&good_complete).is_err());
     tx.on_stream_finished().unwrap();

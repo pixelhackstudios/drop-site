@@ -40,6 +40,7 @@ Every change must uphold:
 - **Phase boundaries:** Experimental spikes live under `spikes/` only. Do not scaffold speculative future milestones (M2+) without explicit phase authorization.
 - **Recorded verification:** Agents run `make check`, `make test`, and `make lint` via `.harness/record_check.py` and report measured outputs only. Report unavailable platforms, hardware, or unsupported measurements explicitly as unverified.
 - **Single ownership:** Never create competing implementations or duplicate authoritative state. UI state is a projection of `CoreSnapshot`.
+- **Resource ownership follows actual resource lifetime:** Cancellation of an awaiting task does not establish termination of the underlying operation.
 - **Regression-first fixes:** Reproduce defects with a failing automated test before applying a fix wherever practical.
 - **Source-size guardrails:** Keep source files ≤ 300 lines; 301–500 lines requires an explicit justification comment or allowlist entry in `scripts/check_repo.py`; > 500 lines requires explicit user approval.
 - **Dependency & license governance:** All transitive dependencies must remain commercially compatible (`deny.toml`). Audit new dependencies for licensing, advisories, size, and `unsafe` usage.

@@ -12,6 +12,7 @@ use crate::{FileIdentity, OpenFilePermit, TransferError};
 
 pub const STAGING_DIR_NAME: &str = ".dropsite-staging";
 pub const STAGED_PAYLOAD_NAME: &str = "payload.part";
+pub const STAGING_LOCK_NAME: &str = "staging.lock";
 pub const MAX_COLLISION_SUFFIXES: u32 = 10_000;
 
 /// Pinned-handle confined receive directory (`INV-FS-02`).
@@ -23,12 +24,13 @@ pub struct ConfinedReceiveRoot {
     staging_dir: Dir,
 }
 
-/// Exclusive staged transfer directory and payload file inside `.dropsite-staging/<staging_key>/`.
-/// `staging_key` is receiver-owned and independent of sender-supplied wire `TransferId`.
+/// Exclusive staged transfer directory, kernel liveness lock (`P1-17`), and payload file inside
+/// `.dropsite-staging/<staging_key>/`. `staging_key` is receiver-owned and independent of sender `TransferId`.
 pub struct StagedTransfer {
     pub staging_key: String,
     pub transfer_dir: Dir,
     pub payload_file: File,
+    pub lock_file: File,
     pub _open_permit: OpenFilePermit,
 }
 
@@ -108,29 +110,12 @@ impl ConfinedReceiveRoot {
         })
     }
 
-    pub fn root_path(&self) -> &Path {
-        &self.root_path
-    }
-
-    pub fn root_dir(&self) -> &Dir {
-        &self.root_dir
-    }
-
-    pub fn staging_dir(&self) -> &Dir {
-        &self.staging_dir
-    }
-
-    pub fn available_bytes(&self) -> Result<u64, TransferError> {
-        available_bytes_for_dir(&self.root_dir, &self.root_path)
-    }
-
-    pub fn sync_root_dir(&self) -> Result<DurabilityLevel, TransferError> {
-        sync_dir_handle(&self.root_dir)
-    }
-
-    pub fn sync_staging_dir(&self) -> Result<DurabilityLevel, TransferError> {
-        sync_dir_handle(&self.staging_dir)
-    }
+    pub fn root_path(&self) -> &Path { &self.root_path }
+    pub fn root_dir(&self) -> &Dir { &self.root_dir }
+    pub fn staging_dir(&self) -> &Dir { &self.staging_dir }
+    pub fn available_bytes(&self) -> Result<u64, TransferError> { available_bytes_for_dir(&self.root_dir, &self.root_path) }
+    pub fn sync_root_dir(&self) -> Result<DurabilityLevel, TransferError> { sync_dir_handle(&self.root_dir) }
+    pub fn sync_staging_dir(&self) -> Result<DurabilityLevel, TransferError> { sync_dir_handle(&self.staging_dir) }
 
     /// Create an isolated `.dropsite-staging/<staging_key>/` directory and open `payload.part`
     /// with **exclusive creation** (`create_new(true)`, mode `0o600` on Unix) — never truncates
@@ -150,6 +135,21 @@ impl ConfinedReceiveRoot {
             .map_err(|e| TransferError::Io(format!("open transfer staging dir failed: {e}")))?;
         verify_staging_dir_security(&transfer_dir)?;
 
+        let mut lock_opts = OpenOptions::new();
+        lock_opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use cap_std::fs::OpenOptionsExt;
+            lock_opts.mode(0o600);
+        }
+        let lock_file = transfer_dir
+            .open_with(STAGING_LOCK_NAME, &lock_opts)
+            .map_err(|e| TransferError::Io(format!("create staging lock failed: {e}")))?
+            .into_std();
+        lock_file
+            .try_lock()
+            .map_err(|e| TransferError::Io(format!("acquire staging liveness lock failed: {e}")))?;
+
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -166,6 +166,7 @@ impl ConfinedReceiveRoot {
             staging_key: staging_key.to_owned(),
             transfer_dir,
             payload_file,
+            lock_file,
             _open_permit: open_permit,
         })
     }
@@ -221,18 +222,27 @@ impl ConfinedReceiveRoot {
         )
     }
 
-    /// Safely remove a transfer's staging directory and files strictly inside pinned `staging_dir`.
     pub fn cleanup_transfer_staging(&self, staging_key: &str) -> Result<(), TransferError> {
         validate_staging_key(staging_key)?;
-        let Ok(tdir) = self.staging_dir.open_dir(staging_key) else {
-            return Ok(());
+        let tdir = match self.staging_dir.open_dir(staging_key) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(TransferError::Io(format!("open staging dir `{staging_key}` for cleanup failed: {e}"))),
         };
-        for name in [STAGED_PAYLOAD_NAME, "finalize.cbor", "finalize.tmp"] {
-            let _ = tdir.remove_file(name);
+        for name in [STAGED_PAYLOAD_NAME, "finalize.cbor", "finalize.tmp", STAGING_LOCK_NAME] {
+            match tdir.remove_file(name) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(TransferError::Io(format!("remove staged artifact `{name}` failed: {e}"))),
+            }
         }
         drop(tdir);
-        let _ = self.staging_dir.remove_dir(staging_key);
-        let _ = sync_dir_handle(&self.staging_dir);
+        match self.staging_dir.remove_dir(staging_key) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(TransferError::Io(format!("remove staging dir `{staging_key}` failed: {e}"))),
+        }
+        let _ = sync_dir_handle(&self.staging_dir)?;
         Ok(())
     }
 }

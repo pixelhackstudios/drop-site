@@ -139,6 +139,18 @@ pub struct TransferCancel {
     pub reason: TransferCancelReason,
 }
 
+/// Wire-visible durability level achieved by the receiver upon finalization (`PROTOCOL.md` §5.2, `INV-FS-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompletionDurability {
+    /// File payload flushed AND parent directory metadata synchronously flushed
+    /// (Linux `fsync(dir_fd)`, macOS `F_FULLFSYNC` / `fsync`).
+    FullDirectoryAndFileSync,
+    /// Payload flushed pre-rename, atomic rename executed with `FILE_FLAG_WRITE_THROUGH`, and
+    /// renamed file handle flushed post-rename (`FlushFileBuffers`), while unprivileged Win32/NTFS
+    /// provides no user-mode guarantee that parent directory index buffers survive sudden power loss.
+    FileFlushedDirectorySyncUnavailable,
+}
+
 /// Application-level durable completion confirmation (sent ONLY after durable finalization).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferComplete {
@@ -148,6 +160,7 @@ pub struct TransferComplete {
     pub final_bytes: u64,
     #[serde(with = "serde_bytes")]
     pub bao_root: [u8; 32],
+    pub durability: CompletionDurability,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -7,8 +7,8 @@ use dropsite_protocol::{
     ErrorCode, ReceiverTransferFsm, TransferCancelReason, TransferId, TransferMessage,
 };
 use dropsite_transfers::{
-    ConfinedReceiveRoot, RECEIVER_STREAM_BUFFER_BYTES, StagedTransfer, TransferError,
-    stream_recv_verified,
+    BlockingIoTracker, ConfinedReceiveRoot, RECEIVER_STREAM_BUFFER_BYTES, StagedTransfer,
+    TransferError, stream_recv_verified_with_hooks,
 };
 use dropsite_transport::IrohSendStream;
 use rand::RngCore;
@@ -184,7 +184,7 @@ pub(crate) async fn run_receiver_streaming(
         return TransferState::Cancelled { reason: "BufferPoolLimit".into() };
     };
 
-    let StagedTransfer { staging_key, transfer_dir, payload_file, _open_permit } = staged;
+    let StagedTransfer { staging_key, transfer_dir, payload_file, lock_file, _open_permit } = staged;
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let bytes_received = Arc::new(AtomicU64::new(0));
     let mut coalescer = ProgressCoalescer::new();
@@ -192,12 +192,13 @@ pub(crate) async fn run_receiver_streaming(
     prog_tick.tick().await;
     let mut last_seen = 0u64;
     let mut last_progress_at = Instant::now();
+    let io_tracker = BlockingIoTracker::new();
 
-    let recv_outcome: Result<std::fs::File, TransferState> = {
+    let recv_outcome: Result<(std::fs::File, dropsite_transfers::OpenFilePermit), TransferState> = {
         let mut src = IrohTransferSource(&mut data_recv);
-        let recv_fut = stream_recv_verified(
-            &mut src, bao_root, view.total_bytes, payload_file, cancel_flag.clone(),
-            bytes_received.clone(), buf_permit,
+        let recv_fut = stream_recv_verified_with_hooks(
+            &mut src, bao_root, view.total_bytes, payload_file, _open_permit, cancel_flag.clone(),
+            bytes_received.clone(), buf_permit, io_tracker.clone(), shared.config.stream_io_fault_hooks,
         );
         tokio::pin!(recv_fut);
         loop {
@@ -209,7 +210,7 @@ pub(crate) async fn run_receiver_streaming(
                     break Err(TransferState::Cancelled { reason: format!("{reason:?}") });
                 }
                 res = &mut recv_fut => break match res {
-                    Ok(synced_file) => Ok(synced_file),
+                    Ok(pair) => Ok(pair),
                     Err(TransferError::IntegrityMismatch(m)) if m.contains("truncated/IO") => {
                         if let Ok(msg) = ctrl_rx.next_frame_with_timeout(Duration::from_millis(400)).await {
                             Err(handle_terminal_or_bad_recv_msg(fsm, &msg, send, tid, setup_timeout, "Streaming").await)
@@ -254,22 +255,24 @@ pub(crate) async fn run_receiver_streaming(
             }
         }
     };
-    let synced_file = match recv_outcome {
-        Ok(f) => f,
+    let (synced_file, open_permit) = match recv_outcome {
+        Ok(pair) => pair,
         Err(term_state) => {
             let local_cancel = *cancel_rx.borrow();
             if let Some(reason) = local_cancel {
                 send_transfer_cancel(send, tid, reason, setup_timeout).await;
             }
             let _ = data_recv.stop(5);
+            // P1-15: Join any in-flight blocking write/sync worker BEFORE closing handles and cleaning staging!
+            io_tracker.wait_idle().await;
+            drop(lock_file);
             drop(transfer_dir);
-            drop(_open_permit);
             cleanup_staging_async(recv_root, staging_key).await;
             return term_state;
         }
     };
 
-    let staged_ready = StagedTransfer { staging_key, transfer_dir, payload_file: synced_file, _open_permit };
+    let staged_ready = StagedTransfer { staging_key, transfer_dir, payload_file: synced_file, lock_file, _open_permit: open_permit };
     run_receiver_finalize(
         shared, recv_root, staged_ready, bao_root, fsm, view, tid, send, ctrl_rx, cancel_rx, cancel_flag,
     )

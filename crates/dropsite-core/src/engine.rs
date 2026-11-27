@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use dropsite_identity::{LocalIdentity, TrustStore};
 use dropsite_transfers::{
-    BudgetSnapshot, FinalizeFaultHooks, FreeSpaceProvider, OsFreeSpaceProvider, RecoveryReport,
-    ResourceBudgetManager, TransferBudgetConfig,
+    BudgetSnapshot, FinalizeFaultHooks, FreeSpaceProvider, OsFreeSpaceProvider, RecoveryOutcome,
+    RecoveryReport, ResourceBudgetManager, StreamIoFaultHooks, TransferBudgetConfig,
 };
 use dropsite_transport::{DiscoveryEvent, IrohEndpoint, LanTransportConfig};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
@@ -16,7 +16,7 @@ use crate::CoreError;
 use crate::commands::handle_command;
 use crate::pairing::{PAIRING_TIMEOUT, PairingRateLimiter};
 use crate::session::handle_incoming_connection;
-use crate::state::{CommandResult, CoreCommand, CoreEvent, CoreSnapshot};
+use crate::state::{CommandResult, CoreCommand, CoreEvent, CoreSnapshot, StartupRecoveryItem};
 use crate::transfer_registry::TransferRegistry;
 
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,11 +41,11 @@ pub struct CoreConfig {
     pub receive_dir: Option<PathBuf>,
     pub transfer_budgets: TransferBudgetConfig,
     pub free_space: Option<Arc<dyn FreeSpaceProvider>>,
-    /// Advertise `Capability::SingleFileTransferV1` in `IdentityHello` and enable M1.2 transfers.
     pub advertise_single_file_transfer: bool,
-    /// Test-only finalization fault/timing hooks (`FinalizeFaultHooks::default()` in production).
     #[doc(hidden)]
     pub finalize_fault_hooks: FinalizeFaultHooks,
+    #[doc(hidden)]
+    pub stream_io_fault_hooks: StreamIoFaultHooks,
 }
 
 impl std::fmt::Debug for CoreConfig {
@@ -53,9 +53,6 @@ impl std::fmt::Debug for CoreConfig {
         f.debug_struct("CoreConfig")
             .field("transport", &self.transport)
             .field("pairing_timeout", &self.pairing_timeout)
-            .field("connect_timeout", &self.connect_timeout)
-            .field("handshake_timeout", &self.handshake_timeout)
-            .field("stream_setup_timeout", &self.stream_setup_timeout)
             .field("receive_dir_configured", &self.receive_dir.is_some())
             .field("transfer_budgets", &self.transfer_budgets)
             .field("advertise_single_file_transfer", &self.advertise_single_file_transfer)
@@ -80,6 +77,7 @@ impl Default for CoreConfig {
             free_space: None,
             advertise_single_file_transfer: true,
             finalize_fault_hooks: FinalizeFaultHooks::default(),
+            stream_io_fault_hooks: StreamIoFaultHooks::default(),
         }
     }
 }
@@ -165,11 +163,15 @@ pub async fn start_core_with_config(
     config: CoreConfig,
 ) -> Result<CoreHandle, CoreError> {
     let endpoint = IrohEndpoint::bind(config.transport.clone()).await?;
+    let mut startup_recovery_outcomes = Vec::new();
     let mut startup_recovery_errors = Vec::new();
     match crate::transfer_io::run_startup_recovery(config.receive_dir.clone()).await {
         Ok(report) => {
-            if !report.outcomes.is_empty() {
-                tracing::info!(count = report.outcomes.len(), "startup staging recovery processed entries");
+            for (staging_key, outcome) in report.outcomes {
+                if let RecoveryOutcome::RecoveredIdentityUncertain { ref final_name, ref reason } = outcome {
+                    tracing::warn!(staging_key = %staging_key, file = %final_name, reason = %reason, "startup recovery identity uncertain");
+                }
+                startup_recovery_outcomes.push(StartupRecoveryItem { staging_key, outcome });
             }
             for (key, err) in report.errors {
                 tracing::warn!(staging_key = %key, error = %err, "startup recovery entry failed");
@@ -189,7 +191,8 @@ pub async fn start_core_with_config(
         discovered_peers: BTreeMap::new(), trusted_devices, pending_pairings: BTreeMap::new(),
         pending_transfer_offers: BTreeMap::new(), active_transfers: BTreeMap::new(),
         terminal_transfers: VecDeque::new(), latest_terminal_seq: 0,
-        oldest_retained_terminal_seq: None, evicted_terminal_count: 0, startup_recovery_errors,
+        oldest_retained_terminal_seq: None, evicted_terminal_count: 0,
+        startup_recovery_outcomes, startup_recovery_errors,
     };
 
     let budgets = ResourceBudgetManager::new(config.transfer_budgets.clone());

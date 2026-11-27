@@ -41,6 +41,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: prod-workspace
+          cache-on-failure: "true"
+      - name: Clippy production workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Run production workspace tests (Linux/Windows full suite incl. mDNS)
         if: matrix.os != 'macos-latest'
         run: cargo test --locked --workspace
@@ -57,29 +60,3 @@ jobs:
             echo "::warning::macOS headless runner mDNS multicast (224.0.0.251:5353) did not complete (macOS 15 Local Network Privacy blocks raw multicast without interactive approval). macOS mDNS discovery remains unverified on headless CI; Linux and Windows CI verify it."
             exit 1
           fi
-      - name: Clippy production workspace
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
-  spikes-headless:
-    name: Phase 0 Headless Spikes (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: spikes
-          key: spikes-workspace
-      - name: Run headless spike tests
-        run: cargo test --locked --manifest-path spikes/Cargo.toml --workspace --exclude spike-desktop-iced
-      - name: Check desktop spike compiles
-        run: cargo check --locked --manifest-path spikes/Cargo.toml -p spike-desktop-iced --all-targets
-      - name: Clippy spikes
-        run: cargo clippy --locked --manifest-path spikes/Cargo.toml --all-targets -- -D warnings

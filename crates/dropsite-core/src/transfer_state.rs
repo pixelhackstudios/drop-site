@@ -33,7 +33,10 @@ pub enum TransferState {
     Preparing,
     Streaming,
     Finalizing,
-    Completed { final_name: String },
+    Completed {
+        final_name: String,
+        durability: DurabilityLevel,
+    },
     /// Sender sent payload FIN, but link dropped or timed out before verified `TransferComplete`.
     CompletionUncertain { reason: String },
     /// Receiver atomic rename succeeded, but post-rename directory sync or record persistence failed.

@@ -9,8 +9,9 @@ use dropsite_protocol::{
     TransferDataHeader, TransferId, TransferMessage, TransferPrepareProgress,
 };
 use dropsite_transfers::{
-    DiskBackedOutboard, OutboardSpacePermit, PinnedSourceFile, SENDER_PREP_BUFFER_BYTES,
-    SENDER_STREAM_BUFFER_BYTES, TransferError, stream_send_verified,
+    BlockingIoTracker, DiskBackedOutboard, OutboardSpacePermit, PinnedSourceFile,
+    SENDER_PREP_BUFFER_BYTES, SENDER_STREAM_BUFFER_BYTES, TransferError,
+    stream_send_verified_with_hooks,
 };
 use dropsite_transport::{IrohConnection, IrohSendStream};
 use tokio::sync::watch;
@@ -214,11 +215,12 @@ pub(crate) async fn run_sender_streaming(
     let mut last_sent = 0u64;
     let mut last_progress_at = Instant::now();
 
+    let io_tracker = BlockingIoTracker::new();
     let stream_outcome: Result<(), TransferState> = {
         let mut sink = IrohTransferSink(&mut data_send);
-        let send_fut = stream_send_verified(
+        let send_fut = stream_send_verified_with_hooks(
             &pinned, source_path, outboard, &mut sink, cancel_flag.clone(), bytes_sent.clone(),
-            src_clone_permit, buf_permit,
+            src_clone_permit, buf_permit, io_tracker.clone(), shared.config.stream_io_fault_hooks,
         );
         tokio::pin!(send_fut);
         loop {
@@ -277,6 +279,8 @@ pub(crate) async fn run_sender_streaming(
         if let Some(reason) = local_cancel {
             send_cancel(send, tid, reason, setup_timeout).await;
         }
+        // P1-15: Join any in-flight blocking slab read before reporting terminal cleanup complete.
+        io_tracker.wait_idle().await;
         return term_state;
     }
 

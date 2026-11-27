@@ -2,9 +2,17 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 
 use dropsite_identity::{DeviceId, TrustedDeviceRecord, UserId};
+use dropsite_transfers::RecoveryOutcome;
 use dropsite_transport::{PeerAnnouncement, TransportPrincipal};
 
 use crate::transfer_state::{TerminalTransferRecord, TransferState, TransferView};
+
+/// Surfaced startup crash-recovery outcome projected into `CoreSnapshot` (`P1-08`, `P1-16`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupRecoveryItem {
+    pub staging_key: String,
+    pub outcome: RecoveryOutcome,
+}
 
 /// Pairing session lifecycle state (`PROTOCOL.md` §4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +75,8 @@ pub struct CoreSnapshot {
     pub latest_terminal_seq: u64,
     pub oldest_retained_terminal_seq: Option<u64>,
     pub evicted_terminal_count: u64,
+    /// Surfaced startup crash-recovery outcomes, including `RecoveredIdentityUncertain` (`P1-08`, `P1-16`).
+    pub startup_recovery_outcomes: Vec<StartupRecoveryItem>,
     /// Surfaced startup crash-recovery errors (`P1-11`; never silently swallowed).
     pub startup_recovery_errors: Vec<String>,
 }

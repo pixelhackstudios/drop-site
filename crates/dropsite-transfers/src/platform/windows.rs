@@ -192,8 +192,9 @@ pub(crate) fn atomic_rename_noreplace(
     };
     if ok != 0 {
         // Post-rename file flush on the live renamed handle (strongest unprivileged Win32 flush).
+        // P1-14: Commit boundary crossed; flush failure MUST be classified as PostCommitFailure.
         sync_file_durable(&src_file).map_err(|e| {
-            TransferError::PostRenameFlushFailed(format!("post-rename FlushFileBuffers failed: {e}"))
+            TransferError::PostCommitFailure(format!("post-rename FlushFileBuffers failed: {e}"))
         })?;
         return Ok(RenameOutcome::Renamed);
     }

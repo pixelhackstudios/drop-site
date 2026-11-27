@@ -110,7 +110,13 @@ pub(crate) fn atomic_rename_noreplace(
     verify_entry_identity(transfer_dir, src_name, expected_id)?;
     match renameat_with(transfer_dir, src_name, root_dir, dst_name, RenameFlags::NOREPLACE) {
         Ok(()) => {
-            verify_entry_identity(root_dir, dst_name, expected_id)?;
+            // P1-14: Commit boundary crossed! Any post-rename verification error MUST be classified
+            // as post-commit so Core preserves the committed file and recovery journal.
+            verify_entry_identity(root_dir, dst_name, expected_id).map_err(|e| {
+                TransferError::PostCommitFailure(format!(
+                    "post-rename identity verification failed: {e}"
+                ))
+            })?;
             Ok(RenameOutcome::Renamed)
         }
         Err(Errno::EXIST) => Ok(RenameOutcome::AlreadyExists),

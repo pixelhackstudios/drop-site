@@ -122,9 +122,17 @@ fn test_two_process_cli_interactive_consent_reject_accept_collision_and_test_aut
     b_stdin.flush().unwrap();
     let ok_out = send_ok.wait_with_output().unwrap();
     assert!(ok_out.status.success(), "accepted send failed: {}", String::from_utf8_lossy(&ok_out.stderr));
-    assert!(String::from_utf8_lossy(&ok_out.stdout).contains("TRANSFER_COMPLETED=sample.bin"));
+    let expected_dur_token = if cfg!(windows) {
+        "durability=file_flushed_dir_sync_unavailable"
+    } else {
+        "durability=full_dir_and_file_sync"
+    };
+    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(ok_stdout.contains("TRANSFER_COMPLETED=sample.bin"));
+    assert!(ok_stdout.contains(expected_dur_token), "sender missing durability: {ok_stdout}");
     let done_line = wait_stdout_prefix(&mut b_out, "TRANSFER_COMPLETED ");
     assert!(done_line.contains("file=sample.bin"));
+    assert!(done_line.contains(expected_dur_token), "receiver missing durability: {done_line}");
     assert_eq!(std::fs::read(recv_dir.path().join("sample.bin")).unwrap(), payload1);
 
     // 6. Send a second file with identical name `sample.bin` -> lands at `sample (1).bin` without clobbering!

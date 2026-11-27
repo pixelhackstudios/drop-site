@@ -1,9 +1,9 @@
 use crate::ProtocolError;
 use crate::transfer::{
-    MIN_PREPARE_PROGRESS_STEP_BYTES, TransferAccept, TransferCancel, TransferCancelReason,
-    TransferComplete, TransferErrorFrame, TransferId, TransferOffer, TransferPrepareProgress,
-    TransferReady, TransferReject, TransferRejectReason, TransferStart, transfer_offer_commitment,
-    verify_offer_commitment,
+    CompletionDurability, MIN_PREPARE_PROGRESS_STEP_BYTES, TransferAccept, TransferCancel,
+    TransferCancelReason, TransferComplete, TransferErrorFrame, TransferId, TransferOffer,
+    TransferPrepareProgress, TransferReady, TransferReject, TransferRejectReason, TransferStart,
+    transfer_offer_commitment, verify_offer_commitment,
 };
 
 pub use crate::transfer_sender_fsm::SenderTransferFsm;
@@ -145,7 +145,10 @@ impl ReceiverTransferFsm {
         Ok(())
     }
 
-    pub fn on_durably_finalized(&mut self) -> Result<TransferComplete, ProtocolError> {
+    pub fn on_durably_finalized(
+        &mut self,
+        durability: CompletionDurability,
+    ) -> Result<TransferComplete, ProtocolError> {
         self.expect_phase(TransferWirePhase::Finalizing, "durable finalization")?;
         let (transfer_id, final_bytes) = {
             let offer = self.require_offer()?;
@@ -163,6 +166,7 @@ impl ReceiverTransferFsm {
             offer_commitment,
             final_bytes,
             bao_root,
+            durability,
         })
     }
 

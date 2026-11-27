@@ -1,4 +1,9 @@
-use crate::confinement::{ConfinedReceiveRoot, STAGED_PAYLOAD_NAME};
+use std::fs::TryLockError;
+use std::io::ErrorKind;
+
+use cap_std::fs::OpenOptions;
+
+use crate::confinement::{ConfinedReceiveRoot, STAGED_PAYLOAD_NAME, STAGING_LOCK_NAME};
 use crate::durability::{
     FINALIZE_RECORD_NAME, FinalizationPhase, load_record_bounded, persist_record_durable,
     stream_blake3_file,
@@ -10,7 +15,7 @@ use crate::TransferError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityMatchQuality {
     /// Kernel `FileIdentity`, `size`, `nlink == 1`, `mtime`, AND `btime` (birth/creation time)
-    /// all matched, ruling out accidental inode recycling across deletion.
+    /// all matched, providing stronger evidence against accidental inode recycling.
     Strong,
     /// Kernel `FileIdentity`, `size`, `nlink == 1`, and `mtime` matched, but the filesystem did
     /// not expose birth/creation time (`btime_nanos == None`), so inode recycling cannot be ruled out.
@@ -22,11 +27,13 @@ pub enum RecoveryOutcome {
     RecoveredCompleted { final_name: String },
     /// Candidate file matched identity/content, but filesystem lacked birth-time evidence to
     /// distinguish an original file from a recycled-inode replacement (`P1-08`).
-    /// The finalized file is preserved untouched and surfaced honestly as uncertain.
+    /// The finalized file is preserved untouched and surfaced honestly through `CoreSnapshot`.
     RecoveredIdentityUncertain { final_name: String, reason: String },
-    /// Pre-commit abandoned staging directory (no rename occurred; M1.4 resume not yet active)
-    /// was safely cleaned up (`P1-11`).
+    /// Pre-commit abandoned staging directory (unlocked, no rename occurred; M1.4 resume not yet
+    /// active) was verified reclaimed (`P1-11`, `P1-17`).
     CleanedAbandonedStaging,
+    /// Staging directory is actively locked by another live DropSite process (`P1-17`); skipped untouched.
+    SkippedLiveTransfer,
     NoRecord,
 }
 
@@ -39,8 +46,6 @@ pub struct RecoveryReport {
 }
 
 /// Verify candidate file metadata against recorded pre-rename `StagedFileEvidence` (`P1-08`).
-/// Rejects identity mismatches, hardlinked decoys (`nlink != 1`), size mismatches, modification
-/// timestamp mismatches, and birth-time mismatches (defending against ext4/NTFS inode reuse!).
 pub fn verify_recovery_evidence(
     expected: &StagedFileEvidence,
     actual: &StagedFileEvidence,
@@ -79,37 +84,83 @@ pub fn verify_recovery_evidence(
 }
 
 /// Recover or safely clean up a single `.dropsite-staging/<staging_key>/` entry (`INV-FS-04`,
-/// `P1-08`, `P1-11`).
+/// `P1-08`, `P1-11`, `P1-17`). Acquires the per-transfer OS kernel lock (`staging.lock`) before
+/// inspecting or cleaning staging so live transfers in sibling DropSite processes are never touched.
 pub fn recover_post_finalization_crash(
     root: &ConfinedReceiveRoot,
     staging_key: &str,
 ) -> Result<RecoveryOutcome, TransferError> {
-    let Ok(transfer_dir) = root.staging_dir().open_dir(staging_key) else {
-        return Ok(RecoveryOutcome::NoRecord);
+    let transfer_dir = match root.staging_dir().open_dir(staging_key) {
+        Ok(d) => d,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(RecoveryOutcome::NoRecord),
+        Err(e) => {
+            return Err(TransferError::Io(format!(
+                "open staging dir `{staging_key}` failed: {e}"
+            )));
+        }
     };
 
-    // Case 1: No `finalize.cbor` exists -> interrupted strictly pre-finalization (M1.2 has no M1.4
-    // resume yet), so clean up abandoned staging payload and reclaim disk space (`P1-11`).
-    if transfer_dir.symlink_metadata(FINALIZE_RECORD_NAME).is_err() {
-        drop(transfer_dir);
-        root.cleanup_transfer_staging(staging_key)?;
-        return Ok(RecoveryOutcome::CleanedAbandonedStaging);
+    // P1-17: Check OS kernel liveness lock before classifying anything as abandoned!
+    let mut lock_opts = OpenOptions::new();
+    lock_opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        lock_opts.mode(0o600);
+    }
+    let lock_file = transfer_dir
+        .open_with(STAGING_LOCK_NAME, &lock_opts)
+        .map_err(|e| TransferError::Io(format!("open staging lock `{staging_key}` failed: {e}")))?
+        .into_std();
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => return Ok(RecoveryOutcome::SkippedLiveTransfer),
+        Err(TryLockError::Error(e)) => {
+            return Err(TransferError::Io(format!(
+                "check staging lock `{staging_key}` failed: {e}"
+            )));
+        }
+    }
+
+    // Case 1: Distinguish `NotFound` from permission/I/O errors on `finalize.cbor` (`P1-17`).
+    match transfer_dir.symlink_metadata(FINALIZE_RECORD_NAME) {
+        Ok(_) => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            drop(lock_file);
+            drop(transfer_dir);
+            root.cleanup_transfer_staging(staging_key)?;
+            return Ok(RecoveryOutcome::CleanedAbandonedStaging);
+        }
+        Err(e) => {
+            return Err(TransferError::Io(format!(
+                "inspect finalize.cbor for `{staging_key}` failed: {e}"
+            )));
+        }
     }
 
     let record = load_record_bounded(&transfer_dir)?;
 
     if let FinalizationPhase::Completed { final_name } = record.phase {
+        drop(lock_file);
         drop(transfer_dir);
-        let _ = root.cleanup_transfer_staging(staging_key);
+        root.cleanup_transfer_staging(staging_key)?;
         return Ok(RecoveryOutcome::RecoveredCompleted { final_name });
     }
 
-    // Case 2: `Finalizing` record exists AND `payload.part` is STILL present -> atomic rename
-    // never happened (strictly pre-commit abandonment in M1.2) -> clean up abandoned staging.
-    if transfer_dir.symlink_metadata(STAGED_PAYLOAD_NAME).is_ok() {
-        drop(transfer_dir);
-        root.cleanup_transfer_staging(staging_key)?;
-        return Ok(RecoveryOutcome::CleanedAbandonedStaging);
+    // Case 2: `Finalizing` record exists AND `payload.part` is STILL present -> rename never ran.
+    match transfer_dir.symlink_metadata(STAGED_PAYLOAD_NAME) {
+        Ok(_) => {
+            drop(lock_file);
+            drop(transfer_dir);
+            root.cleanup_transfer_staging(staging_key)?;
+            return Ok(RecoveryOutcome::CleanedAbandonedStaging);
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(TransferError::Io(format!(
+                "inspect payload.part for `{staging_key}` failed: {e}"
+            )));
+        }
     }
 
     // Case 3: `payload.part` is gone -> rename may have committed! Verify exact candidate inside
@@ -131,8 +182,9 @@ pub fn recover_post_finalization_crash(
         final_name: record.attempted_name.clone(),
     };
     persist_record_durable(&transfer_dir, &completed)?;
+    drop(lock_file);
     drop(transfer_dir);
-    let _ = root.cleanup_transfer_staging(staging_key);
+    root.cleanup_transfer_staging(staging_key)?;
 
     match quality {
         IdentityMatchQuality::Strong => Ok(RecoveryOutcome::RecoveredCompleted {
@@ -146,14 +198,21 @@ pub fn recover_post_finalization_crash(
 }
 
 /// Scan `.dropsite-staging/` on startup, isolating per-record errors so one corrupt entry never
-/// prevents recovery or cleanup of sibling staging directories (`P1-11`).
+/// prevents recovery or cleanup of sibling staging directories (`P1-11`, `P1-17`).
 pub fn recover_all_finalizing(root: &ConfinedReceiveRoot) -> Result<RecoveryReport, TransferError> {
     let mut report = RecoveryReport::default();
     let entries = root
         .staging_dir()
         .entries()
         .map_err(|e| TransferError::Io(format!("read staging entries failed: {e}")))?;
-    for entry in entries.flatten() {
+    for entry_res in entries {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(e) => {
+                report.errors.push(("<entry>".into(), format!("read staging entry failed: {e}")));
+                continue;
+            }
+        };
         let name = entry.file_name();
         let Some(key) = name.to_str() else { continue };
         if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
