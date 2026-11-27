@@ -183,8 +183,12 @@ async fn run_send_flow(
                     Ok(CoreEvent::TransferTerminal { local_id: lid, state, .. }) if lid == local_id => {
                         return Ok(state);
                     }
+                    Ok(CoreEvent::TransferStateChanged { local_id: lid, state, .. }) if lid == local_id => {
+                        eprintln!("TRANSFER_PHASE={}", transfer_phase_label(&state));
+                        let _ = io::stderr().flush();
+                    }
                     Ok(CoreEvent::TransferProgress { local_id: lid, bytes_transferred, total_bytes, .. }) if lid == local_id => {
-                        eprint!("\rTransferred {bytes_transferred}/{total_bytes} bytes");
+                        eprintln!("TRANSFER_PROGRESS bytes={bytes_transferred}/{total_bytes}");
                         let _ = io::stderr().flush();
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
@@ -245,5 +249,21 @@ fn print_transfer_terminal(local_id: u64, state: &TransferState) {
             println!("TRANSFER_FAILED local_id={local_id} reason={reason}");
         }
         _ => {}
+    }
+}
+
+fn transfer_phase_label(state: &TransferState) -> &'static str {
+    match state {
+        TransferState::Offered => "Offered",
+        TransferState::PendingConsent => "PendingConsent",
+        TransferState::Preparing => "Preparing",
+        TransferState::Streaming => "Streaming",
+        TransferState::Finalizing => "Finalizing",
+        TransferState::Completed { .. } => "Completed",
+        TransferState::FinalizedDurabilityUncertain { .. } => "FinalizedDurabilityUncertain",
+        TransferState::CompletionUncertain { .. } => "CompletionUncertain",
+        TransferState::Rejected { .. } => "Rejected",
+        TransferState::Cancelled { .. } => "Cancelled",
+        TransferState::Failed { .. } => "Failed",
     }
 }

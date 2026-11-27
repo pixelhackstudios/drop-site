@@ -11,18 +11,18 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
-    FileRenameInfo, FileRenameInfoEx, FlushFileBuffers, GetFileInformationByHandle,
-    GetFinalPathNameByHandleW, SYNCHRONIZE, SetFileInformationByHandle,
+    FILE_FLAG_WRITE_THROUGH, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
+    FILE_RENAME_INFO_0, FILE_WRITE_DATA, FileRenameInfo, FileRenameInfoEx, FlushFileBuffers,
+    GetFileInformationByHandle, GetFinalPathNameByHandleW, SYNCHRONIZE, SetFileInformationByHandle,
 };
 
-use crate::platform::RenameOutcome;
+use crate::platform::{DurabilityLevel, RenameOutcome, StagedFileEvidence, system_time_to_nanos};
 use crate::{FileIdentity, FreeSpaceProvider, OsFreeSpaceProvider, TransferError};
 
-/// Windows handle-based staging verification, durable flush, and atomic no-clobber rename
-/// (`SetFileInformationByHandle(FileRenameInfoEx)` with `RootDirectory = NULL`, canonical path
-/// resolved from the pinned `root_dir` handle via `GetFinalPathNameByHandleW`, and `Flags = 0` /
-/// `ReplaceIfExists = false`). Isolated `#[allow(unsafe_code)]` per `SECURITY.md` §4.
+/// Windows handle-based staging verification, documented durability (`P1-10`), and atomic
+/// no-clobber rename (`P1-09`). `cap_std::fs::Dir` opens directories without `FILE_SHARE_DELETE`,
+/// preventing deletion or renaming of `root_dir`, `staging_dir`, or `transfer_dir` while pinned.
+/// Isolated `#[allow(unsafe_code)]` FFI wrappers per `SECURITY.md` §4.
 pub(crate) fn verify_staging_dir_security(dir: &Dir) -> Result<(), TransferError> {
     let meta = dir
         .dir_metadata()
@@ -33,16 +33,17 @@ pub(crate) fn verify_staging_dir_security(dir: &Dir) -> Result<(), TransferError
     Ok(())
 }
 
-pub(crate) fn sync_dir_handle(_dir: &Dir) -> Result<(), TransferError> {
-    // On Windows/NTFS, `FlushFileBuffers` on a non-WRITE_DATA directory handle returns
-    // `ERROR_ACCESS_DENIED`; file data is flushed via `FlushFileBuffers` prior to rename and
-    // NTFS metadata transactions are journaled by the filesystem.
-    Ok(())
+/// Unprivileged Win32/NTFS does not provide a non-administrative equivalent to POSIX
+/// `fsync(dir_fd)` that guarantees parent directory index buffers survive sudden power loss.
+/// Report `FileFlushedDirectorySyncUnavailable` honestly (`INV-FS-03`, `P1-10`) rather than
+/// falsely claiming POSIX directory-sync parity.
+pub(crate) fn sync_dir_handle(_dir: &Dir) -> Result<DurabilityLevel, TransferError> {
+    Ok(DurabilityLevel::FileFlushedDirectorySyncUnavailable)
 }
 
 #[allow(unsafe_code)]
 pub(crate) fn sync_file_durable(file: &File) -> Result<(), TransferError> {
-    // SAFETY: `file.as_raw_handle()` is a live Win32 file handle opened for write.
+    // SAFETY: `file.as_raw_handle()` is a live Win32 file handle opened with write access.
     let ok = unsafe { FlushFileBuffers(file.as_raw_handle() as HANDLE) };
     if ok == 0 {
         return Err(TransferError::Io(format!(
@@ -54,7 +55,7 @@ pub(crate) fn sync_file_durable(file: &File) -> Result<(), TransferError> {
 }
 
 #[allow(unsafe_code)]
-pub(crate) fn file_identity_from_handle(file: &File) -> Result<FileIdentity, TransferError> {
+pub(crate) fn file_evidence_from_handle(file: &File) -> Result<StagedFileEvidence, TransferError> {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: `file.as_raw_handle()` is a live Win32 handle and `info` is valid writable memory.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
@@ -64,17 +65,26 @@ pub(crate) fn file_identity_from_handle(file: &File) -> Result<FileIdentity, Tra
             std::io::Error::last_os_error()
         )));
     }
-    Ok(FileIdentity::Windows {
-        volume_serial: info.dwVolumeSerialNumber,
-        file_index_high: info.nFileIndexHigh,
-        file_index_low: info.nFileIndexLow,
+    let meta = file
+        .metadata()
+        .map_err(|e| TransferError::Io(format!("file metadata failed: {e}")))?;
+    Ok(StagedFileEvidence {
+        identity: FileIdentity::Windows {
+            volume_serial: info.dwVolumeSerialNumber,
+            file_index_high: info.nFileIndexHigh,
+            file_index_low: info.nFileIndexLow,
+        },
+        size: meta.len(),
+        nlink: u64::from(info.nNumberOfLinks),
+        mtime_nanos: system_time_to_nanos(meta.modified()),
+        btime_nanos: system_time_to_nanos(meta.created()),
     })
 }
 
 #[allow(unsafe_code)]
 fn final_path_for_dir(dir: &Dir) -> Result<PathBuf, TransferError> {
     let handle = dir.as_raw_handle() as HANDLE;
-    // SAFETY: Querying required length with null buffer / 0 len is documented Win32 usage.
+    // SAFETY: Querying required buffer length with null pointer / 0 length is documented Win32 API.
     let needed = unsafe {
         GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, FILE_NAME_NORMALIZED)
     };
@@ -97,19 +107,26 @@ fn final_path_for_dir(dir: &Dir) -> Result<PathBuf, TransferError> {
     Ok(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
 }
 
+/// Atomic no-clobber rename from pinned `transfer_dir` into pinned `root_dir` (`P1-09`, `P1-10`).
+/// Opens `src_name` exclusively (`share_mode(0)`) with `FILE_FLAG_OPEN_REPARSE_POINT |
+/// FILE_FLAG_WRITE_THROUGH`, verifies kernel `FileIdentity` before rename, executes
+/// `SetFileInformationByHandle(FileRenameInfoEx)` with `Flags = 0` (no-clobber), and calls
+/// post-rename `FlushFileBuffers` on the renamed file handle before releasing it.
 #[allow(unsafe_code)]
 pub(crate) fn atomic_rename_noreplace(
+    transfer_dir: &Dir,
     root_dir: &Dir,
-    _root_path: &Path,
-    src_rel: &str,
-    dst_rel: &str,
+    src_name: &str,
+    dst_name: &str,
     expected_id: FileIdentity,
 ) -> Result<RenameOutcome, TransferError> {
+    let canonical_transfer = final_path_for_dir(transfer_dir)?;
     let canonical_root = final_path_for_dir(root_dir)?;
-    let src_path = canonical_root.join(src_rel.replace('/', "\\"));
+    let src_path = canonical_transfer.join(src_name);
     let src_file = OpenOptions::new()
-        .access_mode(DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .access_mode(DELETE | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_DATA)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_WRITE_THROUGH)
         .open(&src_path)
         .map_err(|e| TransferError::Io(format!("open staged file for rename failed: {e}")))?;
 
@@ -121,15 +138,14 @@ pub(crate) fn atomic_rename_noreplace(
             "staged file became a reparse point or non-regular file".into(),
         ));
     }
-    let actual_id = file_identity_from_handle(&src_file)?;
-    if actual_id != expected_id {
+    let actual_ev = file_evidence_from_handle(&src_file)?;
+    if actual_ev.identity != expected_id {
         return Err(TransferError::Io(
             "staged file identity changed before atomic rename; refusing finalize".into(),
         ));
     }
 
-    // Win32 `SetFileInformationByHandle` requires `RootDirectory = NULL` and a full destination path.
-    let dst_path = canonical_root.join(dst_rel);
+    let dst_path = canonical_root.join(dst_name);
     let wide_dst: Vec<u16> = dst_path.as_os_str().encode_wide().collect();
     let name_bytes = wide_dst
         .len()
@@ -142,8 +158,9 @@ pub(crate) fn atomic_rename_noreplace(
     let mut backing = vec![0u64; total_size.div_ceil(8).max(8)];
 
     // SAFETY: `backing` is 8-byte aligned (>= align_of::<FILE_RENAME_INFO>()) and has length
-    // >= `total_size` bytes. `RootDirectory` is NULL as required by `SetFileInformationByHandle`,
-    // and `Flags = 0` / `ReplaceIfExists = false` guarantees atomic no-clobber semantics.
+    // >= `total_size` bytes. `RootDirectory = NULL` with canonical `\\?\` destination path
+    // resolved from pinned `root_dir` (locked without `FILE_SHARE_DELETE`). `Flags = 0` /
+    // `ReplaceIfExists = false` guarantees atomic no-clobber semantics.
     let ok = unsafe {
         let info_ptr = backing.as_mut_ptr().cast::<FILE_RENAME_INFO>();
         (*info_ptr).Anonymous = FILE_RENAME_INFO_0 { Flags: 0 };
@@ -174,6 +191,10 @@ pub(crate) fn atomic_rename_noreplace(
         res
     };
     if ok != 0 {
+        // Post-rename file flush on the live renamed handle (strongest unprivileged Win32 flush).
+        sync_file_durable(&src_file).map_err(|e| {
+            TransferError::PostRenameFlushFailed(format!("post-rename FlushFileBuffers failed: {e}"))
+        })?;
         return Ok(RenameOutcome::Renamed);
     }
     let err = std::io::Error::last_os_error();

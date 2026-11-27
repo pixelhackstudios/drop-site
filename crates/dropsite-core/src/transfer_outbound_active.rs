@@ -9,17 +9,17 @@ use dropsite_protocol::{
 use dropsite_transfers::{
     PinnedSourceFile, check_space_budget, expected_outboard_bytes, same_filesystem,
 };
-use dropsite_transport::{IrohConnection, IrohRecvStream, IrohSendStream};
+use dropsite_transport::{IrohConnection, IrohSendStream};
 
 use crate::CoreError;
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::state::CoreEvent;
 use crate::transfer_inbound_active::send_protocol_error;
-use crate::transfer_io::publish_transfer_state;
+use crate::transfer_io::{ControlFrameReader, publish_transfer_state};
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{TransferState, TransferView};
 use crate::transfer_stream_send::run_sender_streaming;
-use crate::wire::{read_cbor_frame_with_timeout, write_cbor_frame_with_timeout};
+use crate::wire::write_cbor_frame_with_timeout;
 
 /// Prepare pre-offer pinned source handle and preflight outboard budget BEFORE dialing.
 /// Called inside `tokio::task::spawn_blocking` so filesystem I/O never blocks async workers.
@@ -65,7 +65,7 @@ pub(crate) async fn run_post_accept_sender(
     transfer_id: TransferId,
     outboard_bytes: u64,
     send: &mut IrohSendStream,
-    recv: &mut IrohRecvStream,
+    ctrl_rx: &mut ControlFrameReader,
     cancel_rx: &mut tokio::sync::watch::Receiver<Option<TransferCancelReason>>,
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
@@ -146,7 +146,7 @@ pub(crate) async fn run_post_accept_sender(
         view,
         transfer_id,
         send,
-        recv,
+        ctrl_rx,
         cancel_rx,
     )
     .await
@@ -177,7 +177,7 @@ pub(crate) async fn await_sender_complete(
     view: &mut TransferView,
     tid: TransferId,
     send: &mut IrohSendStream,
-    recv: &mut IrohRecvStream,
+    ctrl_rx: &mut ControlFrameReader,
     cancel_rx: &mut tokio::sync::watch::Receiver<Option<TransferCancelReason>>,
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
@@ -196,7 +196,7 @@ pub(crate) async fn await_sender_complete(
                 reason: format!("local cancel ({reason:?}) after payload FIN; remote state uncertain"),
             }
         }
-        res = read_cbor_frame_with_timeout::<TransferMessage>(recv, MAX_CONTROL_FRAME_BYTES, shared.config.finalize_ack_timeout) => {
+        res = ctrl_rx.next_frame_with_timeout(shared.config.finalize_ack_timeout) => {
             match res {
                 Ok(TransferMessage::Complete(c)) => match fsm.on_complete(&c) {
                     Ok(()) => TransferState::Completed { final_name: view.file_name.clone() },

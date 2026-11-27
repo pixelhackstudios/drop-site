@@ -12,14 +12,13 @@ use tokio::sync::watch;
 
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::transfer_inbound_active::{finalize_transfer_record, send_protocol_error};
-use crate::transfer_io::classify_control_read_error;
+use crate::transfer_io::{ControlFrameReader, classify_control_read_error};
 use crate::transfer_outbound_active::{run_post_accept_sender, send_cancel};
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{TransferState, TransferView, WireTransferKey};
 use crate::wire::{
-    connect_ticket_with_timeout, open_bi_with_timeout, read_cbor_frame_with_timeout,
-    run_identity_handshake_with_timeout, write_cbor_frame_with_timeout,
-    write_stream_kind_with_timeout,
+    connect_ticket_with_timeout, open_bi_with_timeout, run_identity_handshake_with_timeout,
+    write_cbor_frame_with_timeout, write_stream_kind_with_timeout,
 };
 
 pub(crate) use crate::transfer_outbound_active::{allocate_local_transfer_id, pin_source_for_send};
@@ -135,7 +134,7 @@ pub(crate) async fn run_outbound_transfer(
     }
 
     let setup_timeout = shared.config.stream_setup_timeout;
-    let (mut send, mut recv) = tokio::select! {
+    let (mut send, recv) = tokio::select! {
         biased;
         Ok(()) = cancel_rx.changed() => {
             conn.close(5, b"transfer-cancelled");
@@ -173,6 +172,7 @@ pub(crate) async fn run_outbound_transfer(
         return;
     }
 
+    let mut ctrl_rx = ControlFrameReader::new(recv, MAX_CONTROL_FRAME_BYTES);
     let final_state = tokio::select! {
         biased;
         Ok(()) = cancel_rx.changed() => {
@@ -180,11 +180,7 @@ pub(crate) async fn run_outbound_transfer(
             send_cancel(&mut send, transfer_id, reason, setup_timeout).await;
             TransferState::Cancelled { reason: format!("{reason:?}") }
         }
-        resp = read_cbor_frame_with_timeout::<TransferMessage>(
-            &mut recv,
-            MAX_CONTROL_FRAME_BYTES,
-            shared.config.transfer_consent_timeout,
-        ) => {
+        resp = ctrl_rx.next_frame_with_timeout(shared.config.transfer_consent_timeout) => {
             match resp {
                 Ok(msg) => {
                     if let Err(e) = msg.validate_bounds() {
@@ -214,7 +210,7 @@ pub(crate) async fn run_outbound_transfer(
                                             transfer_id,
                                             outboard_bytes,
                                             &mut send,
-                                            &mut recv,
+                                            &mut ctrl_rx,
                                             &mut cancel_rx,
                                         )
                                         .await

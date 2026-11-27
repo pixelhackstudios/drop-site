@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use dropsite_identity::{LocalIdentity, TrustStore};
 use dropsite_transfers::{
-    BudgetSnapshot, FreeSpaceProvider, OsFreeSpaceProvider, RecoveryOutcome,
+    BudgetSnapshot, FinalizeFaultHooks, FreeSpaceProvider, OsFreeSpaceProvider, RecoveryReport,
     ResourceBudgetManager, TransferBudgetConfig,
 };
 use dropsite_transport::{DiscoveryEvent, IrohEndpoint, LanTransportConfig};
@@ -43,6 +43,9 @@ pub struct CoreConfig {
     pub free_space: Option<Arc<dyn FreeSpaceProvider>>,
     /// Advertise `Capability::SingleFileTransferV1` in `IdentityHello` and enable M1.2 transfers.
     pub advertise_single_file_transfer: bool,
+    /// Test-only finalization fault/timing hooks (`FinalizeFaultHooks::default()` in production).
+    #[doc(hidden)]
+    pub finalize_fault_hooks: FinalizeFaultHooks,
 }
 
 impl std::fmt::Debug for CoreConfig {
@@ -76,6 +79,7 @@ impl Default for CoreConfig {
             transfer_budgets: TransferBudgetConfig::default(),
             free_space: None,
             advertise_single_file_transfer: true,
+            finalize_fault_hooks: FinalizeFaultHooks::default(),
         }
     }
 }
@@ -121,7 +125,7 @@ impl CoreHandle {
         self.shared.budgets.snapshot()
     }
 
-    pub async fn recover_receive_dir(&self) -> Result<Vec<(String, RecoveryOutcome)>, CoreError> {
+    pub async fn recover_receive_dir(&self) -> Result<RecoveryReport, CoreError> {
         crate::transfer_io::run_startup_recovery(self.shared.config.receive_dir.clone()).await
     }
 
@@ -161,28 +165,31 @@ pub async fn start_core_with_config(
     config: CoreConfig,
 ) -> Result<CoreHandle, CoreError> {
     let endpoint = IrohEndpoint::bind(config.transport.clone()).await?;
-    if let Ok(recovered) = crate::transfer_io::run_startup_recovery(config.receive_dir.clone()).await
-        && !recovered.is_empty()
-    {
-        tracing::info!(count = recovered.len(), "recovered post-finalization transfers on startup");
+    let mut startup_recovery_errors = Vec::new();
+    match crate::transfer_io::run_startup_recovery(config.receive_dir.clone()).await {
+        Ok(report) => {
+            if !report.outcomes.is_empty() {
+                tracing::info!(count = report.outcomes.len(), "startup staging recovery processed entries");
+            }
+            for (key, err) in report.errors {
+                tracing::warn!(staging_key = %key, error = %err, "startup recovery entry failed");
+                startup_recovery_errors.push(format!("{key}: {err}"));
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "startup recovery scan failed");
+            startup_recovery_errors.push(e.to_string());
+        }
     }
     let ticket_str = endpoint.connection_ticket()?.encode_string()?;
     let trusted_devices = trust.list_trusted()?;
     let initial = CoreSnapshot {
-        seq: 1,
-        user_id: identity.user_id(),
-        device_id: identity.device_id(),
-        device_label: identity.certificate().device_label.clone(),
-        connection_ticket: ticket_str,
-        discovered_peers: BTreeMap::new(),
-        trusted_devices,
-        pending_pairings: BTreeMap::new(),
-        pending_transfer_offers: BTreeMap::new(),
-        active_transfers: BTreeMap::new(),
-        terminal_transfers: VecDeque::new(),
-        latest_terminal_seq: 0,
-        oldest_retained_terminal_seq: None,
-        evicted_terminal_count: 0,
+        seq: 1, user_id: identity.user_id(), device_id: identity.device_id(),
+        device_label: identity.certificate().device_label.clone(), connection_ticket: ticket_str,
+        discovered_peers: BTreeMap::new(), trusted_devices, pending_pairings: BTreeMap::new(),
+        pending_transfer_offers: BTreeMap::new(), active_transfers: BTreeMap::new(),
+        terminal_transfers: VecDeque::new(), latest_terminal_seq: 0,
+        oldest_retained_terminal_seq: None, evicted_terminal_count: 0, startup_recovery_errors,
     };
 
     let budgets = ResourceBudgetManager::new(config.transfer_budgets.clone());
@@ -240,22 +247,12 @@ pub async fn start_core_with_config(
                 match ev {
                     DiscoveryEvent::Discovered(ann) => {
                         let p = ann.principal;
-                        let seq = mutate_snapshot(&disc_shared, |st| {
-                            st.discovered_peers.insert(p, ann);
-                        })
-                        .await;
-                        let _ = disc_shared
-                            .event_tx
-                            .send(CoreEvent::PeerDiscovered { seq, principal: p });
+                        let seq = mutate_snapshot(&disc_shared, |st| { st.discovered_peers.insert(p, ann); }).await;
+                        let _ = disc_shared.event_tx.send(CoreEvent::PeerDiscovered { seq, principal: p });
                     }
                     DiscoveryEvent::Expired(p) => {
-                        let seq = mutate_snapshot(&disc_shared, |st| {
-                            st.discovered_peers.remove(&p);
-                        })
-                        .await;
-                        let _ = disc_shared
-                            .event_tx
-                            .send(CoreEvent::PeerExpired { seq, principal: p });
+                        let seq = mutate_snapshot(&disc_shared, |st| { st.discovered_peers.remove(&p); }).await;
+                        let _ = disc_shared.event_tx.send(CoreEvent::PeerExpired { seq, principal: p });
                     }
                 }
             }

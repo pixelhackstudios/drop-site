@@ -8,19 +8,20 @@ use dropsite_protocol::{
     TransferMessage,
 };
 use dropsite_transfers::{
-    ConfinedReceiveRoot, FinalizeOutcome, StagedTransfer, finalize_transfer_durable,
+    ConfinedReceiveRoot, FinalizeOutcome, StagedTransfer, finalize_transfer_durable_with_hooks,
 };
 use dropsite_transport::IrohSendStream;
 use tokio::sync::watch;
 
 use crate::engine::RuntimeShared;
 use crate::transfer_inbound_active::{send_protocol_error, send_transfer_cancel};
-use crate::transfer_io::publish_transfer_state;
+use crate::transfer_io::{ControlFrameReader, classify_control_read_error, publish_transfer_state};
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{TransferState, TransferView};
 use crate::wire::write_cbor_frame_with_timeout;
 
-/// Phase 4 durable atomic finalization respecting the pre-commit vs post-commit boundary.
+/// Phase 4 durable atomic finalization enforcing exact pre-commit vs post-commit ordering across
+/// local cancel, trust revocation, AND authoritative remote control frames (`P1-12`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_receiver_finalize(
     shared: &Arc<RuntimeShared>,
@@ -31,15 +32,16 @@ pub(crate) async fn run_receiver_finalize(
     view: &mut TransferView,
     tid: TransferId,
     send: &mut IrohSendStream,
+    ctrl_rx: &mut ControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
     cancel_flag: Arc<AtomicBool>,
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
-    let tid_hex = view.transfer_id_hex.clone();
+    let staging_key = staged.staging_key.clone();
 
     if fsm.on_payload_verified().is_err() {
         drop(staged);
-        cleanup_staging_async(recv_root, tid_hex).await;
+        cleanup_staging_async(recv_root, staging_key).await;
         return TransferState::Failed { reason: "invalid receiver finalizing transition".into() };
     }
     view.bytes_transferred = view.total_bytes;
@@ -47,29 +49,67 @@ pub(crate) async fn run_receiver_finalize(
 
     if let Some(term) = check_auth_or_cancel(shared, view.local_id, view.peer_device_id, send, tid, setup_timeout).await {
         drop(staged);
-        cleanup_staging_async(recv_root, tid_hex).await;
+        cleanup_staging_async(recv_root, staging_key).await;
         return term;
     }
 
     let desired_name = view.file_name.clone();
     let total_bytes = view.total_bytes;
+    let hooks = shared.config.finalize_fault_hooks;
     let mut fin_task = tokio::task::spawn_blocking({
         let rr = recv_root.clone();
         let cf = cancel_flag.clone();
-        move || finalize_transfer_durable(&rr, staged, &desired_name, total_bytes, bao_root, &cf)
-    });
-    let fin_res = tokio::select! {
-        biased;
-        Ok(()) = cancel_rx.changed() => {
-            cancel_flag.store(true, Ordering::SeqCst);
-            fin_task.await
+        move || {
+            finalize_transfer_durable_with_hooks(
+                &rr, staged, &desired_name, total_bytes, bao_root, &cf, hooks,
+            )
         }
-        res = &mut fin_task => res,
+    });
+
+    // P1-12: Continue observing local cancel/revoke AND remote control frames while finalizing!
+    // Always join `fin_task` so post-commit files are preserved and worker permits drop cleanly.
+    let mut local_cancelled = false;
+    let mut remote_abort: Option<TransferState> = None;
+    let mut ctrl_closed = false;
+
+    let fin_res = loop {
+        tokio::select! {
+            biased;
+            Ok(()) = cancel_rx.changed(), if !local_cancelled => {
+                local_cancelled = true;
+                cancel_flag.store(true, Ordering::SeqCst);
+            }
+            remote = ctrl_rx.next_frame(), if !ctrl_closed && remote_abort.is_none() => {
+                match remote {
+                    Ok(msg) => {
+                        let st = handle_terminal_or_bad_recv_msg(fsm, &msg, send, tid, setup_timeout, "Finalizing").await;
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        remote_abort = Some(st);
+                    }
+                    Err(e) => {
+                        // Transport EOF/reset during finalization does NOT abort an already-verified payload
+                        // unless it is a protocol violation; stop polling the closed control stream.
+                        if matches!(e, crate::CoreError::Protocol(_)) {
+                            let st = classify_control_read_error(e, send, tid, setup_timeout, "Finalizing").await;
+                            cancel_flag.store(true, Ordering::SeqCst);
+                            remote_abort = Some(st);
+                        } else {
+                            ctrl_closed = true;
+                        }
+                    }
+                }
+            }
+            res = &mut fin_task => break res,
+        }
     };
 
     match fin_res {
-        Ok(Ok(FinalizeOutcome::DurablyCompleted { final_name })) => {
-            if let Ok(complete) = fsm.on_durably_finalized() {
+        Ok(Ok(FinalizeOutcome::DurablyCompleted { final_name, durability })) => {
+            // Commit boundary crossed! Preserve file even if a cancel raced post-rename.
+            view.durability = Some(durability);
+            if remote_abort.is_none()
+                && let Ok(complete) = fsm.on_durably_finalized()
+            {
                 let _ = write_cbor_frame_with_timeout(
                     send,
                     &TransferMessage::Complete(complete),
@@ -88,17 +128,20 @@ pub(crate) async fn run_receiver_finalize(
             TransferState::FinalizedDurabilityUncertain { final_name, reason }
         }
         Ok(Ok(FinalizeOutcome::CancelledBeforeCommit)) => {
+            if let Some(st) = remote_abort {
+                return st;
+            }
             let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
             send_transfer_cancel(send, tid, reason, setup_timeout).await;
             TransferState::Cancelled { reason: format!("{reason:?}") }
         }
         Ok(Err(e)) => {
-            cleanup_staging_async(recv_root, tid_hex).await;
+            cleanup_staging_async(recv_root, staging_key).await;
             send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
             TransferState::Failed { reason: format!("finalization failed: {e}") }
         }
         Err(e) => {
-            cleanup_staging_async(recv_root, tid_hex).await;
+            cleanup_staging_async(recv_root, staging_key).await;
             send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
             TransferState::Failed { reason: format!("finalization worker panicked: {e}") }
         }
@@ -131,8 +174,8 @@ pub(crate) async fn check_auth_or_cancel(
     }
 }
 
-pub(crate) async fn cleanup_staging_async(root: Arc<ConfinedReceiveRoot>, tid_hex: String) {
-    let _ = tokio::task::spawn_blocking(move || root.cleanup_transfer_staging(&tid_hex)).await;
+pub(crate) async fn cleanup_staging_async(root: Arc<ConfinedReceiveRoot>, staging_key: String) {
+    let _ = tokio::task::spawn_blocking(move || root.cleanup_transfer_staging(&staging_key)).await;
 }
 
 pub(crate) async fn handle_terminal_or_bad_recv_msg(

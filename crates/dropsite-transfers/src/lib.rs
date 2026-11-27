@@ -1,15 +1,10 @@
 #![deny(unsafe_code)]
 
-//! Transport-independent single-file transfer domain logic, validation, resource budgets,
-//! pre-offer source pinning, disk-backed Bao verified streaming, pinned-handle filesystem
-//! confinement, and crash-safe atomic no-clobber finalization (`MODULARITY.md`, `INVARIANTS.md`).
+//! DropSite transfer validation, resource budgets, streaming Bao I/O, and filesystem safety.
 //!
-//! Zero networking/transport dependencies (`iroh`, `quinn`) and zero GUI dependencies.
-//!
-//! `unsafe` policy (`SECURITY.md` §4): zero `unsafe` on Linux (uses safe `rustix` + `cap-std`).
-//! Isolated, documented `#[allow(unsafe_code)]` FFI wrappers are used ONLY for macOS
-//! (`renameatx_np`, `F_FULLFSYNC`) and Windows (`GetFileInformationByHandle`,
-//! `GetDiskFreeSpaceExW`, `GetVolumePathNameW`, `FlushFileBuffers`, `SetFileInformationByHandle`).
+//! Strictly transport-independent (`MODULARITY.md`): zero dependencies on `iroh`, `quinn`,
+//! `dropsite-transport`, or GUI crates. Linux implementation is 100% safe Rust; isolated
+//! `#[allow(unsafe_code)]` FFI wrappers exist only on macOS/Windows per `SECURITY.md` §4.
 
 mod bao_slab;
 pub mod bao_stream;
@@ -21,56 +16,69 @@ pub mod fs;
 pub mod metadata;
 pub mod path_guard;
 mod platform;
+pub mod recovery;
 pub mod source_pin;
 
 use thiserror::Error;
 
-pub use bao_stream::{
-    DEFAULT_SLAB_BYTES, DiskBackedOutboard, stream_recv_verified, stream_send_verified,
+pub use bao_slab::{
+    DEFAULT_SLAB_BYTES, OUTBOARD_SLAB_BYTES, RECEIVER_STREAM_BUFFER_BYTES,
+    SENDER_PREP_BUFFER_BYTES, SENDER_STREAM_BUFFER_BYTES,
 };
+pub use bao_stream::{DiskBackedOutboard, stream_recv_verified, stream_send_verified};
 pub use budget::{
     ActiveTransferPermit, BudgetSnapshot, BufferPoolPermit, ConnectionPermit, HashWorkerPermit,
     OpenFilePermit, OutboardSpacePermit, PendingOfferPermit, ResourceBudgetManager,
     StagingSpacePermit, StreamAdmissionPermit, TransferBudgetConfig,
 };
-pub use confinement::{ConfinedReceiveRoot, STAGING_DIR_NAME, StagedTransfer, candidate_name};
+pub use confinement::{
+    ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES, STAGED_PAYLOAD_NAME, STAGING_DIR_NAME,
+    StagedTransfer, candidate_name,
+};
 pub use durability::{
-    FinalizationPhase, FinalizationRecord, FinalizeFaultHooks, FinalizeOutcome, RecoveryOutcome,
-    finalize_transfer_durable, finalize_transfer_durable_with_hooks, recover_all_finalizing,
-    recover_post_finalization_crash, stream_blake3_file,
+    FinalizationPhase, FinalizationRecord, FinalizeFaultHooks, FinalizeOutcome,
+    MAX_FINALIZE_RECORD_BYTES, finalize_transfer_durable, finalize_transfer_durable_with_hooks,
+    stream_blake3_file,
 };
 pub use fs::{
-    FileIdentity, FreeSpaceProvider, MockFreeSpaceProvider, OsFreeSpaceProvider,
-    TransferDataSink, TransferDataSource, check_space_budget, same_filesystem,
+    FileIdentity, FreeSpaceProvider, MockFreeSpaceProvider, OsFreeSpaceProvider, TransferDataSink,
+    TransferDataSource, check_space_budget, same_filesystem,
 };
 pub use metadata::{BAO_BLOCK_SIZE, ValidatedSingleFileOffer, expected_outboard_bytes};
 pub use path_guard::{ValidatedFileName, sanitize_terminal_text};
+pub use platform::{DurabilityLevel, RenameOutcome, StagedFileEvidence};
+pub use recovery::{
+    IdentityMatchQuality, RecoveryOutcome, RecoveryReport, recover_all_finalizing,
+    recover_post_finalization_crash, verify_recovery_evidence,
+};
 pub use source_pin::PinnedSourceFile;
 
 #[derive(Debug, Error)]
 pub enum TransferError {
-    #[error("invalid transfer filename: {0}")]
+    #[error("invalid file name: {0}")]
     InvalidFileName(String),
     #[error("protocol error: {0}")]
     Protocol(#[from] dropsite_protocol::ProtocolError),
     #[error("resource budget exceeded: {0}")]
     BudgetExceeded(String),
-    #[error("insufficient storage space: need {required} bytes (with {floor} floor), available {available} bytes")]
+    #[error("insufficient storage: required {required} + floor {floor} > available {available}")]
     InsufficientStorage {
         required: u64,
         floor: u64,
         available: u64,
     },
-    #[error("source file integrity violation: {0}")]
+    #[error("source file mutated or replaced: {0}")]
     SourceMutated(String),
-    #[error("verified streaming integrity mismatch: {0}")]
+    #[error("unsupported source file type: {0}")]
+    UnsupportedSourceType(String),
+    #[error("unsupported platform operation: {0}")]
+    UnsupportedPlatform(String),
+    #[error("payload integrity mismatch: {0}")]
     IntegrityMismatch(String),
     #[error("transfer cancelled")]
     Cancelled,
-    #[error("unsupported source file type: {0}")]
-    UnsupportedSourceType(String),
+    #[error("post-rename durability flush failed: {0}")]
+    PostRenameFlushFailed(String),
     #[error("filesystem error: {0}")]
     Io(String),
-    #[error("platform capability unavailable: {0}")]
-    UnsupportedPlatform(String),
 }

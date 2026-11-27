@@ -1,23 +1,25 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use dropsite_protocol::{
-    ErrorCode, MAX_CONTROL_FRAME_BYTES, ReceiverTransferFsm, TransferCancelReason, TransferId,
-    TransferMessage,
+    ErrorCode, ReceiverTransferFsm, TransferCancelReason, TransferId, TransferMessage,
 };
 use dropsite_transfers::{
-    ConfinedReceiveRoot, DEFAULT_SLAB_BYTES, TransferError, stream_recv_verified,
+    ConfinedReceiveRoot, RECEIVER_STREAM_BUFFER_BYTES, StagedTransfer, TransferError,
+    stream_recv_verified,
 };
-use dropsite_transport::{IrohRecvStream, IrohSendStream};
+use dropsite_transport::IrohSendStream;
+use rand::RngCore;
+use rand::rngs::OsRng;
 use tokio::sync::watch;
 
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::transfer_inbound_active::{send_protocol_error, send_transfer_cancel};
 use crate::transfer_io::{
-    ControlWriteAbort, IrohTransferSource, PROGRESS_COALESCE_INTERVAL, PrepareProgressLimiter,
-    ProgressCoalescer, classify_control_read_error, publish_transfer_state,
+    ControlFrameReader, ControlWriteAbort, IrohTransferSource, PROGRESS_COALESCE_INTERVAL,
+    PrepareProgressLimiter, ProgressCoalescer, classify_control_read_error, publish_transfer_state,
     write_control_cancellable,
 };
 use crate::transfer_state::{TransferState, TransferView, WireTransferKey};
@@ -25,7 +27,6 @@ use crate::transfer_stream_recv_fin::{
     check_auth_or_cancel, cleanup_staging_async, handle_terminal_or_bad_recv_msg,
     run_receiver_finalize,
 };
-use crate::wire::read_cbor_frame;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_receiver_streaming(
@@ -36,7 +37,7 @@ pub(crate) async fn run_receiver_streaming(
     view: &mut TransferView,
     tid: TransferId,
     send: &mut IrohSendStream,
-    recv: &mut IrohRecvStream,
+    ctrl_rx: &mut ControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
@@ -58,7 +59,7 @@ pub(crate) async fn run_receiver_streaming(
                 send_transfer_cancel(send, tid, TransferCancelReason::TimedOut, setup_timeout).await;
                 return TransferState::Failed { reason: "transfer idle timeout awaiting Ready".into() };
             }
-            remote = read_cbor_frame::<TransferMessage>(recv, MAX_CONTROL_FRAME_BYTES) => {
+            remote = ctrl_rx.next_frame() => {
                 let msg = match remote {
                     Ok(m) => m,
                     Err(e) => return classify_control_read_error(e, send, tid, setup_timeout, "Preparing").await,
@@ -93,28 +94,30 @@ pub(crate) async fn run_receiver_streaming(
         }
     };
 
-    // Re-check trust & cancel BEFORE creating staging files on disk.
     if let Some(term) = check_auth_or_cancel(shared, view.local_id, view.peer_device_id, send, tid, setup_timeout).await {
         return term;
     }
 
-    // Phase 2: Open pinned receive root, create exclusive staging file, register data rendezvous.
+    // Phase 2: Receiver-owned random staging key (independent of sender wire TransferId!).
     let Ok(open_permit) = shared.budgets.try_acquire_open_file() else {
         send_transfer_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
         return TransferState::Cancelled { reason: "OpenFileLimit".into() };
     };
-    let tid_hex = view.transfer_id_hex.clone();
+    let mut key_bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut key_bytes);
+    let staging_key = hex::encode(key_bytes);
+
     let stage_res = tokio::task::spawn_blocking({
         let dir = receive_dir.clone();
-        let tid_h = tid_hex.clone();
+        let sk = staging_key.clone();
         move || {
             let root = Arc::new(ConfinedReceiveRoot::open(&dir)?);
-            let staged = root.create_staged_transfer(&tid_h, open_permit)?;
+            let staged = root.create_staged_transfer(&sk, open_permit)?;
             Ok::<_, TransferError>((root, staged))
         }
     })
     .await;
-    let (recv_root, mut staged) = match stage_res {
+    let (recv_root, staged) = match stage_res {
         Ok(Ok(pair)) => pair,
         Ok(Err(e)) => {
             send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
@@ -129,12 +132,12 @@ pub(crate) async fn run_receiver_streaming(
     let data_rx = shared.transfer_registry.lock().await.register_data_rendezvous(wire_key);
     let Ok(start) = fsm.on_local_start() else {
         drop(staged);
-        cleanup_staging_async(recv_root, tid_hex).await;
+        cleanup_staging_async(recv_root, staging_key).await;
         return TransferState::Failed { reason: "invalid receiver start transition".into() };
     };
     if let Err(abort) = write_control_cancellable(send, &TransferMessage::Start(start), setup_timeout, cancel_rx).await {
         drop(staged);
-        cleanup_staging_async(recv_root, tid_hex).await;
+        cleanup_staging_async(recv_root, staging_key).await;
         return match abort {
             ControlWriteAbort::Cancelled(r) => TransferState::Cancelled { reason: format!("{r:?}") },
             ControlWriteAbort::Error(e) => TransferState::Failed { reason: format!("send TransferStart failed: {e}") },
@@ -144,12 +147,12 @@ pub(crate) async fn run_receiver_streaming(
     view.bao_root_hex = Some(hex::encode(bao_root));
     publish_transfer_state(shared, view, TransferState::Streaming).await;
 
-    // Phase 3: Rendezvous unidirectional Bao data stream and verify every block incrementally.
+    // Phase 3: Rendezvous uni Bao data stream and verify every block with exact P1-13 permits (512 KiB).
     let mut data_recv = tokio::select! {
         biased;
         Ok(()) = cancel_rx.changed() => {
             drop(staged);
-            cleanup_staging_async(recv_root, tid_hex).await;
+            cleanup_staging_async(recv_root, staging_key).await;
             let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
             send_transfer_cancel(send, tid, reason, setup_timeout).await;
             return TransferState::Cancelled { reason: format!("{reason:?}") };
@@ -158,14 +161,14 @@ pub(crate) async fn run_receiver_streaming(
             Ok(Ok(stream)) => stream,
             _ => {
                 drop(staged);
-                cleanup_staging_async(recv_root, tid_hex).await;
+                cleanup_staging_async(recv_root, staging_key).await;
                 send_transfer_cancel(send, tid, TransferCancelReason::TimedOut, setup_timeout).await;
                 return TransferState::Failed { reason: "timed out awaiting data stream".into() };
             }
         },
-        remote = read_cbor_frame::<TransferMessage>(recv, MAX_CONTROL_FRAME_BYTES) => {
+        remote = ctrl_rx.next_frame() => {
             drop(staged);
-            cleanup_staging_async(recv_root, tid_hex).await;
+            cleanup_staging_async(recv_root, staging_key).await;
             return match remote {
                 Ok(m) => handle_terminal_or_bad_recv_msg(fsm, &m, send, tid, setup_timeout, "AwaitingData").await,
                 Err(e) => classify_control_read_error(e, send, tid, setup_timeout, "AwaitingData").await,
@@ -173,14 +176,15 @@ pub(crate) async fn run_receiver_streaming(
         }
     };
 
-    let Ok(buf_permit) = shared.budgets.try_reserve_buffer_bytes(DEFAULT_SLAB_BYTES) else {
+    let Ok(buf_permit) = shared.budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES) else {
         let _ = data_recv.stop(5);
         drop(staged);
-        cleanup_staging_async(recv_root, tid_hex).await;
+        cleanup_staging_async(recv_root, staging_key).await;
         send_transfer_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
         return TransferState::Cancelled { reason: "BufferPoolLimit".into() };
     };
 
+    let StagedTransfer { staging_key, transfer_dir, payload_file, _open_permit } = staged;
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let bytes_received = Arc::new(AtomicU64::new(0));
     let mut coalescer = ProgressCoalescer::new();
@@ -189,21 +193,13 @@ pub(crate) async fn run_receiver_streaming(
     let mut last_seen = 0u64;
     let mut last_progress_at = Instant::now();
 
-    let recv_outcome: Result<(), TransferState> = {
+    let recv_outcome: Result<std::fs::File, TransferState> = {
         let mut src = IrohTransferSource(&mut data_recv);
         let recv_fut = stream_recv_verified(
-            &mut src,
-            bao_root,
-            view.total_bytes,
-            &mut staged.payload_file,
-            cancel_flag.clone(),
-            bytes_received.clone(),
-            buf_permit,
+            &mut src, bao_root, view.total_bytes, payload_file, cancel_flag.clone(),
+            bytes_received.clone(), buf_permit,
         );
         tokio::pin!(recv_fut);
-        // Pin control-stream read OUTSIDE the progress loop so 50ms ticks NEVER drop partial frames!
-        let remote_ctrl = read_cbor_frame::<TransferMessage>(recv, MAX_CONTROL_FRAME_BYTES);
-        tokio::pin!(remote_ctrl);
         loop {
             tokio::select! {
                 biased;
@@ -213,14 +209,9 @@ pub(crate) async fn run_receiver_streaming(
                     break Err(TransferState::Cancelled { reason: format!("{reason:?}") });
                 }
                 res = &mut recv_fut => break match res {
-                    Ok(()) => Ok(()),
+                    Ok(synced_file) => Ok(synced_file),
                     Err(TransferError::IntegrityMismatch(m)) if m.contains("truncated/IO") => {
-                        if let Ok(Ok(msg)) = tokio::time::timeout(
-                            std::time::Duration::from_millis(400),
-                            &mut remote_ctrl,
-                        )
-                        .await
-                        {
+                        if let Ok(msg) = ctrl_rx.next_frame_with_timeout(Duration::from_millis(400)).await {
                             Err(handle_terminal_or_bad_recv_msg(fsm, &msg, send, tid, setup_timeout, "Streaming").await)
                         } else {
                             send_transfer_cancel(send, tid, TransferCancelReason::IntegrityFailed, setup_timeout).await;
@@ -241,7 +232,7 @@ pub(crate) async fn run_receiver_streaming(
                         Err(TransferState::Failed { reason: format!("streaming recv error: {e}") })
                     }
                 },
-                remote = &mut remote_ctrl => {
+                remote = ctrl_rx.next_frame() => {
                     cancel_flag.store(true, Ordering::SeqCst);
                     break Err(match remote {
                         Ok(m) => handle_terminal_or_bad_recv_msg(fsm, &m, send, tid, setup_timeout, "Streaming").await,
@@ -263,28 +254,24 @@ pub(crate) async fn run_receiver_streaming(
             }
         }
     };
-    if let Err(term_state) = recv_outcome {
-        let local_cancel = *cancel_rx.borrow();
-        if let Some(reason) = local_cancel {
-            send_transfer_cancel(send, tid, reason, setup_timeout).await;
+    let synced_file = match recv_outcome {
+        Ok(f) => f,
+        Err(term_state) => {
+            let local_cancel = *cancel_rx.borrow();
+            if let Some(reason) = local_cancel {
+                send_transfer_cancel(send, tid, reason, setup_timeout).await;
+            }
+            let _ = data_recv.stop(5);
+            drop(transfer_dir);
+            drop(_open_permit);
+            cleanup_staging_async(recv_root, staging_key).await;
+            return term_state;
         }
-        let _ = data_recv.stop(5);
-        drop(staged);
-        cleanup_staging_async(recv_root, tid_hex).await;
-        return term_state;
-    }
+    };
 
+    let staged_ready = StagedTransfer { staging_key, transfer_dir, payload_file: synced_file, _open_permit };
     run_receiver_finalize(
-        shared,
-        recv_root,
-        staged,
-        bao_root,
-        fsm,
-        view,
-        tid,
-        send,
-        cancel_rx,
-        cancel_flag,
+        shared, recv_root, staged_ready, bao_root, fsm, view, tid, send, ctrl_rx, cancel_rx, cancel_flag,
     )
     .await
 }

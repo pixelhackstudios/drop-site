@@ -18,13 +18,10 @@ use crate::transfer_inbound_active::{
     finalize_transfer_record, run_post_consent_receiver, send_protocol_error, send_reject,
     send_transfer_cancel,
 };
-use crate::transfer_io::classify_control_read_error;
+use crate::transfer_io::{ControlFrameReader, classify_control_read_error};
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{TransferDirection, TransferState, TransferView, WireTransferKey};
-use crate::wire::{
-    VerifiedPeerSession, read_cbor_frame, read_cbor_frame_with_timeout,
-    write_cbor_frame_with_timeout,
-};
+use crate::wire::{VerifiedPeerSession, read_cbor_frame_with_timeout, write_cbor_frame_with_timeout};
 
 /// Handle an inbound `STREAM_KIND_TRANSFER_CONTROL` (`0x04`) stream.
 /// Enforces pre-decode trust check (`INV-SEC-03`), capability gate, atomic trust-synchronized
@@ -165,6 +162,7 @@ pub(crate) async fn handle_inbound_transfer_control(
         bytes_transferred: 0,
         state: TransferState::PendingConsent,
         bao_root_hex: None,
+        durability: None,
     };
     let seq = mutate_snapshot(&shared, |st| {
         st.pending_transfer_offers.insert(local_id, view.clone());
@@ -180,7 +178,8 @@ pub(crate) async fn handle_inbound_transfer_control(
         total_bytes: view.total_bytes,
     });
 
-    // 6. Await explicit user consent, peer cancel/error (FSM-validated!), local cancel/revoke, or timeout.
+    // 6. Await explicit user consent using a cancellation-safe ControlFrameReader preserved across phases.
+    let mut ctrl_rx = ControlFrameReader::new(recv, MAX_CONTROL_FRAME_BYTES);
     let consent_deadline = tokio::time::sleep(shared.config.transfer_consent_timeout);
     tokio::pin!(consent_deadline);
     let mut consent_rx = consent_rx;
@@ -202,7 +201,7 @@ pub(crate) async fn handle_inbound_transfer_control(
                         &mut view,
                         pending_permit,
                         &mut send,
-                        &mut recv,
+                        &mut ctrl_rx,
                         &mut cancel_rx,
                     )
                     .await
@@ -223,7 +222,7 @@ pub(crate) async fn handle_inbound_transfer_control(
                 Err(_) => TransferState::Cancelled { reason: "consent channel closed".into() },
             }
         }
-        remote = read_cbor_frame::<TransferMessage>(&mut recv, MAX_CONTROL_FRAME_BYTES) => {
+        remote = ctrl_rx.next_frame() => {
             match remote {
                 Ok(m) => validate_consent_peer_msg(&mut fsm, &m, &mut send, validated.transfer_id, setup_timeout).await,
                 Err(e) => classify_control_read_error(e, &mut send, validated.transfer_id, setup_timeout, "consent").await,

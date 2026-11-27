@@ -218,6 +218,7 @@ pub(crate) async fn handle_command(
                 bytes_transferred: 0,
                 state: TransferState::Offered,
                 bao_root_hex: None,
+                durability: None,
             };
             let cancel_rx = shared
                 .transfer_registry

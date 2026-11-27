@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use iroh_io::{AsyncSliceReader, AsyncStreamReader, AsyncStreamWriter};
@@ -10,12 +10,19 @@ use crate::{TransferDataSink, TransferDataSource, TransferError};
 
 pub const DEFAULT_SLAB_BYTES: usize = 256 * 1024;
 pub const OUTBOARD_SLAB_BYTES: usize = 64 * 1024;
+/// Exact explicit application-owned buffer capacities (`INV-PERF-03`, `P1-13`):
+/// - Sender prep: 256 KiB source BufReader + 256 KiB outboard BufWriter = 512 KiB.
+/// - Sender stream: 256 KiB source slab + 64 KiB outboard slab + 256 KiB wire slab = 576 KiB.
+/// - Receiver stream: 256 KiB wire slab + 256 KiB staged file write slab = 512 KiB.
+pub const SENDER_PREP_BUFFER_BYTES: usize = 2 * DEFAULT_SLAB_BYTES;
+pub const SENDER_STREAM_BUFFER_BYTES: usize = 2 * DEFAULT_SLAB_BYTES + OUTBOARD_SLAB_BYTES;
+pub const RECEIVER_STREAM_BUFFER_BYTES: usize = 2 * DEFAULT_SLAB_BYTES;
 
 /// Bounded-RAM sliding-window `AsyncSliceReader` over an open `std::fs::File`.
-/// Coalesces small 16 KiB / 64 B `bao-tree` reads into `window_cap` syscalls while keeping
-/// memory strictly $O(1)$ regardless of file size (`INV-PERF-02`).
+/// Fast-path hits serve straight from `win_buf`; cache-miss `window_cap` refills run via
+/// `tokio::task::spawn_blocking` so slow storage never stalls Tokio async worker threads.
 pub(crate) struct SlabFileSliceReader {
-    file: File,
+    file: Arc<Mutex<File>>,
     total_len: u64,
     window_cap: usize,
     win_offset: u64,
@@ -26,7 +33,7 @@ pub(crate) struct SlabFileSliceReader {
 impl SlabFileSliceReader {
     pub fn new(file: File, total_len: u64, window_cap: usize, cancel: Arc<AtomicBool>) -> Self {
         Self {
-            file,
+            file: Arc::new(Mutex::new(file)),
             total_len,
             window_cap: window_cap.max(4096),
             win_offset: 0,
@@ -35,9 +42,12 @@ impl SlabFileSliceReader {
         }
     }
 
-    fn read_slice_sync(&mut self, offset: u64, len: usize) -> io::Result<Bytes> {
+    async fn read_slice_async(&mut self, offset: u64, len: usize) -> io::Result<Bytes> {
         if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "transfer cancelled"));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "transfer cancelled",
+            ));
         }
         if offset >= self.total_len || len == 0 {
             return Ok(Bytes::new());
@@ -45,35 +55,54 @@ impl SlabFileSliceReader {
         let max_avail = (self.total_len - offset) as usize;
         let want = len.min(max_avail);
 
-        // Fast path: served entirely from cached sliding slab window.
+        // Fast path: served entirely from cached sliding slab window (no blocking syscall).
         let win_end = self.win_offset.saturating_add(self.win_buf.len() as u64);
         if offset >= self.win_offset && offset.saturating_add(want as u64) <= win_end {
             let start = (offset - self.win_offset) as usize;
             return Ok(Bytes::copy_from_slice(&self.win_buf[start..start + want]));
         }
 
-        // Refill sliding window starting at `offset` (at least `want`, capped at `window_cap` unless `want` is larger).
+        // Cache miss: offload bounded `window_cap` read to blocking pool so async workers stay responsive.
         let read_len = want.max(self.window_cap).min(max_avail);
-        self.win_buf.resize(read_len, 0);
-        self.file.seek(SeekFrom::Start(offset))?;
-        let mut filled = 0;
-        while filled < read_len {
-            let n = self.file.read(&mut self.win_buf[filled..read_len])?;
-            if n == 0 {
-                break;
+        let file = self.file.clone();
+        let mut buf = std::mem::take(&mut self.win_buf);
+        let cancel = self.cancel.clone();
+        let filled_buf = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "transfer cancelled",
+                ));
             }
-            filled += n;
-        }
-        self.win_buf.truncate(filled);
+            buf.resize(read_len, 0);
+            let mut guard = file
+                .lock()
+                .map_err(|_| io::Error::other("slab reader file mutex poisoned"))?;
+            guard.seek(SeekFrom::Start(offset))?;
+            let mut filled = 0;
+            while filled < read_len {
+                let n = guard.read(&mut buf[filled..read_len])?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            buf.truncate(filled);
+            Ok(buf)
+        })
+        .await
+        .map_err(|e| io::Error::other(format!("blocking slab read task failed: {e}")))??;
+
+        self.win_buf = filled_buf;
         self.win_offset = offset;
-        let take = want.min(filled);
+        let take = want.min(self.win_buf.len());
         Ok(Bytes::copy_from_slice(&self.win_buf[..take]))
     }
 }
 
 impl AsyncSliceReader for SlabFileSliceReader {
     async fn read_at(&mut self, offset: u64, len: usize) -> io::Result<Bytes> {
-        self.read_slice_sync(offset, len)
+        self.read_slice_async(offset, len).await
     }
 
     async fn size(&mut self) -> io::Result<u64> {
@@ -120,7 +149,10 @@ impl<'a, S: TransferDataSink> SlabStreamWriter<'a, S> {
 
     async fn push_bytes(&mut self, data: &[u8]) -> io::Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "transfer cancelled"));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "transfer cancelled",
+            ));
         }
         if self.buf.len() + data.len() >= self.slab_cap {
             if !self.buf.is_empty() {
@@ -177,7 +209,10 @@ impl<'a, S: TransferDataSource> SlabStreamReader<'a, S> {
     async fn read_exact_into(&mut self, mut dst: &mut [u8]) -> io::Result<()> {
         while !dst.is_empty() {
             if self.cancel.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "transfer cancelled"));
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "transfer cancelled",
+                ));
             }
             if self.pos < self.filled {
                 let take = dst.len().min(self.filled - self.pos);

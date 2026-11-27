@@ -1,5 +1,6 @@
 use dropsite_identity::DeviceId;
 use dropsite_protocol::TransferId;
+use dropsite_transfers::DurabilityLevel;
 
 use crate::state::CoreSnapshot;
 
@@ -70,6 +71,8 @@ pub struct TransferView {
     pub bytes_transferred: u64,
     pub state: TransferState,
     pub bao_root_hex: Option<String>,
+    /// Honest platform durability guarantee achieved on receiver finalization (`INV-FS-03`, `P1-10`).
+    pub durability: Option<DurabilityLevel>,
 }
 
 /// Sequence-numbered terminal transfer outcome retained in `CoreSnapshot::terminal_transfers`.

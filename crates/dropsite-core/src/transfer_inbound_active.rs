@@ -12,7 +12,7 @@ use dropsite_transport::{IrohRecvStream, IrohSendStream};
 
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::state::CoreEvent;
-use crate::transfer_io::{ControlWriteAbort, write_control_cancellable};
+use crate::transfer_io::{ControlFrameReader, ControlWriteAbort, write_control_cancellable};
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{
     TransferState, TransferView, WireTransferKey, record_terminal_transfer,
@@ -28,7 +28,7 @@ pub(crate) async fn run_post_consent_receiver(
     view: &mut TransferView,
     pending_permit: PendingOfferPermit,
     send: &mut IrohSendStream,
-    recv: &mut IrohRecvStream,
+    ctrl_rx: &mut ControlFrameReader,
     cancel_rx: &mut tokio::sync::watch::Receiver<Option<TransferCancelReason>>,
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
@@ -120,7 +120,7 @@ pub(crate) async fn run_post_consent_receiver(
         view,
         tid,
         send,
-        recv,
+        ctrl_rx,
         cancel_rx,
     )
     .await

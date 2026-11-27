@@ -67,6 +67,8 @@ pub struct CoreSnapshot {
     pub latest_terminal_seq: u64,
     pub oldest_retained_terminal_seq: Option<u64>,
     pub evicted_terminal_count: u64,
+    /// Surfaced startup crash-recovery errors (`P1-11`; never silently swallowed).
+    pub startup_recovery_errors: Vec<String>,
 }
 
 impl CoreSnapshot {

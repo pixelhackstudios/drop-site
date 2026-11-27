@@ -45,6 +45,20 @@ Every change must uphold:
 - **Dependency & license governance:** All transitive dependencies must remain commercially compatible (`deny.toml`). Audit new dependencies for licensing, advisories, size, and `unsafe` usage.
 - **Observability redaction:** Use structured `tracing` events. Never log private keys, TLS exporter material, SAS codes, file contents, or sensitive paths.
 
+## Cross-Platform Engineering & CI Accountability
+
+DropSite is a cross-platform product. Successful Linux execution alone does not establish cross-platform correctness.
+
+- **Platform API verification:** Before implementing or modifying platform-specific APIs, FFI bindings, filesystem primitives, or conditional compilation paths, verify the exact contracts against authoritative OS documentation and the dependency versions in `Cargo.lock`. Do not implement platform-specific behavior from memory or assumption.
+- **Platform-conditional audit:** Before declaring a change ready, inspect all affected `#[cfg(...)]` paths, imports, dependencies, access flags, handle-sharing semantics, structure layouts, error handling, and filesystem assumptions.
+- **Portable regression design:** Tests must not depend on incidental filesystem behavior, scheduling order, timestamp precision, inode allocation patterns, or host-specific defaults unless those behaviors are the explicit subject of the test.
+- **Failed tests are evidence:** When a test exposes an unexpected platform behavior, investigate whether it also invalidates a production assumption. Do not modify the test solely to obtain a passing result.
+- **Native verification:** Cross-compilation establishes compilation compatibility only. Native execution is required for platform-specific runtime verification. Explicitly distinguish locally verified, cross-compiled, native-CI-verified, and unverified behavior.
+- **CI ownership:** Following an authorized push, the implementing agent owns monitoring CI through completion, retrieving failed job logs, diagnosing failures, and reporting exact outcomes. The project owner is not responsible for discovering or diagnosing routine engineering failures.
+- **No weakening of verification:** Do not disable tests, suppress warnings, introduce permissive fallbacks, or weaken invariants merely to obtain a green CI result.
+- **Evidence provenance:** Record the commit SHA, operating system, filesystem where relevant, toolchain version, command, exit status, and measurement boundaries.
+- **CI performance:** Measure workflow duration before and after optimization. Dependency caching and targeted verification must preserve the complete milestone acceptance suite.
+
 <!-- coding-harness:start -->
 
 # Coding harness

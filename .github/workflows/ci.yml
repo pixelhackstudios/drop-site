@@ -4,17 +4,25 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.98.0"
 
 jobs:
   governance:
     name: Governance & Architecture Checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
       - run: python3 scripts/check_repo.py
 
   m1-production:
@@ -25,28 +33,32 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: prod-workspace
       - name: Run production workspace tests (Linux/Windows full suite incl. mDNS)
         if: matrix.os != 'macos-latest'
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: Run production workspace tests (macOS headless non-multicast suite)
         if: matrix.os == 'macos-latest'
-        run: cargo test --workspace -- --skip test_mdns_local_discovery_announces_and_connects
+        run: cargo test --locked --workspace -- --skip test_mdns_local_discovery_announces_and_connects
       - name: Diagnostic mDNS discovery check on headless macOS (unverified under macOS 15 LNP)
         if: matrix.os == 'macos-latest'
         continue-on-error: true
         env:
           RUST_LOG: swarm_discovery=debug,iroh_mdns_address_lookup=debug,dropsite_transport=debug
         run: |
-          if ! cargo test -p dropsite-transport --test transport_tests test_mdns_local_discovery_announces_and_connects -- --nocapture; then
+          if ! cargo test --locked -p dropsite-transport --test transport_tests test_mdns_local_discovery_announces_and_connects -- --nocapture; then
             echo "::warning::macOS headless runner mDNS multicast (224.0.0.251:5353) did not complete (macOS 15 Local Network Privacy blocks raw multicast without interactive approval). macOS mDNS discovery remains unverified on headless CI; Linux and Windows CI verify it."
             exit 1
           fi
       - name: Clippy production workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
   spikes-headless:
     name: Phase 0 Headless Spikes (${{ matrix.os }})
@@ -56,13 +68,18 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: spikes
+          key: spikes-workspace
       - name: Run headless spike tests
-        run: cargo test --manifest-path spikes/Cargo.toml --workspace --exclude spike-desktop-iced
+        run: cargo test --locked --manifest-path spikes/Cargo.toml --workspace --exclude spike-desktop-iced
       - name: Check desktop spike compiles
-        run: cargo check --manifest-path spikes/Cargo.toml -p spike-desktop-iced --all-targets
+        run: cargo check --locked --manifest-path spikes/Cargo.toml -p spike-desktop-iced --all-targets
       - name: Clippy spikes
-        run: cargo clippy --manifest-path spikes/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --locked --manifest-path spikes/Cargo.toml --all-targets -- -D warnings

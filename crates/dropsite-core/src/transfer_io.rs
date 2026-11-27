@@ -2,13 +2,14 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use dropsite_protocol::{
-    ErrorCode, MAX_CONTROL_FRAME_BYTES, TransferCancelReason, TransferId,
+    ErrorCode, MAX_CONTROL_FRAME_BYTES, ProtocolError, TransferCancelReason, TransferId,
+    TransferMessage, decode_bounded,
 };
 use dropsite_transfers::{
-    ConfinedReceiveRoot, RecoveryOutcome, STAGING_DIR_NAME, TransferDataSink, TransferDataSource,
+    ConfinedReceiveRoot, RecoveryReport, STAGING_DIR_NAME, TransferDataSink, TransferDataSource,
     TransferError, recover_all_finalizing,
 };
-use dropsite_transport::{IrohConnection, IrohRecvStream, IrohSendStream};
+use dropsite_transport::{IrohConnection, IrohRecvStream, IrohSendStream, TransportError};
 use serde::Serialize;
 use tokio::sync::watch;
 
@@ -23,7 +24,76 @@ pub const PROGRESS_COALESCE_INTERVAL: Duration = Duration::from_millis(50);
 pub const PROGRESS_COALESCE_BYTES: u64 = 1024 * 1024;
 pub const PREPARE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Transport-to-transfers adapter for unidirectional Bao data send streams.
+/// Cancellation-safe framed control reader preserving partial length/payload bytes across
+/// `tokio::select!` branches AND lifecycle phase transitions (Prep → Ready → Streaming → Finalizing).
+pub(crate) struct ControlFrameReader {
+    recv: IrohRecvStream,
+    max_bytes: usize,
+    len_buf: [u8; 4],
+    len_read: usize,
+    body_buf: Vec<u8>,
+    body_read: usize,
+}
+
+impl ControlFrameReader {
+    pub fn new(recv: IrohRecvStream, max_bytes: usize) -> Self {
+        Self {
+            recv,
+            max_bytes,
+            len_buf: [0u8; 4],
+            len_read: 0,
+            body_buf: Vec::new(),
+            body_read: 0,
+        }
+    }
+
+    pub async fn next_frame(&mut self) -> Result<TransferMessage, CoreError> {
+        while self.len_read < 4 {
+            match self.recv.read(&mut self.len_buf[self.len_read..]).await? {
+                Some(0) | None => {
+                    return Err(TransportError::Stream("control stream closed (EOF)".into()).into());
+                }
+                Some(n) => self.len_read += n,
+            }
+        }
+        let body_len = u32::from_be_bytes(self.len_buf) as usize;
+        if body_len > self.max_bytes {
+            self.len_read = 0;
+            return Err(ProtocolError::FrameTooLarge {
+                actual: body_len,
+                limit: self.max_bytes,
+            }
+            .into());
+        }
+        if self.body_buf.len() != body_len {
+            self.body_buf.resize(body_len, 0);
+            self.body_read = 0;
+        }
+        while self.body_read < body_len {
+            match self.recv.read(&mut self.body_buf[self.body_read..]).await? {
+                Some(0) | None => {
+                    return Err(TransportError::Stream("control stream truncated mid-frame".into()).into());
+                }
+                Some(n) => self.body_read += n,
+            }
+        }
+        let decoded: TransferMessage = decode_bounded(&self.body_buf, self.max_bytes)?;
+        self.len_read = 0;
+        self.body_read = 0;
+        self.body_buf.clear();
+        Ok(decoded)
+    }
+
+    pub async fn next_frame_with_timeout(
+        &mut self,
+        deadline: Duration,
+    ) -> Result<TransferMessage, CoreError> {
+        tokio::time::timeout(deadline, self.next_frame())
+            .await
+            .map_err(|_| CoreError::TimedOut("read CBOR control frame timed out".into()))?
+    }
+}
+
 pub(crate) struct IrohTransferSink<'a>(pub &'a mut IrohSendStream);
 
 impl TransferDataSink for IrohTransferSink<'_> {
@@ -41,7 +111,6 @@ impl TransferDataSink for IrohTransferSink<'_> {
     }
 }
 
-/// Transport-to-transfers adapter for unidirectional Bao data receive streams.
 pub(crate) struct IrohTransferSource<'a>(pub &'a mut IrohRecvStream);
 
 impl TransferDataSource for IrohTransferSource<'_> {
@@ -68,9 +137,6 @@ pub(crate) enum ControlWriteAbort {
     Error(CoreError),
 }
 
-/// Write a control CBOR frame while watching `cancel_rx`.
-/// If cancelled mid-write, resets the control stream (`send.reset(4)`) instead of appending a
-/// `TransferCancel` onto a potentially partial frame (prevents wire corruption).
 pub(crate) async fn write_control_cancellable<T: Serialize>(
     send: &mut IrohSendStream,
     msg: &T,
@@ -93,8 +159,6 @@ pub(crate) async fn write_control_cancellable<T: Serialize>(
     }
 }
 
-/// Classify a control-stream read error: malformed/oversized CBOR (`CoreError::Protocol`) is a
-/// protocol failure (`TransferState::Failed`), whereas transport EOF/reset is a peer closure.
 pub(crate) async fn classify_control_read_error(
     err: CoreError,
     send: &mut IrohSendStream,
@@ -105,9 +169,7 @@ pub(crate) async fn classify_control_read_error(
     match err {
         CoreError::Protocol(e) => {
             send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "malformed control frame", timeout).await;
-            TransferState::Failed {
-                reason: format!("ProtocolViolation during {context}: {e}"),
-            }
+            TransferState::Failed { reason: format!("ProtocolViolation during {context}: {e}") }
         }
         CoreError::TimedOut(msg) => TransferState::Failed {
             reason: format!("timeout during {context}: {msg}"),
@@ -118,7 +180,6 @@ pub(crate) async fn classify_control_read_error(
     }
 }
 
-/// Update active transfer state in `CoreSnapshot` and broadcast `TransferStateChanged`.
 pub(crate) async fn publish_transfer_state(
     shared: &std::sync::Arc<RuntimeShared>,
     view: &mut TransferView,
@@ -137,7 +198,6 @@ pub(crate) async fn publish_transfer_state(
     });
 }
 
-/// Coalesced progress tracker emitting `CoreEvent::TransferProgress` at most every `50 ms` or `1 MiB`.
 pub(crate) struct ProgressCoalescer {
     last_emit: Instant,
     last_bytes: u64,
@@ -145,10 +205,7 @@ pub(crate) struct ProgressCoalescer {
 
 impl ProgressCoalescer {
     pub fn new() -> Self {
-        Self {
-            last_emit: Instant::now(),
-            last_bytes: 0,
-        }
+        Self { last_emit: Instant::now(), last_bytes: 0 }
     }
 
     pub async fn maybe_emit(
@@ -163,10 +220,7 @@ impl ProgressCoalescer {
         }
         let delta = clamped - self.last_bytes;
         let elapsed = self.last_emit.elapsed();
-        if delta < PROGRESS_COALESCE_BYTES
-            && elapsed < PROGRESS_COALESCE_INTERVAL
-            && clamped < view.total_bytes
-        {
+        if delta < PROGRESS_COALESCE_BYTES && elapsed < PROGRESS_COALESCE_INTERVAL && clamped < view.total_bytes {
             return;
         }
         self.last_bytes = clamped;
@@ -186,7 +240,6 @@ impl ProgressCoalescer {
     }
 }
 
-/// Token bucket rate-limiting inbound `PrepareProgress` frames (max 1/s sustained, burst 2).
 pub(crate) struct PrepareProgressLimiter {
     tokens: f64,
     last_refill: Instant,
@@ -194,10 +247,7 @@ pub(crate) struct PrepareProgressLimiter {
 
 impl PrepareProgressLimiter {
     pub fn new() -> Self {
-        Self {
-            tokens: 2.0,
-            last_refill: Instant::now(),
-        }
+        Self { tokens: 2.0, last_refill: Instant::now() }
     }
 
     pub fn try_consume(&mut self) -> bool {
@@ -214,21 +264,20 @@ impl PrepareProgressLimiter {
     }
 }
 
-/// Recover any interrupted post-rename transfers on startup ONLY if `.dropsite-staging` already
-/// exists (ensuring zero filesystem mutations to `receive_dir` prior to explicit user consent).
+/// Recover interrupted transfers and clean abandoned pre-commit staging ONLY when `.dropsite-staging`
+/// already exists (preserving zero pre-consent side effects while surfacing all per-record errors).
 pub(crate) async fn run_startup_recovery(
     receive_dir: Option<PathBuf>,
-) -> Result<Vec<(String, RecoveryOutcome)>, CoreError> {
+) -> Result<RecoveryReport, CoreError> {
     let Some(dir) = receive_dir else {
-        return Ok(Vec::new());
+        return Ok(RecoveryReport::default());
     };
     tokio::task::spawn_blocking(move || {
         if !dir.join(STAGING_DIR_NAME).is_dir() {
-            return Ok(Vec::new());
+            return Ok(RecoveryReport::default());
         }
         let root = ConfinedReceiveRoot::open(&dir)?;
-        let outcomes = recover_all_finalizing(&root)?;
-        Ok::<_, TransferError>(outcomes)
+        recover_all_finalizing(&root)
     })
     .await
     .map_err(|e| CoreError::Transfer(TransferError::Io(format!("recovery task failed: {e}"))))?

@@ -84,6 +84,12 @@ pub struct BufferPoolPermit {
     pub(crate) inner: Arc<BudgetInner>,
     pub(crate) bytes: usize,
 }
+impl BufferPoolPermit {
+    /// Exact application-owned buffer capacity reserved by this permit (`INV-PERF-03`).
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
 impl Drop for BufferPoolPermit {
     fn drop(&mut self) {
         let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());

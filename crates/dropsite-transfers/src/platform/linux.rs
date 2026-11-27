@@ -3,11 +3,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use cap_std::fs::Dir;
-use rustix::fs::{Mode, OFlags, RenameFlags, fchmod, fstat, fstatvfs, fsync, openat, renameat_with};
+use rustix::fs::{
+    FileType, Mode, OFlags, RenameFlags, fchmod, fstat, fstatvfs, fsync, openat, renameat_with,
+};
 use rustix::io::Errno;
 use rustix::process::geteuid;
 
-use crate::platform::RenameOutcome;
+use crate::platform::{DurabilityLevel, RenameOutcome, StagedFileEvidence, system_time_to_nanos};
 use crate::{FileIdentity, TransferError};
 
 /// Re-open a pinned `cap_std::fs::Dir` (`O_PATH` on Linux) as a regular `O_RDONLY | O_DIRECTORY`
@@ -22,6 +24,33 @@ fn reopen_dir_rdonly(dir: &Dir) -> Result<rustix::fd::OwnedFd, TransferError> {
     .map_err(|e| TransferError::Io(format!("reopen pinned directory handle failed: {e}")))
 }
 
+fn verify_entry_identity(dir: &Dir, name: &str, expected_id: FileIdentity) -> Result<(), TransferError> {
+    let fd = openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| TransferError::Io(format!("verify confined entry `{name}` failed: {e}")))?;
+    let st = fstat(&fd).map_err(|e| TransferError::Io(format!("fstat `{name}` failed: {e}")))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+        return Err(TransferError::Io(format!(
+            "confined entry `{name}` is not a regular file"
+        )));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let actual = FileIdentity::Unix {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+    };
+    if actual != expected_id {
+        return Err(TransferError::Io(format!(
+            "staged file identity mismatch on `{name}` (refusing substituted payload)"
+        )));
+    }
+    Ok(())
+}
+
 /// Zero-`unsafe` Linux confinement, ownership/mode verification, durable sync, and atomic no-clobber.
 pub(crate) fn verify_staging_dir_security(dir: &Dir) -> Result<(), TransferError> {
     let st = fstat(dir).map_err(|e| TransferError::Io(format!("fstat staging dir failed: {e}")))?;
@@ -32,7 +61,6 @@ pub(crate) fn verify_staging_dir_security(dir: &Dir) -> Result<(), TransferError
             st.st_uid
         )));
     }
-    // Reject group/world writable staging directories; tighten to 0o700 if owned by us.
     let perm = st.st_mode & 0o777;
     if (perm & 0o022) != 0 {
         let rw_dir = reopen_dir_rdonly(dir)?;
@@ -42,9 +70,10 @@ pub(crate) fn verify_staging_dir_security(dir: &Dir) -> Result<(), TransferError
     Ok(())
 }
 
-pub(crate) fn sync_dir_handle(dir: &Dir) -> Result<(), TransferError> {
+pub(crate) fn sync_dir_handle(dir: &Dir) -> Result<DurabilityLevel, TransferError> {
     let sync_fd = reopen_dir_rdonly(dir)?;
-    fsync(&sync_fd).map_err(|e| TransferError::Io(format!("fsync directory handle failed: {e}")))
+    fsync(&sync_fd).map_err(|e| TransferError::Io(format!("fsync directory handle failed: {e}")))?;
+    Ok(DurabilityLevel::FullDirectoryAndFileSync)
 }
 
 pub(crate) fn sync_file_durable(file: &File) -> Result<(), TransferError> {
@@ -52,25 +81,38 @@ pub(crate) fn sync_file_durable(file: &File) -> Result<(), TransferError> {
         .map_err(|e| TransferError::Io(format!("file sync_all failed: {e}")))
 }
 
-pub(crate) fn file_identity_from_handle(file: &File) -> Result<FileIdentity, TransferError> {
+pub(crate) fn file_evidence_from_handle(file: &File) -> Result<StagedFileEvidence, TransferError> {
     let meta = file
         .metadata()
         .map_err(|e| TransferError::Io(format!("fstat file identity failed: {e}")))?;
-    Ok(FileIdentity::Unix {
-        dev: meta.dev(),
-        ino: meta.ino(),
+    Ok(StagedFileEvidence {
+        identity: FileIdentity::Unix {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
+        size: meta.len(),
+        nlink: meta.nlink(),
+        mtime_nanos: system_time_to_nanos(meta.modified()),
+        btime_nanos: system_time_to_nanos(meta.created()),
     })
 }
 
+/// Directly rename `src_name` from pinned `transfer_dir` FD into pinned `root_dir` FD using
+/// `renameat2(RENAME_NOREPLACE)`, verifying exact `expected_id` both before and after rename
+/// (`INV-FS-02`, `P1-09` — zero intermediate directory traversal).
 pub(crate) fn atomic_rename_noreplace(
+    transfer_dir: &Dir,
     root_dir: &Dir,
-    _root_path: &Path,
-    src_rel: &str,
-    dst_rel: &str,
-    _expected_id: FileIdentity,
+    src_name: &str,
+    dst_name: &str,
+    expected_id: FileIdentity,
 ) -> Result<RenameOutcome, TransferError> {
-    match renameat_with(root_dir, src_rel, root_dir, dst_rel, RenameFlags::NOREPLACE) {
-        Ok(()) => Ok(RenameOutcome::Renamed),
+    verify_entry_identity(transfer_dir, src_name, expected_id)?;
+    match renameat_with(transfer_dir, src_name, root_dir, dst_name, RenameFlags::NOREPLACE) {
+        Ok(()) => {
+            verify_entry_identity(root_dir, dst_name, expected_id)?;
+            Ok(RenameOutcome::Renamed)
+        }
         Err(Errno::EXIST) => Ok(RenameOutcome::AlreadyExists),
         Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => Err(
             TransferError::UnsupportedPlatform(

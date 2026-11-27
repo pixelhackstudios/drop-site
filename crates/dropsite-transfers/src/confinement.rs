@@ -5,8 +5,8 @@ use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions};
 
 use crate::platform::{
-    RenameOutcome, atomic_rename_noreplace, available_bytes_for_dir, sync_dir_handle,
-    verify_staging_dir_security,
+    DurabilityLevel, RenameOutcome, atomic_rename_noreplace, available_bytes_for_dir,
+    sync_dir_handle, verify_staging_dir_security,
 };
 use crate::{FileIdentity, OpenFilePermit, TransferError};
 
@@ -23,9 +23,10 @@ pub struct ConfinedReceiveRoot {
     staging_dir: Dir,
 }
 
-/// Exclusive staged transfer directory and payload file inside `.dropsite-staging/<tid>/`.
+/// Exclusive staged transfer directory and payload file inside `.dropsite-staging/<staging_key>/`.
+/// `staging_key` is receiver-owned and independent of sender-supplied wire `TransferId`.
 pub struct StagedTransfer {
-    pub transfer_id_hex: String,
+    pub staging_key: String,
     pub transfer_dir: Dir,
     pub payload_file: File,
     pub _open_permit: OpenFilePermit,
@@ -33,7 +34,6 @@ pub struct StagedTransfer {
 
 impl ConfinedReceiveRoot {
     pub fn open(root: &Path) -> Result<Self, TransferError> {
-        // Verify root exists as a real directory (not a symlink) or create it safely.
         match std::fs::symlink_metadata(root) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -54,7 +54,7 @@ impl ConfinedReceiveRoot {
         let root_dir = Dir::open_ambient_dir(root, ambient_authority())
             .map_err(|e| TransferError::Io(format!("open confined receive_dir failed: {e}")))?;
 
-        // Validate or create `.dropsite-staging` strictly relative to pinned `root_dir`.
+        let mut created_staging = false;
         match root_dir.symlink_metadata(STAGING_DIR_NAME) {
             Ok(meta) => {
                 if meta.is_symlink() || !meta.is_dir() {
@@ -64,13 +64,36 @@ impl ConfinedReceiveRoot {
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                create_dir_restricted(&root_dir, STAGING_DIR_NAME)?;
+                match create_dir_restricted_raw(&root_dir, STAGING_DIR_NAME) {
+                    Ok(()) => created_staging = true,
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        // Another concurrent transfer created `.dropsite-staging` first;
+                        // re-verify it is a real directory (not a symlink) before opening.
+                        let meta = root_dir.symlink_metadata(STAGING_DIR_NAME).map_err(|e2| {
+                            TransferError::Io(format!("re-inspect .dropsite-staging failed: {e2}"))
+                        })?;
+                        if meta.is_symlink() || !meta.is_dir() {
+                            return Err(TransferError::Io(
+                                "hostile .dropsite-staging entry (symlink or non-directory)".into(),
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        return Err(TransferError::Io(format!(
+                            "create restricted dir {STAGING_DIR_NAME} failed: {e}"
+                        )));
+                    }
+                }
             }
             Err(e) => {
                 return Err(TransferError::Io(format!(
                     "inspect .dropsite-staging failed: {e}"
                 )));
             }
+        }
+        if created_staging {
+            // Ensure `.dropsite-staging` is durably discoverable on startup recovery (`P1-11`).
+            let _ = sync_dir_handle(&root_dir)?;
         }
 
         let staging_dir = root_dir
@@ -101,27 +124,29 @@ impl ConfinedReceiveRoot {
         available_bytes_for_dir(&self.root_dir, &self.root_path)
     }
 
-    pub fn sync_root_dir(&self) -> Result<(), TransferError> {
+    pub fn sync_root_dir(&self) -> Result<DurabilityLevel, TransferError> {
         sync_dir_handle(&self.root_dir)
     }
 
-    pub fn sync_staging_dir(&self) -> Result<(), TransferError> {
+    pub fn sync_staging_dir(&self) -> Result<DurabilityLevel, TransferError> {
         sync_dir_handle(&self.staging_dir)
     }
 
-    /// Create an isolated `.dropsite-staging/<transfer_id_hex>/` directory and open `payload.part`
+    /// Create an isolated `.dropsite-staging/<staging_key>/` directory and open `payload.part`
     /// with **exclusive creation** (`create_new(true)`, mode `0o600` on Unix) — never truncates
-    /// existing files and rejects symlink interference.
+    /// existing files and rejects symlink interference. Syncs `staging_dir` so the transfer dir
+    /// is durably discoverable prior to finalization (`P1-11`).
     pub fn create_staged_transfer(
         &self,
-        transfer_id_hex: &str,
+        staging_key: &str,
         open_permit: OpenFilePermit,
     ) -> Result<StagedTransfer, TransferError> {
-        validate_transfer_dir_key(transfer_id_hex)?;
-        create_dir_restricted(&self.staging_dir, transfer_id_hex)?;
+        validate_staging_key(staging_key)?;
+        create_dir_restricted(&self.staging_dir, staging_key)?;
+        let _ = sync_dir_handle(&self.staging_dir)?;
         let transfer_dir = self
             .staging_dir
-            .open_dir(transfer_id_hex)
+            .open_dir(staging_key)
             .map_err(|e| TransferError::Io(format!("open transfer staging dir failed: {e}")))?;
         verify_staging_dir_security(&transfer_dir)?;
 
@@ -138,7 +163,7 @@ impl ConfinedReceiveRoot {
         let payload_file = cap_file.into_std();
 
         Ok(StagedTransfer {
-            transfer_id_hex: transfer_id_hex.to_owned(),
+            staging_key: staging_key.to_owned(),
             transfer_dir,
             payload_file,
             _open_permit: open_permit,
@@ -163,8 +188,8 @@ impl ConfinedReceiveRoot {
         Ok(f.into_std())
     }
 
-    /// Non-authoritative hint probing the first non-existent filename candidate (`report.txt`,
-    /// `report (1).txt`, ...). Actual no-clobber safety is enforced by `finalize_candidate_atomic`.
+    /// Non-authoritative hint probing the first non-existent filename candidate.
+    /// Actual no-clobber safety is enforced by `finalize_candidate_atomic`.
     pub fn probe_first_free_candidate(&self, desired_name: &str) -> Result<(u32, String), TransferError> {
         for attempt in 0..=MAX_COLLISION_SUFFIXES {
             let cand = candidate_name(desired_name, attempt);
@@ -179,36 +204,35 @@ impl ConfinedReceiveRoot {
         )))
     }
 
-    /// Atomically move `.dropsite-staging/<tid>/payload.part` to `dst_name` inside `root_dir`
-    /// without clobbering any existing entry. Fails closed if OS/FS lacks atomic no-clobber.
+    /// Atomically move `payload.part` directly from the pinned `transfer_dir` handle into pinned
+    /// `root_dir` without traversing `.dropsite-staging` and without clobbering (`INV-FS-02`, `P1-09`).
     pub fn finalize_candidate_atomic(
         &self,
-        transfer_id_hex: &str,
+        transfer_dir: &Dir,
         dst_name: &str,
         expected_id: FileIdentity,
     ) -> Result<RenameOutcome, TransferError> {
-        validate_transfer_dir_key(transfer_id_hex)?;
-        let staged_rel = format!("{STAGING_DIR_NAME}/{transfer_id_hex}/{STAGED_PAYLOAD_NAME}");
         atomic_rename_noreplace(
+            transfer_dir,
             &self.root_dir,
-            &self.root_path,
-            &staged_rel,
+            STAGED_PAYLOAD_NAME,
             dst_name,
             expected_id,
         )
     }
 
     /// Safely remove a transfer's staging directory and files strictly inside pinned `staging_dir`.
-    pub fn cleanup_transfer_staging(&self, transfer_id_hex: &str) -> Result<(), TransferError> {
-        validate_transfer_dir_key(transfer_id_hex)?;
-        let Ok(tdir) = self.staging_dir.open_dir(transfer_id_hex) else {
+    pub fn cleanup_transfer_staging(&self, staging_key: &str) -> Result<(), TransferError> {
+        validate_staging_key(staging_key)?;
+        let Ok(tdir) = self.staging_dir.open_dir(staging_key) else {
             return Ok(());
         };
         for name in [STAGED_PAYLOAD_NAME, "finalize.cbor", "finalize.tmp"] {
             let _ = tdir.remove_file(name);
         }
         drop(tdir);
-        let _ = self.staging_dir.remove_dir(transfer_id_hex);
+        let _ = self.staging_dir.remove_dir(staging_key);
+        let _ = sync_dir_handle(&self.staging_dir);
         Ok(())
     }
 }
@@ -223,28 +247,29 @@ pub fn candidate_name(desired: &str, idx: u32) -> String {
     }
 }
 
-fn create_dir_restricted(parent: &Dir, name: &str) -> Result<(), TransferError> {
+fn create_dir_restricted_raw(parent: &Dir, name: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use cap_std::fs::{DirBuilder, DirBuilderExt};
         let mut b = DirBuilder::new();
         b.mode(0o700);
-        parent
-            .create_dir_with(name, &b)
-            .map_err(|e| TransferError::Io(format!("create restricted dir {name} failed: {e}")))
+        parent.create_dir_with(name, &b)
     }
     #[cfg(not(unix))]
     {
-        parent
-            .create_dir(name)
-            .map_err(|e| TransferError::Io(format!("create dir {name} failed: {e}")))
+        parent.create_dir(name)
     }
 }
 
-fn validate_transfer_dir_key(tid: &str) -> Result<(), TransferError> {
-    if tid.len() != 32 || !tid.bytes().all(|b| b.is_ascii_hexdigit()) {
+fn create_dir_restricted(parent: &Dir, name: &str) -> Result<(), TransferError> {
+    create_dir_restricted_raw(parent, name)
+        .map_err(|e| TransferError::Io(format!("create restricted dir {name} failed: {e}")))
+}
+
+pub(crate) fn validate_staging_key(key: &str) -> Result<(), TransferError> {
+    if key.len() != 32 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(TransferError::InvalidFileName(
-            "staging transfer_id key must be 32 hex chars".into(),
+            "staging key must be 32 hex chars".into(),
         ));
     }
     Ok(())

@@ -150,7 +150,7 @@ async fn test_startup_crash_recovery_completes_finalized_file_on_restart() {
         data.len() as u64,
         hash,
         &AtomicBool::new(false),
-        FinalizeFaultHooks { simulate_crash_after_rename: true, simulate_post_rename_sync_failure: false },
+        FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
     )
     .unwrap();
     assert!(matches!(out, FinalizeOutcome::FinalizedDurabilityUncertain { .. }));
