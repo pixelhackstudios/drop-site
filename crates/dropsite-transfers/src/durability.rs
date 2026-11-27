@@ -44,6 +44,8 @@ pub enum FinalizeOutcome {
     DurablyCompleted {
         final_name: String,
         durability: DurabilityLevel,
+        /// Non-fatal post-commit staging cleanup diagnostic (`P1-17`); `None` when cleanup succeeded.
+        cleanup_error: Option<String>,
     },
     CancelledBeforeCommit,
     /// Atomic rename succeeded (commit point crossed!), but post-rename flush/directory sync or
@@ -119,6 +121,7 @@ pub fn finalize_transfer_durable_with_hooks(
         payload_file,
         lock_file,
         _open_permit,
+        _lock_permit,
     } = staged;
 
     sync_file_durable(&payload_file)?;
@@ -154,10 +157,10 @@ pub fn finalize_transfer_durable_with_hooks(
         }
 
         // Pre-commit cancel boundary: safe to abort cleanly before rename syscall executes.
+        // Propagate cleanup errors so cancellation is never reported without verified cleanup (`P1-17`).
         if cancel_flag.load(Ordering::SeqCst) {
-            drop(lock_file);
-            drop(transfer_dir);
-            let _ = root.cleanup_transfer_staging(&staging_key);
+            root.cleanup_owned_staging(&staging_key, transfer_dir, lock_file)?;
+            drop(_lock_permit);
             return Ok(FinalizeOutcome::CancelledBeforeCommit);
         }
 
@@ -211,10 +214,12 @@ pub fn finalize_transfer_durable_with_hooks(
                 if let Err(e) = persist_record_durable(&transfer_dir, &record) {
                     return Ok(FinalizeOutcome::FinalizedDurabilityUncertain { final_name: cand, reason: e.to_string() });
                 }
-                drop(lock_file);
-                drop(transfer_dir);
-                let _ = root.cleanup_transfer_staging(&staging_key);
-                return Ok(FinalizeOutcome::DurablyCompleted { final_name: cand, durability });
+                let cleanup_error = root
+                    .cleanup_owned_staging(&staging_key, transfer_dir, lock_file)
+                    .err()
+                    .map(|e| e.to_string());
+                drop(_lock_permit);
+                return Ok(FinalizeOutcome::DurablyCompleted { final_name: cand, durability, cleanup_error });
             }
         }
     }

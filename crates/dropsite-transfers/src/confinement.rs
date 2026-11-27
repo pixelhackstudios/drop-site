@@ -13,6 +13,7 @@ use crate::{FileIdentity, OpenFilePermit, TransferError};
 pub const STAGING_DIR_NAME: &str = ".dropsite-staging";
 pub const STAGED_PAYLOAD_NAME: &str = "payload.part";
 pub const STAGING_LOCK_NAME: &str = "staging.lock";
+pub const STAGING_COORD_LOCK_NAME: &str = ".staging.lock";
 pub const MAX_COLLISION_SUFFIXES: u32 = 10_000;
 
 /// Pinned-handle confined receive directory (`INV-FS-02`).
@@ -26,12 +27,14 @@ pub struct ConfinedReceiveRoot {
 
 /// Exclusive staged transfer directory, kernel liveness lock (`P1-17`), and payload file inside
 /// `.dropsite-staging/<staging_key>/`. `staging_key` is receiver-owned and independent of sender `TransferId`.
+/// Accounts for BOTH persistent OS file handles (`payload_file` + `lock_file`) via `OpenFilePermit`s.
 pub struct StagedTransfer {
     pub staging_key: String,
     pub transfer_dir: Dir,
     pub payload_file: File,
     pub lock_file: File,
     pub _open_permit: OpenFilePermit,
+    pub _lock_permit: OpenFilePermit,
 }
 
 impl ConfinedReceiveRoot {
@@ -118,57 +121,91 @@ impl ConfinedReceiveRoot {
     pub fn sync_staging_dir(&self) -> Result<DurabilityLevel, TransferError> { sync_dir_handle(&self.staging_dir) }
 
     /// Create an isolated `.dropsite-staging/<staging_key>/` directory and open `payload.part`
-    /// with **exclusive creation** (`create_new(true)`, mode `0o600` on Unix) — never truncates
-    /// existing files and rejects symlink interference. Syncs `staging_dir` so the transfer dir
-    /// is durably discoverable prior to finalization (`P1-11`).
+    /// with **exclusive creation** (`create_new(true)`, mode `0o600` on Unix) under the staging
+    /// coordination lock (`.staging.lock`) so concurrent recovery can never observe an unlocked
+    /// initializing directory (`P1-17`). Accounts for both persistent handles (`payload_permit`
+    /// and `lock_permit`) in `ResourceBudgetManager`.
     pub fn create_staged_transfer(
         &self,
         staging_key: &str,
-        open_permit: OpenFilePermit,
+        payload_permit: OpenFilePermit,
+        lock_permit: OpenFilePermit,
     ) -> Result<StagedTransfer, TransferError> {
+        self.create_staged_transfer_with_hook(staging_key, payload_permit, lock_permit, || {})
+    }
+
+    #[doc(hidden)]
+    pub fn create_staged_transfer_with_hook<F>(
+        &self,
+        staging_key: &str,
+        payload_permit: OpenFilePermit,
+        lock_permit: OpenFilePermit,
+        after_dir_created_before_lock: F,
+    ) -> Result<StagedTransfer, TransferError>
+    where
+        F: FnOnce(),
+    {
         validate_staging_key(staging_key)?;
+        // Hold `.staging.lock` across directory creation, liveness lock acquisition, and
+        // `payload.part` creation so concurrent startup recovery blocks until `staging.lock`
+        // is exclusively held (or rolls back cleanly on init failure).
+        let _coord_lock = self.acquire_coord_lock()?;
         create_dir_restricted(&self.staging_dir, staging_key)?;
-        let _ = sync_dir_handle(&self.staging_dir)?;
-        let transfer_dir = self
-            .staging_dir
-            .open_dir(staging_key)
-            .map_err(|e| TransferError::Io(format!("open transfer staging dir failed: {e}")))?;
-        verify_staging_dir_security(&transfer_dir)?;
+        let init_res = (|| -> Result<(Dir, File, File), TransferError> {
+            let _ = sync_dir_handle(&self.staging_dir)?;
+            after_dir_created_before_lock();
+            let transfer_dir = self
+                .staging_dir
+                .open_dir(staging_key)
+                .map_err(|e| TransferError::Io(format!("open transfer staging dir failed: {e}")))?;
+            verify_staging_dir_security(&transfer_dir)?;
 
-        let mut lock_opts = OpenOptions::new();
-        lock_opts.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use cap_std::fs::OpenOptionsExt;
-            lock_opts.mode(0o600);
+            let mut lock_opts = OpenOptions::new();
+            lock_opts.read(true).write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use cap_std::fs::OpenOptionsExt;
+                lock_opts.mode(0o600);
+            }
+            let lock_file = transfer_dir
+                .open_with(STAGING_LOCK_NAME, &lock_opts)
+                .map_err(|e| TransferError::Io(format!("create staging lock failed: {e}")))?
+                .into_std();
+            lock_file
+                .try_lock()
+                .map_err(|e| TransferError::Io(format!("acquire staging liveness lock failed: {e}")))?;
+
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use cap_std::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let cap_file = transfer_dir
+                .open_with(STAGED_PAYLOAD_NAME, &opts)
+                .map_err(|e| TransferError::Io(format!("exclusive staging create failed: {e}")))?;
+            Ok((transfer_dir, cap_file.into_std(), lock_file))
+        })();
+
+        match init_res {
+            Ok((transfer_dir, payload_file, lock_file)) => Ok(StagedTransfer {
+                staging_key: staging_key.to_owned(),
+                transfer_dir,
+                payload_file,
+                lock_file,
+                _open_permit: payload_permit,
+                _lock_permit: lock_permit,
+            }),
+            Err(e) => {
+                // Roll back partial staging directory while still holding `_coord_lock`.
+                let _ = crate::staging_lock::cleanup_transfer_staging_locked(
+                    &self.staging_dir,
+                    staging_key,
+                );
+                Err(e)
+            }
         }
-        let lock_file = transfer_dir
-            .open_with(STAGING_LOCK_NAME, &lock_opts)
-            .map_err(|e| TransferError::Io(format!("create staging lock failed: {e}")))?
-            .into_std();
-        lock_file
-            .try_lock()
-            .map_err(|e| TransferError::Io(format!("acquire staging liveness lock failed: {e}")))?;
-
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use cap_std::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let cap_file = transfer_dir
-            .open_with(STAGED_PAYLOAD_NAME, &opts)
-            .map_err(|e| TransferError::Io(format!("exclusive staging create failed: {e}")))?;
-        let payload_file = cap_file.into_std();
-
-        Ok(StagedTransfer {
-            staging_key: staging_key.to_owned(),
-            transfer_dir,
-            payload_file,
-            lock_file,
-            _open_permit: open_permit,
-        })
     }
 
     /// Open an existing regular non-symlink file inside pinned `root_dir` (used by crash recovery).
@@ -220,30 +257,6 @@ impl ConfinedReceiveRoot {
             dst_name,
             expected_id,
         )
-    }
-
-    pub fn cleanup_transfer_staging(&self, staging_key: &str) -> Result<(), TransferError> {
-        validate_staging_key(staging_key)?;
-        let tdir = match self.staging_dir.open_dir(staging_key) {
-            Ok(d) => d,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(TransferError::Io(format!("open staging dir `{staging_key}` for cleanup failed: {e}"))),
-        };
-        for name in [STAGED_PAYLOAD_NAME, "finalize.cbor", "finalize.tmp", STAGING_LOCK_NAME] {
-            match tdir.remove_file(name) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(TransferError::Io(format!("remove staged artifact `{name}` failed: {e}"))),
-            }
-        }
-        drop(tdir);
-        match self.staging_dir.remove_dir(staging_key) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(TransferError::Io(format!("remove staging dir `{staging_key}` failed: {e}"))),
-        }
-        let _ = sync_dir_handle(&self.staging_dir)?;
-        Ok(())
     }
 }
 

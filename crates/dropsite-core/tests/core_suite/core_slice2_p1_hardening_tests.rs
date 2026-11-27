@@ -19,8 +19,8 @@ use dropsite_protocol::{
     TransferReady, TransferStart, transfer_offer_commitment,
 };
 use dropsite_transfers::{
-    ConfinedReceiveRoot, FinalizeOutcome, ResourceBudgetManager, STAGING_DIR_NAME,
-    finalize_transfer_durable_with_hooks, stream_blake3_file,
+    ConfinedReceiveRoot, FinalizeOutcome, ResourceBudgetManager, STAGING_COORD_LOCK_NAME,
+    STAGING_DIR_NAME, finalize_transfer_durable_with_hooks, stream_blake3_file,
 };
 use dropsite_transport::{ConnectionTicket, InterfacePolicy, IrohEndpoint, LanTransportConfig};
 
@@ -113,7 +113,7 @@ async fn run_p1_12_case(hooks: FinalizeFaultHooks, action: &str, expect_complete
         }
         assert!(!recv_dir.path().join("fin_case.bin").exists(), "{action}: committed file despite pre-commit abort!");
     }
-    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(), 0);
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert_eq!(core_a.budget_snapshot(), BudgetSnapshot::default());
     assert_eq!(core_b.budget_snapshot(), BudgetSnapshot::default());
@@ -139,7 +139,7 @@ async fn test_p1_11_startup_recovery_surfaces_errors_and_cleans_abandoned_stagin
 
     let good_key = "aaaa1111bbbb2222cccc3333dddd4444";
     let good_data = b"valid-crash-recovered-file";
-    let mut staged = root.create_staged_transfer(good_key, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut staged = root.create_staged_transfer(good_key, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     staged.payload_file.write_all(good_data).unwrap();
     let out = finalize_transfer_durable_with_hooks(
         &root, staged, "good.bin", good_data.len() as u64, blake3_bytes(good_data), &AtomicBool::new(false),
@@ -243,7 +243,7 @@ async fn test_receiver_staging_keys_isolate_duplicate_sender_transfer_ids() {
     let ((), ()) = (t1.await.unwrap(), t2.await.unwrap());
     let (f1, f2) = (std::fs::read(recv_dir.path().join("dup.bin")).unwrap(), std::fs::read(recv_dir.path().join("dup (1).bin")).unwrap());
     assert!((f1 == p1 && f2 == p2) || (f1 == p2 && f2 == p1));
-    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(), 0);
     core_b.shutdown().await;
 }
 

@@ -59,7 +59,7 @@ fn test_p1_09_payload_substitution_with_real_evidence_and_directory_confinement(
     // 1. Capture REAL original OS file evidence (portable across Linux/macOS/Windows!), then
     //    substitute payload.part with a freshly created different file -> MUST be rejected!
     let key1 = "11111111111111111111111111111111";
-    let mut st1 = root.create_staged_transfer(key1, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut st1 = root.create_staged_transfer(key1, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     st1.payload_file.write_all(b"trusted-verified-data").unwrap();
     st1.payload_file.sync_all().unwrap();
     let original_evidence = file_evidence_from_handle(&st1.payload_file).unwrap();
@@ -80,6 +80,7 @@ fn test_p1_09_payload_substitution_with_real_evidence_and_directory_confinement(
     drop(st1.lock_file);
     drop(st1.transfer_dir);
     drop(st1._open_permit);
+    drop(st1._lock_permit);
     root.cleanup_transfer_staging(key1).unwrap();
 
     // 2. Unix: symlink-swapping `.dropsite-staging` after pinning `transfer_dir`/`root_dir` stays confined.
@@ -88,7 +89,7 @@ fn test_p1_09_payload_substitution_with_real_evidence_and_directory_confinement(
         let key2 = "22222222222222222222222222222222";
         let outside = dir.path().join("outside");
         std::fs::create_dir_all(&outside).unwrap();
-        let mut st2 = root.create_staged_transfer(key2, budgets.try_acquire_open_file().unwrap()).unwrap();
+        let mut st2 = root.create_staged_transfer(key2, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
         let data = b"pinned-dir-fd-safe";
         st2.payload_file.write_all(data).unwrap();
         let hash = *blake3::hash(data).as_bytes();
@@ -99,7 +100,7 @@ fn test_p1_09_payload_substitution_with_real_evidence_and_directory_confinement(
             FinalizeFaultHooks::default(),
         ).unwrap();
         assert_eq!(res, FinalizeOutcome::DurablyCompleted {
-            final_name: "confined.bin".into(), durability: DurabilityLevel::FullDirectoryAndFileSync,
+            final_name: "confined.bin".into(), durability: DurabilityLevel::FullDirectoryAndFileSync, cleanup_error: None,
         });
         assert_eq!(std::fs::read(recv_path.join("confined.bin")).unwrap(), data);
         assert!(!outside.join("confined.bin").exists());
@@ -121,7 +122,7 @@ fn test_p1_14_post_rename_verify_failure_preserves_committed_file_and_journal() 
     let key = "e5555555555555555555555555555555";
     let data = b"committed-before-verify-error";
     let hash = *blake3::hash(data).as_bytes();
-    let mut st = root.create_staged_transfer(key, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut st = root.create_staged_transfer(key, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     st.payload_file.write_all(data).unwrap();
 
     // Fault-inject post-rename verification failure: MUST return FinalizedDurabilityUncertain (NEVER Err),
@@ -153,24 +154,24 @@ fn test_p1_11_and_p1_17_recovery_liveness_lock_cleanup_errors_and_isolation() {
 
     // A. Live transfer holding kernel `staging.lock` MUST be skipped untouched (`P1-17`)!
     let k_live = "01010101010101010101010101010101";
-    let mut st_live = root.create_staged_transfer(k_live, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut st_live = root.create_staged_transfer(k_live, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     st_live.payload_file.write_all(b"live-in-progress-bytes").unwrap();
 
     // B. Abandoned pre-commit staging (dropped -> lock released, no finalize.cbor) -> CleanedAbandonedStaging!
     let k_abandoned = "a1111111111111111111111111111111";
-    let mut st_a = root.create_staged_transfer(k_abandoned, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut st_a = root.create_staged_transfer(k_abandoned, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     st_a.payload_file.write_all(b"partial-unfinalized").unwrap();
     drop(st_a);
 
     // C. Cleanup failure propagation (`P1-17`): unexpected extra file prevents remove_dir -> MUST error!
     let k_dirty = "b2222222222222222222222222222222";
-    let st_b = root.create_staged_transfer(k_dirty, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let st_b = root.create_staged_transfer(k_dirty, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     drop(st_b);
     std::fs::write(root.root_path().join(STAGING_DIR_NAME).join(k_dirty).join("unexpected.extra"), b"x").unwrap();
 
     // D. Oversized corrupt finalize.cbor (> 8 KiB) isolated as per-record error!
     let k_oversize = "c3333333333333333333333333333333";
-    let st_c = root.create_staged_transfer(k_oversize, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let st_c = root.create_staged_transfer(k_oversize, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     drop(st_c);
     std::fs::write(
         root.root_path().join(STAGING_DIR_NAME).join(k_oversize).join("finalize.cbor"),
@@ -181,7 +182,7 @@ fn test_p1_11_and_p1_17_recovery_liveness_lock_cleanup_errors_and_isolation() {
     let k_valid = "d4444444444444444444444444444444";
     let data = b"survives-sibling-corruption";
     let hash = *blake3::hash(data).as_bytes();
-    let mut st_d = root.create_staged_transfer(k_valid, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut st_d = root.create_staged_transfer(k_valid, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     st_d.payload_file.write_all(data).unwrap();
     let _ = finalize_transfer_durable_with_hooks(
         &root, st_d, "good.bin", data.len() as u64, hash, &AtomicBool::new(false),

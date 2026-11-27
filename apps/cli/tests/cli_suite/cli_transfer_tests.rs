@@ -169,7 +169,7 @@ fn test_two_process_cli_interactive_consent_reject_accept_collision_and_test_aut
     assert!(done_col.contains("file=sample (1).bin"));
     assert_eq!(std::fs::read(recv_dir.path().join("sample.bin")).unwrap(), payload1);
     assert_eq!(std::fs::read(recv_dir.path().join("sample (1).bin")).unwrap(), payload2);
-    assert_eq!(std::fs::read_dir(recv_dir.path().join(".dropsite-staging")).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(recv_dir.path().join(".dropsite-staging")).unwrap().filter(|e| e.as_ref().unwrap().file_name() != ".staging.lock").count(), 0);
 
     let _ = listen_b.kill();
     let _ = listen_b.wait();

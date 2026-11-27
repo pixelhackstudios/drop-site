@@ -58,6 +58,9 @@ pub struct CommandResult {
     pub message: String,
 }
 
+/// Maximum retained runtime staging cleanup errors in `CoreSnapshot` (`INV-PERF-03`, `P1-17`).
+pub const MAX_RETAINED_STAGING_CLEANUP_ERRORS: usize = 64;
+
 /// Authoritative application state projection (single source of truth, `INV-STATE-01`).
 #[derive(Debug, Clone)]
 pub struct CoreSnapshot {
@@ -79,6 +82,8 @@ pub struct CoreSnapshot {
     pub startup_recovery_outcomes: Vec<StartupRecoveryItem>,
     /// Surfaced startup crash-recovery errors (`P1-11`; never silently swallowed).
     pub startup_recovery_errors: Vec<String>,
+    /// Bounded runtime staging cleanup errors (`P1-17`; never silently discarded).
+    pub staging_cleanup_errors: VecDeque<String>,
 }
 
 impl CoreSnapshot {

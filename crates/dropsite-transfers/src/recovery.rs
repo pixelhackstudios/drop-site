@@ -90,6 +90,9 @@ pub fn recover_post_finalization_crash(
     root: &ConfinedReceiveRoot,
     staging_key: &str,
 ) -> Result<RecoveryOutcome, TransferError> {
+    // P1-17: Hold `.staging.lock` while inspecting & claiming `<staging_key>/staging.lock` so
+    // recovery never observes an initializing or mid-cleanup directory without its kernel lock.
+    let coord_lock = root.acquire_coord_lock()?;
     let transfer_dir = match root.staging_dir().open_dir(staging_key) {
         Ok(d) => d,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(RecoveryOutcome::NoRecord),
@@ -121,14 +124,15 @@ pub fn recover_post_finalization_crash(
             )));
         }
     }
+    // Release coordination lock immediately once per-transfer `staging.lock` is exclusively owned,
+    // so slow recovery verification hashes never block sibling transfers.
+    drop(coord_lock);
 
     // Case 1: Distinguish `NotFound` from permission/I/O errors on `finalize.cbor` (`P1-17`).
     match transfer_dir.symlink_metadata(FINALIZE_RECORD_NAME) {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            drop(lock_file);
-            drop(transfer_dir);
-            root.cleanup_transfer_staging(staging_key)?;
+            root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
             return Ok(RecoveryOutcome::CleanedAbandonedStaging);
         }
         Err(e) => {
@@ -141,18 +145,14 @@ pub fn recover_post_finalization_crash(
     let record = load_record_bounded(&transfer_dir)?;
 
     if let FinalizationPhase::Completed { final_name } = record.phase {
-        drop(lock_file);
-        drop(transfer_dir);
-        root.cleanup_transfer_staging(staging_key)?;
+        root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
         return Ok(RecoveryOutcome::RecoveredCompleted { final_name });
     }
 
     // Case 2: `Finalizing` record exists AND `payload.part` is STILL present -> rename never ran.
     match transfer_dir.symlink_metadata(STAGED_PAYLOAD_NAME) {
         Ok(_) => {
-            drop(lock_file);
-            drop(transfer_dir);
-            root.cleanup_transfer_staging(staging_key)?;
+            root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
             return Ok(RecoveryOutcome::CleanedAbandonedStaging);
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
@@ -182,9 +182,7 @@ pub fn recover_post_finalization_crash(
         final_name: record.attempted_name.clone(),
     };
     persist_record_durable(&transfer_dir, &completed)?;
-    drop(lock_file);
-    drop(transfer_dir);
-    root.cleanup_transfer_staging(staging_key)?;
+    root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
 
     match quality {
         IdentityMatchQuality::Strong => Ok(RecoveryOutcome::RecoveredCompleted {

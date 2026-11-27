@@ -16,7 +16,7 @@ use dropsite_protocol::{
     STREAM_KIND_TRANSFER_DATA, TransferAccept, TransferDataHeader, TransferId, TransferMessage,
     TransferOffer, TransferPrepareProgress, TransferReady, TransferStart, transfer_offer_commitment,
 };
-use dropsite_transfers::STAGING_DIR_NAME;
+use dropsite_transfers::{STAGING_COORD_LOCK_NAME, STAGING_DIR_NAME};
 use dropsite_transport::{ConnectionTicket, InterfacePolicy, IrohEndpoint, LanTransportConfig};
 
 fn loopback_cfg() -> LanTransportConfig {
@@ -104,7 +104,7 @@ async fn test_tampered_bao_stream_and_prepare_progress_flood_rejected() {
     let term1 = wait_terminal(&mut ev_b).await;
     assert!(matches!(term1, TransferState::Failed { ref reason } if reason.contains("IntegrityFailed")), "got {term1:?}");
     assert!(!recv_dir.path().join("corrupt.bin").exists());
-    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(), 0);
 
     // 2. Hostile PrepareProgress flood (4 frames in < 10ms) -> ProtocolViolation!
     let tid2 = TransferId([0x42; 16]);
@@ -245,7 +245,7 @@ async fn test_lost_complete_yields_completion_uncertain_and_midstream_cancel_cle
     }
     let stg = recv_dir.path().join(STAGING_DIR_NAME);
     if stg.exists() {
-        assert_eq!(std::fs::read_dir(&stg).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&stg).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(), 0);
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(core_a.budget_snapshot(), BudgetSnapshot::default());

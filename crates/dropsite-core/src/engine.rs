@@ -192,7 +192,7 @@ pub async fn start_core_with_config(
         pending_transfer_offers: BTreeMap::new(), active_transfers: BTreeMap::new(),
         terminal_transfers: VecDeque::new(), latest_terminal_seq: 0,
         oldest_retained_terminal_seq: None, evicted_terminal_count: 0,
-        startup_recovery_outcomes, startup_recovery_errors,
+        startup_recovery_outcomes, startup_recovery_errors, staging_cleanup_errors: VecDeque::new(),
     };
 
     let budgets = ResourceBudgetManager::new(config.transfer_budgets.clone());

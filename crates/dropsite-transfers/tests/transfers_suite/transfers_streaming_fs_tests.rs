@@ -81,17 +81,17 @@ async fn test_bao_disk_backed_roundtrip_tamper_truncation_trailing_and_source_mu
         .unwrap();
 
         let tid = format!("{idx:032x}");
-        let mut staged = recv_root
-            .create_staged_transfer(&tid, budgets.try_acquire_open_file().unwrap())
+        let staged = recv_root
+            .create_staged_transfer(&tid, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap())
             .unwrap();
+        let (payload_file, payload_permit, cleanup_handle) = staged.into_streaming_parts();
         let mut src = MemSource { data: sink.0.clone(), pos: 0 };
         let (synced_file, open_permit) = stream_recv_verified(
-            &mut src, expected_blake3, size as u64, staged.payload_file, staged._open_permit,
+            &mut src, expected_blake3, size as u64, payload_file, payload_permit,
             cancel.clone(), Arc::new(AtomicU64::new(0)),
             budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES).unwrap(),
         ).await.unwrap();
-        staged.payload_file = synced_file;
-        staged._open_permit = open_permit;
+        let staged = cleanup_handle.reassemble(synced_file, open_permit);
 
         let out = finalize_transfer_durable(
             &recv_root, staged, &format!("out_{idx}.bin"), size as u64, expected_blake3, &cancel,
@@ -102,7 +102,7 @@ async fn test_bao_disk_backed_roundtrip_tamper_truncation_trailing_and_source_mu
         } else {
             DurabilityLevel::FullDirectoryAndFileSync
         };
-        assert_eq!(out, FinalizeOutcome::DurablyCompleted { final_name: format!("out_{idx}.bin"), durability: expected_dur });
+        assert_eq!(out, FinalizeOutcome::DurablyCompleted { final_name: format!("out_{idx}.bin"), durability: expected_dur, cleanup_error: None });
         assert_eq!(std::fs::read(recv_root.root_path().join(format!("out_{idx}.bin"))).unwrap(), payload);
 
         if size == 512 * 1024 {
@@ -114,13 +114,14 @@ async fn test_bao_disk_backed_roundtrip_tamper_truncation_trailing_and_source_mu
             let truncated = sink.0[..sink.0.len() - 10].to_vec();
             for (n, bad_wire) in [(100u32, tampered), (101, trailing), (102, truncated)] {
                 let btid = format!("{n:032x}");
-                let st_bad = recv_root.create_staged_transfer(&btid, budgets.try_acquire_open_file().unwrap()).unwrap();
+                let st_bad = recv_root.create_staged_transfer(&btid, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
+                let (pf, pp, handle) = st_bad.into_streaming_parts();
                 let err = stream_recv_verified(
                     &mut MemSource { data: bad_wire, pos: 0 },
                     expected_blake3,
                     size as u64,
-                    st_bad.payload_file,
-                    st_bad._open_permit,
+                    pf,
+                    pp,
                     cancel.clone(),
                     Arc::new(AtomicU64::new(0)),
                     budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES).unwrap(),
@@ -129,9 +130,7 @@ async fn test_bao_disk_backed_roundtrip_tamper_truncation_trailing_and_source_mu
                 .err()
                 .unwrap();
                 assert!(matches!(err, TransferError::IntegrityMismatch(_)), "case {n} got {err:?}");
-                drop(st_bad.lock_file);
-                drop(st_bad.transfer_dir);
-                recv_root.cleanup_transfer_staging(&btid).unwrap();
+                handle.cleanup(&recv_root).unwrap();
             }
         }
     }
@@ -187,11 +186,10 @@ fn test_exclusive_staging_concurrent_no_clobber_and_inode_verified_crash_recover
     let budgets = Arc::new(ResourceBudgetManager::new(TransferBudgetConfig::default()));
 
     let tid_dup = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-    let mut s1 = root.create_staged_transfer(tid_dup, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut s1 = root.create_staged_transfer(tid_dup, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     s1.payload_file.write_all(b"precious").unwrap();
-    assert!(root.create_staged_transfer(tid_dup, budgets.try_acquire_open_file().unwrap()).is_err());
-    drop(s1);
-    root.cleanup_transfer_staging(tid_dup).unwrap();
+    assert!(root.create_staged_transfer(tid_dup, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).is_err());
+    s1.cleanup(&root).unwrap();
 
     let mut handles = Vec::new();
     for i in 0..16u32 {
@@ -201,7 +199,7 @@ fn test_exclusive_staging_concurrent_no_clobber_and_inode_verified_crash_recover
             let tid = format!("{:032x}", i + 1000);
             let data = format!("worker-{i:02}-payload").into_bytes();
             let hash = *blake3::hash(&data).as_bytes();
-            let mut st = r.create_staged_transfer(&tid, b.try_acquire_open_file().unwrap()).unwrap();
+            let mut st = r.create_staged_transfer(&tid, b.try_acquire_open_file().unwrap(), b.try_acquire_open_file().unwrap()).unwrap();
             st.payload_file.write_all(&data).unwrap();
             match finalize_transfer_durable(&r, st, "report.txt", data.len() as u64, hash, &AtomicBool::new(false)).unwrap() {
                 FinalizeOutcome::DurablyCompleted { final_name, .. } => final_name,
@@ -215,7 +213,7 @@ fn test_exclusive_staging_concurrent_no_clobber_and_inode_verified_crash_recover
     let tid_crash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     let payload = b"crash-recovery-verified-content";
     let hash = *blake3::hash(payload).as_bytes();
-    let mut st = root.create_staged_transfer(tid_crash, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut st = root.create_staged_transfer(tid_crash, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     st.payload_file.write_all(payload).unwrap();
     let out = finalize_transfer_durable_with_hooks(
         &root, st, "report.txt", payload.len() as u64, hash, &AtomicBool::new(false),
@@ -240,7 +238,7 @@ fn test_exclusive_staging_concurrent_no_clobber_and_inode_verified_crash_recover
     assert_eq!(stream_blake3_file(&mut f).unwrap(), (payload.len() as u64, hash));
 
     let tid_decoy = "cccccccccccccccccccccccccccccccc";
-    let mut st_d = root.create_staged_transfer(tid_decoy, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut st_d = root.create_staged_transfer(tid_decoy, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     st_d.payload_file.write_all(payload).unwrap();
     let out_d = finalize_transfer_durable_with_hooks(
         &root, st_d, "decoy.bin", payload.len() as u64, hash, &AtomicBool::new(false),
@@ -257,7 +255,7 @@ fn test_exclusive_staging_concurrent_no_clobber_and_inode_verified_crash_recover
     root.cleanup_transfer_staging(tid_decoy).unwrap();
 
     let tid_can = "dddddddddddddddddddddddddddddddd";
-    let mut st_c = root.create_staged_transfer(tid_can, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut st_c = root.create_staged_transfer(tid_can, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     st_c.payload_file.write_all(b"aborted").unwrap();
     let can_out = finalize_transfer_durable(
         &root, st_c, "never.bin", 7, *blake3::hash(b"aborted").as_bytes(), &AtomicBool::new(true),
@@ -267,7 +265,7 @@ fn test_exclusive_staging_concurrent_no_clobber_and_inode_verified_crash_recover
     assert!(!root.root_path().join("never.bin").exists());
 
     let tid_sync = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
-    let mut st_s = root.create_staged_transfer(tid_sync, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut st_s = root.create_staged_transfer(tid_sync, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     st_s.payload_file.write_all(b"synced").unwrap();
     let sync_out = finalize_transfer_durable_with_hooks(
         &root, st_s, "sync_fail.bin", 6, *blake3::hash(b"synced").as_bytes(), &AtomicBool::new(false),

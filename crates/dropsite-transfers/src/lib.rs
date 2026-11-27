@@ -18,6 +18,7 @@ pub mod path_guard;
 mod platform;
 pub mod recovery;
 pub mod source_pin;
+mod staging_lock;
 
 use thiserror::Error;
 
@@ -35,9 +36,10 @@ pub use budget::{
     StagingSpacePermit, StreamAdmissionPermit, TransferBudgetConfig,
 };
 pub use confinement::{
-    ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES, STAGED_PAYLOAD_NAME, STAGING_DIR_NAME,
-    STAGING_LOCK_NAME, StagedTransfer, candidate_name,
+    ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES, STAGED_PAYLOAD_NAME, STAGING_COORD_LOCK_NAME,
+    STAGING_DIR_NAME, STAGING_LOCK_NAME, StagedTransfer, candidate_name,
 };
+pub use staging_lock::StagedCleanupHandle;
 pub use durability::{
     FinalizationPhase, FinalizationRecord, FinalizeFaultHooks, FinalizeOutcome,
     MAX_FINALIZE_RECORD_BYTES, finalize_transfer_durable, finalize_transfer_durable_with_hooks,

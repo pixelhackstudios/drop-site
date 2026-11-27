@@ -10,7 +10,8 @@ use dropsite_core::{
 use dropsite_identity::{FileTrustStore, LocalIdentity, TrustStore, TrustedDeviceRecord};
 use dropsite_transfers::{
     ConfinedReceiveRoot, FinalizeFaultHooks, FinalizeOutcome, ResourceBudgetManager,
-    STAGING_DIR_NAME, finalize_transfer_durable_with_hooks, stream_blake3_file,
+    STAGING_COORD_LOCK_NAME, STAGING_DIR_NAME, finalize_transfer_durable_with_hooks,
+    stream_blake3_file,
 };
 use dropsite_transport::{EgressMonitor, EgressObservation, InterfacePolicy, LanTransportConfig};
 
@@ -119,7 +120,7 @@ async fn test_e2e_single_file_transfers_zero_small_multi_mib_collision_and_egres
 
     // Staging directory must contain zero leftover per-transfer directories and all budgets zeroed.
     let staging = recv_dir.path().join(STAGING_DIR_NAME);
-    assert_eq!(std::fs::read_dir(&staging).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(&staging).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(), 0);
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(core_a.budget_snapshot(), BudgetSnapshot::default());
     assert_eq!(core_b.budget_snapshot(), BudgetSnapshot::default());
@@ -146,7 +147,7 @@ async fn test_startup_crash_recovery_completes_finalized_file_on_restart() {
     let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
     let tid = "1234567890abcdef1234567890abcdef";
     let data = b"interrupted-after-rename-payload";
-    let mut staged = root.create_staged_transfer(tid, budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut staged = root.create_staged_transfer(tid, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
     staged.payload_file.write_all(data).unwrap();
     let mut tmp_hash = tempfile::tempfile().unwrap();
     tmp_hash.write_all(data).unwrap();

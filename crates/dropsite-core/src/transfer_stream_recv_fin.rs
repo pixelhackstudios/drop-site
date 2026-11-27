@@ -8,12 +8,14 @@ use dropsite_protocol::{
     TransferMessage,
 };
 use dropsite_transfers::{
-    ConfinedReceiveRoot, FinalizeOutcome, StagedTransfer, finalize_transfer_durable_with_hooks,
+    ConfinedReceiveRoot, FinalizeOutcome, StagedCleanupHandle, StagedTransfer,
+    finalize_transfer_durable_with_hooks,
 };
 use dropsite_transport::IrohSendStream;
 use tokio::sync::watch;
 
-use crate::engine::RuntimeShared;
+use crate::engine::{RuntimeShared, mutate_snapshot};
+use crate::state::MAX_RETAINED_STAGING_CLEANUP_ERRORS;
 use crate::transfer_inbound_active::{send_protocol_error, send_transfer_cancel};
 use crate::transfer_io::{ControlFrameReader, classify_control_read_error, publish_transfer_state};
 use crate::transfer_registry::RegisterError;
@@ -40,16 +42,14 @@ pub(crate) async fn run_receiver_finalize(
     let staging_key = staged.staging_key.clone();
 
     if fsm.on_payload_verified().is_err() {
-        drop(staged);
-        cleanup_staging_async(recv_root, staging_key).await;
+        cleanup_staged_async(shared, recv_root, staged).await;
         return TransferState::Failed { reason: "invalid receiver finalizing transition".into() };
     }
     view.bytes_transferred = view.total_bytes;
     publish_transfer_state(shared, view, TransferState::Finalizing).await;
 
     if let Some(term) = check_auth_or_cancel(shared, view.local_id, view.peer_device_id, send, tid, setup_timeout).await {
-        drop(staged);
-        cleanup_staging_async(recv_root, staging_key).await;
+        cleanup_staged_async(shared, recv_root, staged).await;
         return term;
     }
 
@@ -104,7 +104,10 @@ pub(crate) async fn run_receiver_finalize(
     };
 
     match fin_res {
-        Ok(Ok(FinalizeOutcome::DurablyCompleted { final_name, durability })) => {
+        Ok(Ok(FinalizeOutcome::DurablyCompleted { final_name, durability, cleanup_error })) => {
+            if let Some(err) = cleanup_error {
+                record_staging_cleanup_error(shared, &staging_key, err).await;
+            }
             // Commit boundary crossed! Preserve file even if a cancel raced post-rename.
             view.durability = Some(durability);
             if remote_abort.is_none()
@@ -136,12 +139,12 @@ pub(crate) async fn run_receiver_finalize(
             TransferState::Cancelled { reason: format!("{reason:?}") }
         }
         Ok(Err(e)) => {
-            cleanup_staging_async(recv_root, staging_key).await;
+            cleanup_staging_async(shared, recv_root, staging_key).await;
             send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
             TransferState::Failed { reason: format!("finalization failed: {e}") }
         }
         Err(e) => {
-            cleanup_staging_async(recv_root, staging_key).await;
+            cleanup_staging_async(shared, recv_root, staging_key).await;
             send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
             TransferState::Failed { reason: format!("finalization worker panicked: {e}") }
         }
@@ -174,8 +177,59 @@ pub(crate) async fn check_auth_or_cancel(
     }
 }
 
-pub(crate) async fn cleanup_staging_async(root: Arc<ConfinedReceiveRoot>, staging_key: String) {
-    let _ = tokio::task::spawn_blocking(move || root.cleanup_transfer_staging(&staging_key)).await;
+pub(crate) async fn record_staging_cleanup_error(
+    shared: &Arc<RuntimeShared>,
+    staging_key: &str,
+    err: String,
+) {
+    tracing::warn!(staging_key = %staging_key, error = %err, "staging cleanup failed");
+    let entry = format!("{staging_key}: {err}");
+    mutate_snapshot(shared, |st| {
+        st.staging_cleanup_errors.push_back(entry);
+        while st.staging_cleanup_errors.len() > MAX_RETAINED_STAGING_CLEANUP_ERRORS {
+            st.staging_cleanup_errors.pop_front();
+        }
+    })
+    .await;
+}
+
+pub(crate) async fn cleanup_staged_async(
+    shared: &Arc<RuntimeShared>,
+    root: Arc<ConfinedReceiveRoot>,
+    staged: StagedTransfer,
+) {
+    let key = staged.staging_key.clone();
+    match tokio::task::spawn_blocking(move || staged.cleanup(&root)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => record_staging_cleanup_error(shared, &key, e.to_string()).await,
+        Err(e) => record_staging_cleanup_error(shared, &key, format!("cleanup worker panicked: {e}")).await,
+    }
+}
+
+pub(crate) async fn cleanup_handle_async(
+    shared: &Arc<RuntimeShared>,
+    root: Arc<ConfinedReceiveRoot>,
+    handle: StagedCleanupHandle,
+) {
+    let key = handle.staging_key.clone();
+    match tokio::task::spawn_blocking(move || handle.cleanup(&root)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => record_staging_cleanup_error(shared, &key, e.to_string()).await,
+        Err(e) => record_staging_cleanup_error(shared, &key, format!("cleanup worker panicked: {e}")).await,
+    }
+}
+
+pub(crate) async fn cleanup_staging_async(
+    shared: &Arc<RuntimeShared>,
+    root: Arc<ConfinedReceiveRoot>,
+    staging_key: String,
+) {
+    let key = staging_key.clone();
+    match tokio::task::spawn_blocking(move || root.cleanup_transfer_staging(&staging_key)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => record_staging_cleanup_error(shared, &key, e.to_string()).await,
+        Err(e) => record_staging_cleanup_error(shared, &key, format!("cleanup worker panicked: {e}")).await,
+    }
 }
 
 pub(crate) async fn handle_terminal_or_bad_recv_msg(

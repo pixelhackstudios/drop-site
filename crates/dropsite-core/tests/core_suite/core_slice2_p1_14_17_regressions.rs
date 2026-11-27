@@ -16,8 +16,8 @@ use dropsite_protocol::{
     TransferComplete, TransferMessage, TransferStart, transfer_offer_commitment,
 };
 use dropsite_transfers::{
-    ConfinedReceiveRoot, FinalizationPhase, FinalizationRecord, STAGING_DIR_NAME,
-    file_evidence_from_handle, stream_blake3_file,
+    ConfinedReceiveRoot, FinalizationPhase, FinalizationRecord, STAGING_COORD_LOCK_NAME,
+    STAGING_DIR_NAME, file_evidence_from_handle, stream_blake3_file,
 };
 use dropsite_transport::{InterfacePolicy, IrohEndpoint, LanTransportConfig};
 
@@ -70,7 +70,7 @@ async fn test_p1_14_core_post_rename_verify_failure_preserves_file_and_recovers_
     assert!(matches!(&term_b, TransferState::FinalizedDurabilityUncertain { final_name, .. } if final_name == "p14.bin"), "got {term_b:?}");
     assert!(matches!(&term_a, TransferState::CompletionUncertain { .. }), "sender got {term_a:?}");
     assert_eq!(std::fs::read(recv_dir.path().join("p14.bin")).unwrap(), payload);
-    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(), 1);
     core_a.shutdown().await;
     core_b.shutdown().await;
 
@@ -87,7 +87,7 @@ async fn test_p1_14_core_post_rename_verify_failure_preserves_file_and_recovers_
         RecoveryOutcome::RecoveredCompleted { final_name }
             | RecoveryOutcome::RecoveredIdentityUncertain { final_name, .. } if final_name == "p14.bin"
     )), "outcomes: {:?}", snap.startup_recovery_outcomes);
-    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(), 0);
     core_r.shutdown().await;
 }
 
@@ -222,7 +222,7 @@ async fn test_p1_15_core_cancel_during_suspended_receiver_write_joins_worker_and
     let _ = wait_terminal(&mut ev_a).await;
     assert!(matches!(term_b, TransferState::Cancelled { .. }), "got {term_b:?}");
     assert!(!recv_dir.path().join("slow_write.bin").exists());
-    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(), 0);
     tokio::time::sleep(Duration::from_millis(60)).await;
     assert_eq!(core_a.budget_snapshot(), BudgetSnapshot::default());
     assert_eq!(core_b.budget_snapshot(), BudgetSnapshot::default());

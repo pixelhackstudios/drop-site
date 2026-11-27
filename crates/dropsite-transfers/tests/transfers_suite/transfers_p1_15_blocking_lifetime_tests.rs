@@ -115,13 +115,14 @@ async fn test_p1_15_cancel_during_suspended_read_write_and_sync_retains_permits_
     // 2. Receiver cancellation during deliberately suspended blocking slab WRITE (`write_delay_ms: 250`).
     {
         let key = "f1111111111111111111111111111111";
-        let staged = recv_root.create_staged_transfer(key, budgets.try_acquire_open_file().unwrap()).unwrap();
+        let staged = recv_root.create_staged_transfer(key, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
+        let (payload_file, payload_permit, cleanup_handle) = staged.into_streaming_parts();
         let tracker = BlockingIoTracker::new();
         let cancel = Arc::new(AtomicBool::new(false));
         let mut src = MemSource { data: wire_bytes.clone(), pos: 0 };
         {
             let fut = stream_recv_verified_with_hooks(
-                &mut src, expected_root, payload.len() as u64, staged.payload_file, staged._open_permit,
+                &mut src, expected_root, payload.len() as u64, payload_file, payload_permit,
                 cancel.clone(), Arc::new(AtomicU64::new(0)),
                 budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES).unwrap(),
                 tracker.clone(), StreamIoFaultHooks { write_delay_ms: 250, ..Default::default() },
@@ -136,25 +137,26 @@ async fn test_p1_15_cancel_during_suspended_read_write_and_sync_retains_permits_
         }
         assert!(tracker.active_count() > 0);
         assert_eq!(budgets.snapshot().reserved_buffer_bytes, RECEIVER_STREAM_BUFFER_BYTES);
-        assert_eq!(budgets.snapshot().active_open_files, 1);
+        assert_eq!(budgets.snapshot().active_open_files, 2); // payload.part in worker + staging.lock
         tracker.wait_idle().await;
-        assert_eq!(budgets.snapshot(), BudgetSnapshot::default());
-        drop(staged.lock_file);
-        drop(staged.transfer_dir);
+        assert_eq!(budgets.snapshot().reserved_buffer_bytes, 0);
+        assert_eq!(budgets.snapshot().active_open_files, 1); // staging.lock remains until cleanup
         // Cleanup MUST succeed cleanly (including on Windows where open handles block deletion)!
-        recv_root.cleanup_transfer_staging(key).unwrap();
+        cleanup_handle.cleanup(&recv_root).unwrap();
+        assert_eq!(budgets.snapshot(), BudgetSnapshot::default());
     }
 
     // 3. Receiver cancellation during deliberately suspended blocking final SYNC (`sync_delay_ms: 250`).
     {
         let key = "f2222222222222222222222222222222";
-        let staged = recv_root.create_staged_transfer(key, budgets.try_acquire_open_file().unwrap()).unwrap();
+        let staged = recv_root.create_staged_transfer(key, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
+        let (payload_file, payload_permit, cleanup_handle) = staged.into_streaming_parts();
         let tracker = BlockingIoTracker::new();
         let cancel = Arc::new(AtomicBool::new(false));
         let mut src = MemSource { data: wire_bytes, pos: 0 };
         {
             let fut = stream_recv_verified_with_hooks(
-                &mut src, expected_root, payload.len() as u64, staged.payload_file, staged._open_permit,
+                &mut src, expected_root, payload.len() as u64, payload_file, payload_permit,
                 cancel.clone(), Arc::new(AtomicU64::new(0)),
                 budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES).unwrap(),
                 tracker.clone(), StreamIoFaultHooks { sync_delay_ms: 250, ..Default::default() },
@@ -169,11 +171,11 @@ async fn test_p1_15_cancel_during_suspended_read_write_and_sync_retains_permits_
         }
         assert!(tracker.active_count() > 0);
         assert_eq!(budgets.snapshot().reserved_buffer_bytes, RECEIVER_STREAM_BUFFER_BYTES);
-        assert_eq!(budgets.snapshot().active_open_files, 1);
+        assert_eq!(budgets.snapshot().active_open_files, 2); // payload.part in worker + staging.lock
         tracker.wait_idle().await;
+        assert_eq!(budgets.snapshot().reserved_buffer_bytes, 0);
+        assert_eq!(budgets.snapshot().active_open_files, 1); // staging.lock remains until cleanup
+        cleanup_handle.cleanup(&recv_root).unwrap();
         assert_eq!(budgets.snapshot(), BudgetSnapshot::default());
-        drop(staged.lock_file);
-        drop(staged.transfer_dir);
-        recv_root.cleanup_transfer_staging(key).unwrap();
     }
 }
