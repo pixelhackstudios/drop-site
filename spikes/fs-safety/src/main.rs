@@ -7,17 +7,24 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Write;
-    use std::sync::Arc;
+    use spike_fs_safety::path_guard::{validate_manifest_paths, validate_wire_path};
 
+    #[cfg(unix)]
+    use std::io::Write;
+    #[cfg(unix)]
     use anyhow::Result;
+    #[cfg(unix)]
+    use spike_fs_safety::source_integrity::VerifiedSourceHandle;
+
+    #[cfg(target_os = "linux")]
+    use std::sync::Arc;
+    #[cfg(target_os = "linux")]
     use spike_fs_safety::confinement::ConfinedReceiveRoot;
+    #[cfg(target_os = "linux")]
     use spike_fs_safety::durability::{
         DurableJournal, TransferPhase, commit_verified_batch, finalize_with_crash_record,
         recover_missing_chunks, recover_post_finalization_crash,
     };
-    use spike_fs_safety::path_guard::{validate_manifest_paths, validate_wire_path};
-    use spike_fs_safety::source_integrity::VerifiedSourceHandle;
 
     #[test]
     fn test_hostile_wire_paths_and_collisions_rejected() {
