@@ -143,6 +143,23 @@ fn test_free_space_budget_and_os_query() {
 
     let os_avail = OsFreeSpaceProvider.available_bytes(tmp.path()).unwrap();
     assert!(os_avail > 0, "tempdir should report non-zero free space");
+
+    // Coordinated staging + outboard reservations sharing a filesystem cannot exceed free-space floor.
+    let mgr = ResourceBudgetManager::new(TransferBudgetConfig {
+        min_free_space_bytes: 1_000,
+        max_staging_bytes: 0,
+        max_outboard_bytes: 0,
+        ..Default::default()
+    });
+    let _st = mgr.try_reserve_staging_with_space(6_000, 10_000, true).unwrap();
+    assert!(
+        mgr.try_reserve_outboard_with_space(3_500, 10_000, true).is_err(),
+        "shared-FS outboard + staging (9500 + 1000 floor > 10000) must be rejected"
+    );
+    let _ob = mgr.try_reserve_outboard_with_space(3_000, 10_000, true).unwrap();
+    assert!(mgr.try_reserve_staging_with_space(1, 10_000, true).is_err());
+    drop((_st, _ob));
+    assert_eq!(mgr.snapshot(), BudgetSnapshot::default());
 }
 
 #[test]

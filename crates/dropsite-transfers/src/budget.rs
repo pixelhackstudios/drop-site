@@ -185,8 +185,68 @@ impl ResourceBudgetManager {
         Ok(StagingSpacePermit { inner: self.inner.clone(), bytes })
     }
 
+    /// Atomically enforce the free-space floor against existing aggregate reservations (including
+    /// sender outboards when sharing the same filesystem) and optional `max_staging_bytes`.
+    pub fn try_reserve_staging_with_space(
+        &self,
+        bytes: u64,
+        available_bytes: u64,
+        share_fs_with_outboard: bool,
+    ) -> Result<StagingSpacePermit, TransferError> {
+        let mut c = self.inner.counters.lock().expect("budget lock poisoned");
+        let existing = if share_fs_with_outboard {
+            c.staging_bytes.saturating_add(c.outboard_bytes)
+        } else {
+            c.staging_bytes
+        };
+        crate::check_space_budget(
+            available_bytes,
+            bytes,
+            existing,
+            self.inner.cfg.min_free_space_bytes,
+        )?;
+        let next = c.staging_bytes.checked_add(bytes).ok_or_else(|| {
+            TransferError::BudgetExceeded("staging byte reservation overflow".into())
+        })?;
+        if self.inner.cfg.max_staging_bytes > 0 && next > self.inner.cfg.max_staging_bytes {
+            return Err(TransferError::BudgetExceeded("max_staging_bytes limit reached".into()));
+        }
+        c.staging_bytes = next;
+        Ok(StagingSpacePermit { inner: self.inner.clone(), bytes })
+    }
+
     pub fn try_reserve_outboard_bytes(&self, bytes: u64) -> Result<OutboardSpacePermit, TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
+        let next = c.outboard_bytes.checked_add(bytes).ok_or_else(|| {
+            TransferError::BudgetExceeded("outboard byte reservation overflow".into())
+        })?;
+        if self.inner.cfg.max_outboard_bytes > 0 && next > self.inner.cfg.max_outboard_bytes {
+            return Err(TransferError::BudgetExceeded("max_outboard_bytes limit reached".into()));
+        }
+        c.outboard_bytes = next;
+        Ok(OutboardSpacePermit { inner: self.inner.clone(), bytes })
+    }
+
+    /// Atomically enforce the free-space floor for sender disk-backed outboard reservations,
+    /// accounting for receiver staging reservations when sharing the same filesystem.
+    pub fn try_reserve_outboard_with_space(
+        &self,
+        bytes: u64,
+        available_bytes: u64,
+        share_fs_with_staging: bool,
+    ) -> Result<OutboardSpacePermit, TransferError> {
+        let mut c = self.inner.counters.lock().expect("budget lock poisoned");
+        let existing = if share_fs_with_staging {
+            c.outboard_bytes.saturating_add(c.staging_bytes)
+        } else {
+            c.outboard_bytes
+        };
+        crate::check_space_budget(
+            available_bytes,
+            bytes,
+            existing,
+            self.inner.cfg.min_free_space_bytes,
+        )?;
         let next = c.outboard_bytes.checked_add(bytes).ok_or_else(|| {
             TransferError::BudgetExceeded("outboard byte reservation overflow".into())
         })?;

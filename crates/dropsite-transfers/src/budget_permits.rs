@@ -104,6 +104,23 @@ impl Drop for HashWorkerPermit {
 pub struct OpenFilePermit {
     pub(crate) inner: Arc<BudgetInner>,
 }
+impl OpenFilePermit {
+    /// Acquire a temporary sibling handle permit from the same `ResourceBudgetManager`
+    /// (used for bounded OS probe handles such as Windows `FILE_FLAG_OPEN_REPARSE_POINT` checks).
+    #[allow(dead_code)]
+    pub(crate) fn try_acquire_sibling(&self) -> Result<Self, crate::TransferError> {
+        let mut c = self.inner.counters.lock().expect("budget lock poisoned");
+        if c.open_files >= self.inner.cfg.max_open_files {
+            return Err(crate::TransferError::BudgetExceeded(
+                "max_open_files limit reached".into(),
+            ));
+        }
+        c.open_files += 1;
+        Ok(Self {
+            inner: self.inner.clone(),
+        })
+    }
+}
 impl Drop for OpenFilePermit {
     fn drop(&mut self) {
         let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());

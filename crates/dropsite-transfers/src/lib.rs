@@ -26,7 +26,7 @@ pub use budget::{
 };
 pub use fs::{
     FileIdentity, FreeSpaceProvider, MockFreeSpaceProvider, OsFreeSpaceProvider,
-    TransferDataSink, TransferDataSource, check_space_budget,
+    TransferDataSink, TransferDataSource, check_space_budget, same_filesystem,
 };
 pub use metadata::{BAO_BLOCK_SIZE, ValidatedSingleFileOffer, expected_outboard_bytes};
 pub use path_guard::{ValidatedFileName, sanitize_terminal_text};

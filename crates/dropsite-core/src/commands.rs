@@ -1,7 +1,10 @@
 use std::sync::Arc;
 
-use dropsite_protocol::TransferCancelReason;
+use dropsite_identity::DeviceId;
+use dropsite_protocol::{TransferCancelReason, TransferId};
 use dropsite_transport::ConnectionTicket;
+use rand::RngCore;
+use rand::rngs::OsRng;
 
 use crate::control::run_trusted_ping;
 use crate::engine::{RuntimeShared, mutate_snapshot};
@@ -10,6 +13,7 @@ use crate::state::{CommandResult, CoreCommand, CoreEvent, PairingState};
 use crate::transfer_outbound::{
     allocate_local_transfer_id, pin_source_for_send, run_outbound_transfer,
 };
+use crate::transfer_state::{TransferDirection, TransferState, TransferView};
 
 pub(crate) async fn handle_command(
     shared: Arc<RuntimeShared>,
@@ -22,30 +26,38 @@ pub(crate) async fn handle_command(
             accepted: true,
             message: "shutting down".into(),
         },
-        CoreCommand::RevokeTrust { device_id } => match shared.trust.revoke_device(&device_id) {
-            Ok(removed) => {
-                // Immediately terminate pending and active transfers for the revoked peer.
-                let cancelled = shared.transfer_registry.lock().await.revoke_peer(&device_id);
-                if let Ok(list) = shared.trust.list_trusted() {
-                    let seq = mutate_snapshot(&shared, |st| st.trusted_devices = list).await;
-                    let _ = shared.event_tx.send(CoreEvent::TrustChanged { seq });
+        CoreCommand::RevokeTrust { device_id } => {
+            // P1-01: Hold `transfer_registry` lock across BOTH trust store revocation AND peer
+            // transfer sweep so no concurrent inbound/outbound transfer can register with stale trust.
+            let (revoke_res, cancelled) = {
+                let mut reg = shared.transfer_registry.lock().await;
+                let res = shared.trust.revoke_device(&device_id);
+                let cancelled = reg.revoke_peer(&device_id);
+                (res, cancelled)
+            };
+            match revoke_res {
+                Ok(removed) => {
+                    if let Ok(list) = shared.trust.list_trusted() {
+                        let seq = mutate_snapshot(&shared, |st| st.trusted_devices = list).await;
+                        let _ = shared.event_tx.send(CoreEvent::TrustChanged { seq });
+                    }
+                    CommandResult {
+                        command_id: id,
+                        accepted: removed,
+                        message: if removed {
+                            format!("revoked (terminated {cancelled} active/pending transfers)")
+                        } else {
+                            "device not trusted".into()
+                        },
+                    }
                 }
-                CommandResult {
+                Err(e) => CommandResult {
                     command_id: id,
-                    accepted: removed,
-                    message: if removed {
-                        format!("revoked (terminated {cancelled} active/pending transfers)")
-                    } else {
-                        "device not trusted".into()
-                    },
-                }
+                    accepted: false,
+                    message: e.to_string(),
+                },
             }
-            Err(e) => CommandResult {
-                command_id: id,
-                accepted: false,
-                message: e.to_string(),
-            },
-        },
+        }
         CoreCommand::RespondToPairing {
             session_id_hex,
             accept,
@@ -159,21 +171,66 @@ pub(crate) async fn handle_command(
                     };
                 }
             };
-            // Pin source handle BEFORE dialing or sending TransferOffer (INV-FS-05).
-            let (pinned, outboard_bytes) = match pin_source_for_send(&shared, &source_path) {
-                Ok(p) => p,
-                Err(e) => {
+            // Pin source handle off async worker threads BEFORE dialing (INV-FS-05, P2).
+            let s_pin = shared.clone();
+            let path_pin = source_path.clone();
+            let pin_res = tokio::task::spawn_blocking(move || pin_source_for_send(&s_pin, &path_pin)).await;
+            let (pinned, outboard_bytes) = match pin_res {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => {
                     return CommandResult {
                         command_id: id,
                         accepted: false,
                         message: e.to_string(),
                     };
                 }
+                Err(e) => {
+                    return CommandResult {
+                        command_id: id,
+                        accepted: false,
+                        message: format!("source pin worker failed: {e}"),
+                    };
+                }
             };
+            // P1-05: Immediately establish Core-owned local_id, snapshot visibility, and
+            // cancellation ownership BEFORE spawning network setup or returning CommandResult.
             let local_id = allocate_local_transfer_id(&shared);
+            let mut tid_bytes = [0u8; 16];
+            OsRng.fill_bytes(&mut tid_bytes);
+            let transfer_id = TransferId(tid_bytes);
+            let tid_hex = transfer_id.to_hex();
+            let view = TransferView {
+                local_id,
+                transfer_id_hex: tid_hex.clone(),
+                direction: TransferDirection::Outbound,
+                peer_device_id: DeviceId::from_ed25519_bytes([0u8; 32]),
+                peer_label: String::new(),
+                file_name: pinned.file_name().as_str().to_owned(),
+                total_bytes: pinned.total_bytes(),
+                bytes_prepared: 0,
+                bytes_transferred: 0,
+                state: TransferState::Offered,
+                bao_root_hex: None,
+            };
+            let cancel_rx = shared
+                .transfer_registry
+                .lock()
+                .await
+                .register_outbound_early(local_id);
+            let seq = mutate_snapshot(&shared, |st| {
+                st.active_transfers.insert(local_id, view.clone());
+            })
+            .await;
+            let _ = shared.event_tx.send(CoreEvent::TransferStateChanged {
+                seq,
+                local_id,
+                transfer_id_hex: tid_hex,
+                state: TransferState::Offered,
+            });
+
             let s = shared.clone();
             tokio::spawn(async move {
-                run_outbound_transfer(s, t, source_path, pinned, outboard_bytes, local_id).await;
+                run_outbound_transfer(s, t, source_path, pinned, outboard_bytes, transfer_id, view, cancel_rx).await;
             });
             CommandResult {
                 command_id: id,

@@ -3,16 +3,17 @@ use std::time::Duration;
 
 use dropsite_identity::DeviceId;
 use dropsite_protocol::{
-    MAX_CONTROL_FRAME_BYTES, MAX_TRANSFER_DATA_HEADER_BYTES, ReceiverTransferFsm, TransferCancel,
-    TransferCancelReason, TransferDataHeader, TransferId, TransferMessage, TransferReject,
-    TransferRejectReason,
+    ErrorCode, MAX_CONTROL_FRAME_BYTES, MAX_TRANSFER_DATA_HEADER_BYTES, ReceiverTransferFsm,
+    TransferCancel, TransferCancelReason, TransferDataHeader, TransferErrorFrame, TransferId,
+    TransferMessage, TransferReject, TransferRejectReason,
 };
-use dropsite_transfers::{PendingOfferPermit, StreamAdmissionPermit};
+use dropsite_transfers::{PendingOfferPermit, StreamAdmissionPermit, same_filesystem};
 use dropsite_transport::{IrohRecvStream, IrohSendStream};
 
 use crate::CoreError;
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::state::CoreEvent;
+use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{
     TransferState, TransferView, WireTransferKey, record_terminal_transfer,
 };
@@ -29,24 +30,60 @@ pub(crate) async fn run_post_consent_receiver(
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
     let tid = TransferId::from_hex(&view.transfer_id_hex).expect("internal transfer_id hex valid");
+    let peer_id = view.peer_device_id;
+
+    // P1-01: Atomically verify peer trust & non-cancellation under `transfer_registry` lock
+    // before transitioning from consent into active transfer state.
+    let auth_check = {
+        let reg = shared.transfer_registry.lock().await;
+        reg.check_active_and_trusted(view.local_id, || {
+            shared.trust.is_trusted(&peer_id).unwrap_or(false)
+        })
+    };
+    match auth_check {
+        Ok(()) => {}
+        Err(RegisterError::NotTrusted) => {
+            send_reject(send, tid, TransferRejectReason::NotTrusted, setup_timeout).await;
+            return TransferState::Cancelled { reason: "TrustRevoked".into() };
+        }
+        Err(RegisterError::Cancelled(reason)) => {
+            send_transfer_cancel(send, tid, reason, setup_timeout).await;
+            return TransferState::Cancelled { reason: format!("{reason:?}") };
+        }
+        Err(_) => return TransferState::Cancelled { reason: "transfer no longer active".into() },
+    }
+
+    // P1-02: Query live free space (off async worker) and atomically reserve staging space
+    // against aggregate staging + shared-FS outboard reservations and `min_free_space_bytes`.
+    let Some(receive_dir) = shared.config.receive_dir.clone() else {
+        send_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
+        return TransferState::Rejected { reason: "InsufficientStorage".into() };
+    };
+    let fs = shared.free_space.clone();
+    let avail_and_shared = tokio::task::spawn_blocking(move || {
+        let avail = fs.available_bytes(&receive_dir)?;
+        let shared_fs = same_filesystem(&receive_dir, &std::env::temp_dir());
+        Ok::<(u64, bool), dropsite_transfers::TransferError>((avail, shared_fs))
+    })
+    .await;
+    let Ok(Ok((avail, share_fs))) = avail_and_shared else {
+        send_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
+        return TransferState::Rejected { reason: "InsufficientStorage".into() };
+    };
 
     let Ok(_active_permit) = shared.budgets.try_acquire_active_transfer() else {
         send_reject(send, tid, TransferRejectReason::ResourceLimit, setup_timeout).await;
-        return TransferState::Rejected {
-            reason: "ResourceLimit".into(),
-        };
+        return TransferState::Rejected { reason: "ResourceLimit".into() };
     };
-    let Ok(_staging_permit) = shared.budgets.try_reserve_staging_bytes(view.total_bytes) else {
+    let Ok(_staging_permit) =
+        shared.budgets.try_reserve_staging_with_space(view.total_bytes, avail, share_fs)
+    else {
         send_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
-        return TransferState::Rejected {
-            reason: "InsufficientStorage".into(),
-        };
+        return TransferState::Rejected { reason: "InsufficientStorage".into() };
     };
 
     let Ok(accept) = fsm.on_local_accept() else {
-        return TransferState::Failed {
-            reason: "invalid accept state".into(),
-        };
+        return TransferState::Failed { reason: "invalid accept state".into() };
     };
     if let Err(e) = write_cbor_frame_with_timeout(
         send,
@@ -56,9 +93,7 @@ pub(crate) async fn run_post_consent_receiver(
     )
     .await
     {
-        return TransferState::Failed {
-            reason: format!("send TransferAccept failed: {e}"),
-        };
+        return TransferState::Failed { reason: format!("send TransferAccept failed: {e}") };
     }
     drop(pending_permit);
 
@@ -75,19 +110,12 @@ pub(crate) async fn run_post_consent_receiver(
         state: TransferState::Preparing,
     });
 
-    // Slice 1 gate: hold active/staging permits cleanly until peer cancel, local cancel/revoke,
-    // or idle timeout. Slice 2 plugs Ready -> Start -> Bao streaming -> Durable Finalize here.
+    // Slice 1 gate: validate every peer control frame through `fsm` (P1-04).
     tokio::select! {
         biased;
         Ok(()) = cancel_rx.changed() => {
             let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
-            let _ = write_cbor_frame_with_timeout(
-                send,
-                &TransferMessage::Cancel(TransferCancel { transfer_id: tid, reason }),
-                MAX_CONTROL_FRAME_BYTES,
-                setup_timeout,
-            ).await;
-            let _ = send.finish();
+            send_transfer_cancel(send, tid, reason, setup_timeout).await;
             TransferState::Cancelled { reason: format!("{reason:?}") }
         }
         msg = read_cbor_frame_with_timeout::<TransferMessage>(
@@ -96,9 +124,7 @@ pub(crate) async fn run_post_consent_receiver(
             shared.config.transfer_idle_timeout,
         ) => {
             match msg {
-                Ok(TransferMessage::Cancel(c)) => TransferState::Cancelled { reason: format!("{:?}", c.reason) },
-                Ok(TransferMessage::Error(e)) => TransferState::Failed { reason: format!("{:?}: {}", e.code, e.detail) },
-                Ok(_) => TransferState::Failed { reason: "streaming deferred to M1.2 Slice 2".into() },
+                Ok(m) => validate_post_consent_peer_msg(fsm, &m, send, tid, setup_timeout).await,
                 Err(CoreError::TimedOut(_)) => TransferState::Failed { reason: "transfer idle timeout".into() },
                 Err(e) => TransferState::Cancelled { reason: format!("peer closed: {e}") },
             }
@@ -106,9 +132,52 @@ pub(crate) async fn run_post_consent_receiver(
     }
 }
 
+async fn validate_post_consent_peer_msg(
+    fsm: &mut ReceiverTransferFsm,
+    msg: &TransferMessage,
+    send: &mut IrohSendStream,
+    tid: TransferId,
+    timeout: Duration,
+) -> TransferState {
+    if let Err(e) = msg.validate_bounds() {
+        send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "bounds violation", timeout).await;
+        return TransferState::Failed {
+            reason: format!("ProtocolViolation: {e}"),
+        };
+    }
+    match msg {
+        TransferMessage::Cancel(c) => match fsm.on_remote_cancel(c) {
+            Ok(()) => TransferState::Cancelled {
+                reason: format!("{:?}", c.reason),
+            },
+            Err(e) => {
+                send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid cancel frame", timeout).await;
+                TransferState::Failed {
+                    reason: format!("ProtocolViolation: {e}"),
+                }
+            }
+        },
+        TransferMessage::Error(err) => match fsm.on_remote_error(err) {
+            Ok(()) => TransferState::Failed {
+                reason: format!("{:?}: {}", err.code, err.detail),
+            },
+            Err(e) => {
+                send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid error frame", timeout).await;
+                TransferState::Failed {
+                    reason: format!("ProtocolViolation: {e}"),
+                }
+            }
+        },
+        _ => {
+            send_protocol_error(send, Some(tid), ErrorCode::InvalidStateTransition, "unexpected frame in Preparing", timeout).await;
+            TransferState::Failed {
+                reason: "ProtocolViolation: unexpected frame in Preparing".into(),
+            }
+        }
+    }
+}
+
 /// Handle an inbound unidirectional `STREAM_KIND_TRANSFER_DATA` (`0x05`) stream.
-/// Enforces pre-decode trust check and exact session-scoped rendezvous matching; rejects any
-/// unsolicited or wrong-session data stream immediately without reading payload bytes.
 pub(crate) async fn handle_inbound_transfer_data(
     shared: Arc<RuntimeShared>,
     peer_id: DeviceId,
@@ -116,7 +185,7 @@ pub(crate) async fn handle_inbound_transfer_data(
     mut recv: IrohRecvStream,
     _admission_permit: StreamAdmissionPermit,
 ) {
-    if !shared.trust.is_trusted(&peer_id).unwrap_or(false) {
+    if !shared.config.advertise_single_file_transfer || !shared.trust.is_trusted(&peer_id).unwrap_or(false) {
         let _ = recv.stop(1);
         return;
     }
@@ -163,6 +232,40 @@ pub(crate) async fn send_reject(
 ) {
     let msg = TransferMessage::Reject(TransferReject { transfer_id, reason });
     let _ = write_cbor_frame_with_timeout(send, &msg, MAX_CONTROL_FRAME_BYTES, timeout).await;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_millis(250), send.wait_acknowledged()).await;
+}
+
+pub(crate) async fn send_transfer_cancel(
+    send: &mut IrohSendStream,
+    transfer_id: TransferId,
+    reason: TransferCancelReason,
+    timeout: Duration,
+) {
+    let _ = write_cbor_frame_with_timeout(
+        send,
+        &TransferMessage::Cancel(TransferCancel { transfer_id, reason }),
+        MAX_CONTROL_FRAME_BYTES,
+        timeout,
+    )
+    .await;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_millis(250), send.wait_acknowledged()).await;
+}
+
+pub(crate) async fn send_protocol_error(
+    send: &mut IrohSendStream,
+    transfer_id: Option<TransferId>,
+    code: ErrorCode,
+    detail: &str,
+    timeout: Duration,
+) {
+    let err = TransferMessage::Error(TransferErrorFrame {
+        transfer_id,
+        code,
+        detail: detail.into(),
+    });
+    let _ = write_cbor_frame_with_timeout(send, &err, MAX_CONTROL_FRAME_BYTES, timeout).await;
     let _ = send.finish();
     let _ = tokio::time::timeout(Duration::from_millis(250), send.wait_acknowledged()).await;
 }

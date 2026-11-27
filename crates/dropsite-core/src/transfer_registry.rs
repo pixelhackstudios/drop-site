@@ -7,16 +7,25 @@ use tokio::sync::{oneshot, watch};
 
 use crate::transfer_state::WireTransferKey;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegisterError {
+    NotTrusted,
+    DuplicateWireKey,
+    Cancelled(TransferCancelReason),
+    NotFound,
+}
+
 struct ActiveTransferControl {
-    peer_device_id: DeviceId,
-    wire_key: WireTransferKey,
+    peer_device_id: Option<DeviceId>,
+    wire_key: Option<WireTransferKey>,
     consent_tx: Option<oneshot::Sender<bool>>,
     cancel_tx: watch::Sender<Option<TransferCancelReason>>,
 }
 
 /// Authoritative Core registry isolating transfers by authenticated `WireTransferKey`
 /// `(peer_device_id, session_h_id, transfer_id)` while addressing UI/CLI commands by
-/// globally unique monotonic `local_id`.
+/// globally unique monotonic `local_id`, serialized with `RevokeTrust` so revocation
+/// cannot race against admission or activation (`P1-01`, `P1-05`).
 #[derive(Default)]
 pub(crate) struct TransferRegistry {
     wire_to_local: BTreeMap<WireTransferKey, u64>,
@@ -25,35 +34,107 @@ pub(crate) struct TransferRegistry {
 }
 
 impl TransferRegistry {
-    /// Register an inbound or outbound transfer. Rejects duplicate `WireTransferKey`
-    /// within the same authenticated session without overwriting the existing entry.
-    pub fn register(
+    /// Atomically verify trust (under the same lock `RevokeTrust` holds) and register an inbound
+    /// transfer. Rejects untrusted peers or duplicate `WireTransferKey` without overwriting state.
+    pub fn register_inbound_if_trusted(
         &mut self,
         wire_key: WireTransferKey,
         local_id: u64,
-        consent_tx: Option<oneshot::Sender<bool>>,
-    ) -> Result<watch::Receiver<Option<TransferCancelReason>>, ()> {
+        consent_tx: oneshot::Sender<bool>,
+        is_trusted: impl FnOnce() -> bool,
+    ) -> Result<watch::Receiver<Option<TransferCancelReason>>, RegisterError> {
+        if !is_trusted() {
+            return Err(RegisterError::NotTrusted);
+        }
         if self.wire_to_local.contains_key(&wire_key) {
-            return Err(());
+            return Err(RegisterError::DuplicateWireKey);
         }
         let (cancel_tx, cancel_rx) = watch::channel(None);
         self.wire_to_local.insert(wire_key, local_id);
         self.controls.insert(
             local_id,
             ActiveTransferControl {
-                peer_device_id: wire_key.peer_device_id,
-                wire_key,
-                consent_tx,
+                peer_device_id: Some(wire_key.peer_device_id),
+                wire_key: Some(wire_key),
+                consent_tx: Some(consent_tx),
                 cancel_tx,
             },
         );
         Ok(cancel_rx)
     }
 
+    /// Immediately register an outbound transfer upon accepted `SendFile` so it is observable
+    /// and cancellable during connection and handshake setup (`P1-05`).
+    pub fn register_outbound_early(
+        &mut self,
+        local_id: u64,
+    ) -> watch::Receiver<Option<TransferCancelReason>> {
+        let (cancel_tx, cancel_rx) = watch::channel(None);
+        self.controls.insert(
+            local_id,
+            ActiveTransferControl {
+                peer_device_id: None,
+                wire_key: None,
+                consent_tx: None,
+                cancel_tx,
+            },
+        );
+        cancel_rx
+    }
+
+    /// Atomically check cancellation and trust, then attach the authenticated `WireTransferKey`
+    /// to a pre-registered outbound transfer (`P1-01`, `P1-05`).
+    pub fn attach_outbound_wire_if_trusted(
+        &mut self,
+        local_id: u64,
+        wire_key: WireTransferKey,
+        is_trusted: impl FnOnce() -> bool,
+    ) -> Result<(), RegisterError> {
+        let Some(ctrl) = self.controls.get_mut(&local_id) else {
+            return Err(RegisterError::NotFound);
+        };
+        if let Some(reason) = *ctrl.cancel_tx.borrow() {
+            return Err(RegisterError::Cancelled(reason));
+        }
+        if !is_trusted() {
+            return Err(RegisterError::NotTrusted);
+        }
+        if self.wire_to_local.contains_key(&wire_key) {
+            return Err(RegisterError::DuplicateWireKey);
+        }
+        ctrl.peer_device_id = Some(wire_key.peer_device_id);
+        ctrl.wire_key = Some(wire_key);
+        self.wire_to_local.insert(wire_key, local_id);
+        Ok(())
+    }
+
+    /// Atomically verify that `local_id` has not been cancelled/revoked and `peer_id` remains
+    /// trusted before crossing consent-to-activation or accept-to-prepare boundaries (`P1-01`).
+    pub fn check_active_and_trusted(
+        &self,
+        local_id: u64,
+        is_trusted: impl FnOnce() -> bool,
+    ) -> Result<(), RegisterError> {
+        let Some(ctrl) = self.controls.get(&local_id) else {
+            return Err(RegisterError::NotFound);
+        };
+        if let Some(reason) = *ctrl.cancel_tx.borrow() {
+            return Err(RegisterError::Cancelled(reason));
+        }
+        if !is_trusted() {
+            return Err(RegisterError::NotTrusted);
+        }
+        Ok(())
+    }
+
     pub fn deliver_consent(&mut self, local_id: u64, accept: bool) -> bool {
         let Some(ctrl) = self.controls.get_mut(&local_id) else {
             return false;
         };
+        if ctrl.cancel_tx.borrow().is_some() {
+            ctrl.consent_tx.take();
+            return false;
+        }
         match ctrl.consent_tx.take() {
             Some(tx) => tx.send(accept).is_ok(),
             None => false,
@@ -72,11 +153,11 @@ impl TransferRegistry {
     }
 
     /// Signal `TrustRevoked` to every pending and active transfer belonging to `peer_id`.
-    /// Transfers already past the Slice 2 post-commit rename boundary ignore late cancel signals.
+    /// Must be called under `transfer_registry` lock alongside `trust.revoke_device` (`P1-01`).
     pub fn revoke_peer(&mut self, peer_id: &DeviceId) -> usize {
         let mut count = 0;
         for ctrl in self.controls.values_mut() {
-            if &ctrl.peer_device_id == peer_id {
+            if ctrl.peer_device_id.as_ref() == Some(peer_id) {
                 let _ = ctrl.cancel_tx.send(Some(TransferCancelReason::TrustRevoked));
                 if let Some(tx) = ctrl.consent_tx.take() {
                     let _ = tx.send(false);
@@ -87,8 +168,6 @@ impl TransferRegistry {
         count
     }
 
-    /// Look up and consume a registered unidirectional data-stream rendezvous bound strictly
-    /// to `(peer_device_id, session_h_id, transfer_id)`.
     pub fn take_data_rendezvous(
         &mut self,
         wire_key: &WireTransferKey,
@@ -97,9 +176,11 @@ impl TransferRegistry {
     }
 
     pub fn unregister(&mut self, local_id: u64) {
-        if let Some(ctrl) = self.controls.remove(&local_id) {
-            self.wire_to_local.remove(&ctrl.wire_key);
-            self.data_rendezvous.remove(&ctrl.wire_key);
+        if let Some(ctrl) = self.controls.remove(&local_id)
+            && let Some(wire_key) = ctrl.wire_key
+        {
+            self.wire_to_local.remove(&wire_key);
+            self.data_rendezvous.remove(&wire_key);
         }
     }
 }

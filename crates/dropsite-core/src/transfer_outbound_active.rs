@@ -3,18 +3,24 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use dropsite_protocol::{
-    MAX_CONTROL_FRAME_BYTES, TransferCancel, TransferCancelReason, TransferId, TransferMessage,
+    ErrorCode, MAX_CONTROL_FRAME_BYTES, SenderTransferFsm, TransferCancel, TransferCancelReason,
+    TransferId, TransferMessage,
 };
-use dropsite_transfers::{PinnedSourceFile, check_space_budget, expected_outboard_bytes};
+use dropsite_transfers::{
+    PinnedSourceFile, check_space_budget, expected_outboard_bytes, same_filesystem,
+};
 use dropsite_transport::{IrohRecvStream, IrohSendStream};
 
 use crate::CoreError;
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::state::CoreEvent;
+use crate::transfer_inbound_active::send_protocol_error;
+use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{TransferState, TransferView};
 use crate::wire::{read_cbor_frame_with_timeout, write_cbor_frame_with_timeout};
 
-/// Prepare pre-offer pinned source handle and validate outboard budget BEFORE dialing.
+/// Prepare pre-offer pinned source handle and preflight outboard budget BEFORE dialing.
+/// Called inside `tokio::task::spawn_blocking` so filesystem I/O never blocks async workers.
 pub(crate) fn pin_source_for_send(
     shared: &Arc<RuntimeShared>,
     source_path: &Path,
@@ -25,7 +31,17 @@ pub(crate) fn pin_source_for_send(
     if outboard_bytes > 0 {
         let temp_dir = std::env::temp_dir();
         let avail = shared.free_space.available_bytes(&temp_dir)?;
-        let reserved = shared.budgets.snapshot().reserved_outboard_bytes;
+        let share_fs = shared
+            .config
+            .receive_dir
+            .as_deref()
+            .is_some_and(|r| same_filesystem(&temp_dir, r));
+        let bsnap = shared.budgets.snapshot();
+        let reserved = if share_fs {
+            bsnap.reserved_outboard_bytes.saturating_add(bsnap.reserved_staging_bytes)
+        } else {
+            bsnap.reserved_outboard_bytes
+        };
         let floor = shared.budgets.config().min_free_space_bytes;
         check_space_budget(avail, outboard_bytes, reserved, floor)?;
     }
@@ -36,8 +52,10 @@ pub(crate) fn allocate_local_transfer_id(shared: &Arc<RuntimeShared>) -> u64 {
     shared.next_transfer_local_id.fetch_add(1, Ordering::Relaxed)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_post_accept_sender(
     shared: &Arc<RuntimeShared>,
+    fsm: &mut SenderTransferFsm,
     view: &mut TransferView,
     transfer_id: TransferId,
     outboard_bytes: u64,
@@ -46,17 +64,59 @@ pub(crate) async fn run_post_accept_sender(
     cancel_rx: &mut tokio::sync::watch::Receiver<Option<TransferCancelReason>>,
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
+    let peer_id = view.peer_device_id;
+
+    // P1-01: Re-verify peer trust & cancellation atomically under `transfer_registry` lock.
+    let auth_check = {
+        let reg = shared.transfer_registry.lock().await;
+        reg.check_active_and_trusted(view.local_id, || {
+            shared.trust.is_trusted(&peer_id).unwrap_or(false)
+        })
+    };
+    match auth_check {
+        Ok(()) => {}
+        Err(RegisterError::NotTrusted) => {
+            send_cancel(send, transfer_id, TransferCancelReason::TrustRevoked, setup_timeout).await;
+            return TransferState::Cancelled { reason: "TrustRevoked".into() };
+        }
+        Err(RegisterError::Cancelled(reason)) => {
+            send_cancel(send, transfer_id, reason, setup_timeout).await;
+            return TransferState::Cancelled { reason: format!("{reason:?}") };
+        }
+        Err(_) => {
+            return TransferState::Cancelled { reason: "transfer no longer active".into() };
+        }
+    }
+
     let Ok(_active_permit) = shared.budgets.try_acquire_active_transfer() else {
         send_cancel(send, transfer_id, TransferCancelReason::ResourceLimit, setup_timeout).await;
-        return TransferState::Cancelled {
-            reason: "ResourceLimit".into(),
-        };
+        return TransferState::Cancelled { reason: "ResourceLimit".into() };
     };
-    let Ok(_outboard_permit) = shared.budgets.try_reserve_outboard_bytes(outboard_bytes) else {
-        send_cancel(send, transfer_id, TransferCancelReason::ResourceLimit, setup_timeout).await;
-        return TransferState::Cancelled {
-            reason: "OutboardSpaceLimit".into(),
+
+    // P1-02: Atomically enforce free-space floor + shared-FS staging/outboard reservation.
+    let _outboard_permit = if outboard_bytes > 0 {
+        let fs = shared.free_space.clone();
+        let recv_dir = shared.config.receive_dir.clone();
+        let Ok(Ok((avail, share_fs))) = tokio::task::spawn_blocking(move || {
+            let temp_dir = std::env::temp_dir();
+            let avail = fs.available_bytes(&temp_dir)?;
+            let shared_fs = recv_dir.as_deref().is_some_and(|r| same_filesystem(&temp_dir, r));
+            Ok::<(u64, bool), dropsite_transfers::TransferError>((avail, shared_fs))
+        })
+        .await
+        else {
+            send_cancel(send, transfer_id, TransferCancelReason::StorageError, setup_timeout).await;
+            return TransferState::Cancelled { reason: "OutboardSpaceQueryFailed".into() };
         };
+        match shared.budgets.try_reserve_outboard_with_space(outboard_bytes, avail, share_fs) {
+            Ok(p) => Some(p),
+            Err(_) => {
+                send_cancel(send, transfer_id, TransferCancelReason::StorageError, setup_timeout).await;
+                return TransferState::Cancelled { reason: "OutboardSpaceLimit".into() };
+            }
+        }
+    } else {
+        None
     };
 
     view.state = TransferState::Preparing;
@@ -71,8 +131,7 @@ pub(crate) async fn run_post_accept_sender(
         state: TransferState::Preparing,
     });
 
-    // Slice 1 gate: wait cleanly for cancel/revoke/idle timeout. Slice 2 plugs DiskBackedOutboard
-    // + Ready -> Start -> Bao streaming -> TransferComplete here.
+    // Slice 1 gate: every received frame validated through authoritative `SenderTransferFsm` (P1-04).
     tokio::select! {
         biased;
         Ok(()) = cancel_rx.changed() => {
@@ -86,12 +145,43 @@ pub(crate) async fn run_post_accept_sender(
             shared.config.transfer_idle_timeout,
         ) => {
             match msg {
-                Ok(TransferMessage::Cancel(c)) => TransferState::Cancelled { reason: format!("{:?}", c.reason) },
-                Ok(TransferMessage::Error(e)) => TransferState::Failed { reason: format!("{:?}: {}", e.code, e.detail) },
-                Ok(_) => TransferState::Failed { reason: "streaming deferred to M1.2 Slice 2".into() },
+                Ok(m) => validate_post_accept_peer_msg(fsm, &m, send, transfer_id, setup_timeout).await,
                 Err(CoreError::TimedOut(_)) => TransferState::Failed { reason: "transfer idle timeout".into() },
                 Err(e) => TransferState::Cancelled { reason: format!("peer closed: {e}") },
             }
+        }
+    }
+}
+
+async fn validate_post_accept_peer_msg(
+    fsm: &mut SenderTransferFsm,
+    msg: &TransferMessage,
+    send: &mut IrohSendStream,
+    tid: TransferId,
+    timeout: std::time::Duration,
+) -> TransferState {
+    if let Err(e) = msg.validate_bounds() {
+        send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "bounds violation", timeout).await;
+        return TransferState::Failed { reason: format!("ProtocolViolation: {e}") };
+    }
+    match msg {
+        TransferMessage::Cancel(c) => match fsm.on_remote_cancel(c) {
+            Ok(()) => TransferState::Cancelled { reason: format!("{:?}", c.reason) },
+            Err(e) => {
+                send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid cancel frame", timeout).await;
+                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
+            }
+        },
+        TransferMessage::Error(err) => match fsm.on_remote_error(err) {
+            Ok(()) => TransferState::Failed { reason: format!("{:?}: {}", err.code, err.detail) },
+            Err(e) => {
+                send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid error frame", timeout).await;
+                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
+            }
+        },
+        _ => {
+            send_protocol_error(send, Some(tid), ErrorCode::InvalidStateTransition, "unexpected frame in Preparing", timeout).await;
+            TransferState::Failed { reason: "ProtocolViolation: unexpected frame in Preparing".into() }
         }
     }
 }

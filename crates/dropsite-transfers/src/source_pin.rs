@@ -31,7 +31,7 @@ impl PinnedSourceFile {
         let (file, identity, expected_len, expected_mtime) = open_regular_pinned(path)?;
 
         // Confirm the path itself points to the exact pinned identity (no symlink race).
-        verify_path_identity(path, identity)?;
+        verify_path_identity(path, identity, &permit)?;
 
         Ok(Self {
             file,
@@ -63,7 +63,7 @@ impl PinnedSourceFile {
     /// (`symlink_metadata` identity & regular-file check) to detect symlink swaps, atomic
     /// replacements (including same-size files), truncation, extension, or mtime-visible edits.
     pub fn verify_unchanged(&self, original_path: &Path) -> Result<(), TransferError> {
-        verify_path_identity(original_path, self.identity)?;
+        verify_path_identity(original_path, self.identity, &self._permit)?;
         let meta = self
             .file
             .metadata()
@@ -129,7 +129,11 @@ fn open_regular_pinned(path: &Path) -> Result<(File, FileIdentity, u64, Option<S
 }
 
 #[cfg(unix)]
-fn verify_path_identity(path: &Path, expected: FileIdentity) -> Result<(), TransferError> {
+fn verify_path_identity(
+    path: &Path,
+    expected: FileIdentity,
+    _permit: &OpenFilePermit,
+) -> Result<(), TransferError> {
     use std::os::unix::fs::MetadataExt;
 
     let lmeta = std::fs::symlink_metadata(path)
@@ -202,12 +206,17 @@ fn open_regular_pinned(path: &Path) -> Result<(File, FileIdentity, u64, Option<S
 }
 
 #[cfg(windows)]
-fn verify_path_identity(path: &Path, expected: FileIdentity) -> Result<(), TransferError> {
+fn verify_path_identity(
+    path: &Path,
+    expected: FileIdentity,
+    permit: &OpenFilePermit,
+) -> Result<(), TransferError> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
     };
 
+    let _probe_permit = permit.try_acquire_sibling()?;
     let probe = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -235,6 +244,10 @@ fn open_regular_pinned(_path: &Path) -> Result<(File, FileIdentity, u64, Option<
 }
 
 #[cfg(not(any(unix, windows)))]
-fn verify_path_identity(_path: &Path, _expected: FileIdentity) -> Result<(), TransferError> {
+fn verify_path_identity(
+    _path: &Path,
+    _expected: FileIdentity,
+    _permit: &OpenFilePermit,
+) -> Result<(), TransferError> {
     Err(TransferError::UnsupportedPlatform("source pinning unsupported on this OS".into()))
 }

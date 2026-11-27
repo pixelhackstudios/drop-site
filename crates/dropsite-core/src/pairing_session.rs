@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dropsite_identity::{DeviceCertificate, DeviceId, TrustedDeviceRecord};
+use dropsite_transfers::StreamAdmissionPermit;
 use dropsite_transport::{IrohConnection, IrohRecvStream, IrohSendStream};
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -19,6 +20,7 @@ pub(crate) async fn handle_inbound_pairing(
     remote_cert: &DeviceCertificate,
     send: &mut IrohSendStream,
     recv: &mut IrohRecvStream,
+    admission: StreamAdmissionPermit,
 ) -> Result<(), CoreError> {
     let peer_id = remote_cert.device_id;
     let mut slot_nonce = [0u8; 8];
@@ -30,6 +32,8 @@ pub(crate) async fn handle_inbound_pairing(
         peer_id,
         slot_key.clone(),
     );
+    // Transfer admission ownership to the pairing rate-limiter slot only after acquiring it.
+    drop(admission);
     match action {
         Ok(InboundSlotAction::RejectDuplicateKeepOutbound) => {
             conn.close(4, b"simultaneous-tie-break");

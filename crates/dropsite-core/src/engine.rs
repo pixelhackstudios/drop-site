@@ -52,15 +52,9 @@ impl std::fmt::Debug for CoreConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("handshake_timeout", &self.handshake_timeout)
             .field("stream_setup_timeout", &self.stream_setup_timeout)
-            .field("transfer_offer_timeout", &self.transfer_offer_timeout)
-            .field("transfer_consent_timeout", &self.transfer_consent_timeout)
-            .field("transfer_idle_timeout", &self.transfer_idle_timeout)
             .field("receive_dir_configured", &self.receive_dir.is_some())
             .field("transfer_budgets", &self.transfer_budgets)
-            .field(
-                "advertise_single_file_transfer",
-                &self.advertise_single_file_transfer,
-            )
+            .field("advertise_single_file_transfer", &self.advertise_single_file_transfer)
             .finish()
     }
 }
@@ -272,8 +266,15 @@ pub async fn start_core_with_config(
     tokio::spawn(async move {
         while let Some((id, cmd, reply)) = cmd_rx.recv().await {
             let is_shutdown = matches!(cmd, CoreCommand::Shutdown);
-            let res = handle_command(cmd_shared.clone(), id, cmd).await;
-            let _ = reply.send(res);
+            // P2: Never block unrelated consent/cancel/revoke commands on network-bound ping I/O.
+            if matches!(cmd, CoreCommand::PingTrustedPeer { .. }) {
+                let s = cmd_shared.clone();
+                tokio::spawn(async move {
+                    let _ = reply.send(handle_command(s, id, cmd).await);
+                });
+                continue;
+            }
+            let _ = reply.send(handle_command(cmd_shared.clone(), id, cmd).await);
             if is_shutdown {
                 break;
             }

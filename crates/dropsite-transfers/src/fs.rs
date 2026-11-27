@@ -130,6 +130,24 @@ pub fn check_space_budget(
     Ok(())
 }
 
+/// Returns `true` if `path_a` and `path_b` reside on the same filesystem (or conservatively
+/// `true` if either filesystem cannot be distinguished, so aggregate disk budgets never undercount).
+pub fn same_filesystem(path_a: &Path, path_b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(path_a), std::fs::metadata(path_b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev(),
+            _ => true,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path_a, path_b);
+        true
+    }
+}
+
 /// Transport-independent outgoing byte stream abstraction implemented by `dropsite-core`
 /// over QUIC streams in Slice 2 (`MODULARITY.md`: keeps `dropsite-transfers` transport-free).
 pub trait TransferDataSink: Send {

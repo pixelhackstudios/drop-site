@@ -109,8 +109,11 @@ async fn run_outbound_stream(
 pub(crate) async fn handle_incoming_connection(
     shared: Arc<RuntimeShared>,
     conn: IrohConnection,
-    _conn_permit: ConnectionPermit,
+    conn_permit: ConnectionPermit,
 ) -> Result<(), CoreError> {
+    // Share `ConnectionPermit` across every spawned stream task so the connection slot
+    // stays accounted for until BOTH the accept loop and all spawned stream handlers exit.
+    let conn_permit = Arc::new(conn_permit);
     let verified = run_identity_handshake_with_timeout(
         &conn,
         shared.endpoint.local_principal(),
@@ -135,7 +138,9 @@ pub(crate) async fn handle_incoming_connection(
                 let s = shared.clone();
                 let c = conn.clone();
                 let v = verified.clone();
+                let _conn_hold = conn_permit.clone();
                 tokio::spawn(async move {
+                    let _hold = _conn_hold;
                     let Ok(kind) = read_stream_kind_with_timeout(&mut recv, s.config.stream_setup_timeout).await else {
                         let _ = send.reset(2);
                         let _ = recv.stop(2);
@@ -143,11 +148,11 @@ pub(crate) async fn handle_incoming_connection(
                     };
                     match kind {
                         STREAM_KIND_PAIRING => {
-                            drop(admission);
-                            let _ = handle_inbound_pairing(&s, &c, &v.h_id, &v.remote_cert, &mut send, &mut recv).await;
+                            let _ = handle_inbound_pairing(&s, &c, &v.h_id, &v.remote_cert, &mut send, &mut recv, admission).await;
                         }
                         STREAM_KIND_CONTROL => {
-                            drop(admission);
+                            // Keep `admission` held for the entire control stream lifecycle (P1-03).
+                            let _admission = admission;
                             let _ = handle_control_stream(&s, v.remote_cert.device_id, &mut send, &mut recv).await;
                         }
                         STREAM_KIND_TRANSFER_CONTROL => {
@@ -168,7 +173,9 @@ pub(crate) async fn handle_incoming_connection(
                 };
                 let s = shared.clone();
                 let h_id = verified.h_id;
+                let _conn_hold = conn_permit.clone();
                 tokio::spawn(async move {
+                    let _hold = _conn_hold;
                     let Ok(kind) = read_stream_kind_with_timeout(&mut recv, s.config.stream_setup_timeout).await else {
                         let _ = recv.stop(2);
                         return;
