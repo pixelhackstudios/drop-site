@@ -163,10 +163,16 @@ async fn test_unsolicited_data_stream_rejected_and_terminal_history_gap_detected
     )
     .await
     .unwrap();
+    // Keep the stream open (no FIN) while writing unsolicited payload bytes: per RFC 9000 §3.5
+    // (`noq-proto` `Recv::stop`), a receiver only transmits `STOP_SENDING` while in `Recv` state
+    // (before FIN moves the stream to `DataRecvd`). Leaving FIN unsent deterministically proves
+    // `handle_inbound_transfer_data` immediately stops the unsolicited stream with code 3.
     let _ = uni.write_all(b"unsolicited-payload-bytes").await;
-    let _ = uni.finish();
     let ack = tokio::time::timeout(Duration::from_secs(2), uni.wait_acknowledged()).await;
-    assert!(matches!(ack, Ok(Err(_))), "unsolicited data stream must be stopped");
+    assert!(
+        matches!(&ack, Ok(Err(e)) if e.to_string().contains("code 3")),
+        "unsolicited data stream must be stopped with code 3, got: {ack:?}"
+    );
     assert_eq!(std::fs::read_dir(recv_dir.path()).unwrap().count(), 0);
     ep.close().await;
     core_b.shutdown().await;
