@@ -2,8 +2,7 @@
 
 //! Phase 0 Spike B — Iced 0.14 Candidate Evaluation Harness.
 //!
-//! IMPORTANT: Agents compile and statically audit this binary ONLY.
-//! Interactive execution (visual, HiDPI, text/IME, idle CPU/RAM/GPU) requires explicit user launch.
+//! Instrumented under `AGENTS.md` agent launch authorization (isolated test runs; clean teardown).
 
 mod core_mock;
 

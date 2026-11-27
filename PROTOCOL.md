@@ -70,7 +70,7 @@ To defeat active MITM adversaries grinding a 6-digit (`≈20-bit`) Short Authent
                  ├──► Rejected                ├──► Rejected (peer declined)
                  └──► TimedOut                └──► CommitUncertain (link dropped)
   ```
-  Trust is persisted locally once the user confirms and `PairDecision::Accept` is sent/received. If the link drops in `LocalConfirmedAwaitingPeer`, one peer may have persisted trust while the other has not. On subsequent reconnect, an unpaired peer returns `ErrorCode::NotTrusted` so the paired peer surfaces a deterministic **Re-pair** flow (and either side may explicitly **Unpair / Revoke** at any time).
+  **Mutual trust persistence requirement:** Durable trust is granted **only after BOTH local user acceptance AND verified remote `PairDecision::Accept { mac }`**. If a peer confirms locally (`LocalConfirmedAwaitingPeer`) and the link drops *before* receiving the remote peer's valid `PairDecision::Accept`, that peer transitions to `CommitUncertain` and **does not persist durable trust**. If Peer A receives Peer B's `Accept` and persists trust, and the link drops before Peer B receives Peer A's `Accept` (Two Generals asymmetry), Peer A holds durable trust while Peer B remains unpaired; on subsequent reconnect, Peer B rejects trust-gated operations with `ErrorCode::NotTrusted` so Peer A surfaces a deterministic **Re-pair** flow. Either side may explicitly **Unpair / Revoke** at any time.
 
 ## 5. Transfer Control & Streaming Protocol *(Draft — Deferred to M1.2)*
 

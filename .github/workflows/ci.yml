@@ -17,6 +17,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: python3 scripts/check_repo.py
 
+  m1-production:
+    name: M1.1 Production Workspace (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Run M1.1 production workspace tests
+        run: cargo test --workspace
+      - name: Clippy M1.1 production workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
   spikes-headless:
     name: Phase 0 Headless Spikes (${{ matrix.os }})
     strategy:
@@ -31,7 +48,7 @@ jobs:
           components: clippy
       - name: Run headless spike tests
         run: cargo test --manifest-path spikes/Cargo.toml --workspace --exclude spike-desktop-iced
-      - name: Check desktop spike compiles (no GUI launch)
+      - name: Check desktop spike compiles
         run: cargo check --manifest-path spikes/Cargo.toml -p spike-desktop-iced --all-targets
-      - name: Clippy
+      - name: Clippy spikes
         run: cargo clippy --manifest-path spikes/Cargo.toml --all-targets -- -D warnings

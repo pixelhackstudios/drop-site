@@ -152,14 +152,22 @@ fn sample_linux_external_remotes() -> Result<Vec<String>> {
     let owned = owned_socket_inodes()?;
     let mut v4_owned = Vec::new();
     for proto in ["tcp", "udp"] {
-        if let Ok(content) = std::fs::read_to_string(format!("/proc/self/net/{proto}")) {
-            v4_owned.push((proto, content));
-        }
+        let path = format!("/proc/self/net/{proto}");
+        let content = std::fs::read_to_string(&path)
+            .with_context(|| format!("failed to read mandatory procfs socket table {path}"))?;
+        v4_owned.push((proto, content));
     }
     let mut v6_owned = Vec::new();
     for proto in ["tcp6", "udp6"] {
-        if let Ok(content) = std::fs::read_to_string(format!("/proc/self/net/{proto}")) {
-            v6_owned.push((proto, content));
+        let path = format!("/proc/self/net/{proto}");
+        match std::fs::read_to_string(&path) {
+            Ok(content) => v6_owned.push((proto, content)),
+            // Only tolerate ENOENT for IPv6 tables on IPv6-disabled kernels; all other errors fail explicitly.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("failed to read procfs socket table {path}"));
+            }
         }
     }
     let v4_refs: Vec<(&str, &str)> = v4_owned.iter().map(|(p, c)| (*p, c.as_str())).collect();

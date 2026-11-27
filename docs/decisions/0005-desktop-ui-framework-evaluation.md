@@ -24,9 +24,11 @@ Iced remains a candidate until evaluated across all eight areas:
 7. Accessibility (keyboard navigation, focus management, assistive tech / AccessKit status).
 8. Native packaging on Linux/Windows/macOS and full transitive commercial license audit.
 
-## Execution Constraint
+## Verification & Candidate Status
 
-Agents build and statically audit `spikes/desktop-iced` (compile time, binary size, license tree, widget/API capability) **without launching any GUI window**. Interactive visual, HiDPI, text/IME, and idle GPU measurements require explicit user authorization and execution.
+Per `AGENTS.md`, agents are authorized to build, launch, instrument, and cleanly terminate isolated desktop test instances for technical verification, while the project owner owns creative direction and product acceptance.
+
+- **Current Disposition:** Retain **Iced (`0.14+`) with `tiny-skia`** as a leading desktop candidate alongside `wgpu` and Slint. Defer further renderer workload benchmarking until **M1.5**. **`AccessKit` screen-reader accessibility** remains an unresolved framework concern to resolve before finalizing `ADR-0005`.
 
 ## Measured Evidence (Phase 0 Spike B — Native Wayland Measurement on `logos` + CI `ef1c31c`)
 

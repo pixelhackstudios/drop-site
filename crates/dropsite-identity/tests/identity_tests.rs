@@ -1,0 +1,99 @@
+use dropsite_identity::{
+    DeviceId, EncryptedFileSecretStore, FileTrustStore, LocalIdentity, SecretBytes, SecretStore,
+    TrustStore, TrustedDeviceRecord, verify_certificate,
+};
+
+#[test]
+fn test_secret_bytes_redacted_in_debug() {
+    let secret = SecretBytes::new(vec![0xDE, 0xAD, 0xBE, 0xEF]);
+    let rendered = format!("{secret:?}");
+    assert!(rendered.contains("REDACTED"));
+    assert!(!rendered.contains("222"));
+    assert!(!rendered.contains("DE"));
+}
+
+#[test]
+fn test_certificate_verification_and_tamper_rejection() {
+    let id = LocalIdentity::generate("workstation-a").expect("generate identity");
+    assert!(verify_certificate(id.certificate()).is_ok());
+
+    let mut tampered_label = id.certificate().clone();
+    tampered_label.device_label = "evil-imposter".into();
+    assert!(verify_certificate(&tampered_label).is_err());
+
+    let mut tampered_device = id.certificate().clone();
+    tampered_device.device_id.key[0] ^= 0xFF;
+    assert!(verify_certificate(&tampered_device).is_err());
+
+    assert!(LocalIdentity::generate("").is_err());
+    assert!(LocalIdentity::generate("bad\nlabel").is_err());
+}
+
+#[test]
+fn test_encrypted_secret_store_roundtrip_and_security() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ks_path = tmp.path().join("identity.keystore");
+
+    // Empty passphrase must be rejected (no plaintext fallback).
+    assert!(EncryptedFileSecretStore::new(&ks_path, SecretBytes::new(vec![])).is_err());
+
+    let store = EncryptedFileSecretStore::new(&ks_path, SecretBytes::new(b"s3cr3t-pass!".to_vec()))
+        .expect("create store");
+    assert!(store.load_identity().expect("load empty").is_none());
+
+    let original = LocalIdentity::generate("desktop-main").expect("gen");
+    store.save_identity(&original).expect("save");
+
+    // Raw ciphertext on disk must not contain plaintext device label or raw public/private keys.
+    let raw_disk = std::fs::read(&ks_path).expect("read raw file");
+    assert!(
+        !raw_disk
+            .windows(b"desktop-main".len())
+            .any(|w| w == b"desktop-main"),
+        "plaintext label leaked in encrypted keystore file"
+    );
+
+    // Reload with correct passphrase yields identical UserId & DeviceId.
+    let reloaded = store
+        .load_identity()
+        .expect("load")
+        .expect("identity present");
+    assert_eq!(reloaded.user_id(), original.user_id());
+    assert_eq!(reloaded.device_id(), original.device_id());
+    assert_eq!(reloaded.certificate(), original.certificate());
+
+    // Wrong passphrase fails decryption.
+    let wrong = EncryptedFileSecretStore::new(&ks_path, SecretBytes::new(b"wrong-pass".to_vec()))
+        .expect("wrong store");
+    assert!(wrong.load_identity().is_err());
+}
+
+#[test]
+fn test_trust_store_device_specific_persistence_and_revocation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let path = tmp.path().join("trust.cbor");
+    let id_a = LocalIdentity::generate("laptop-1").expect("gen a");
+    let other_device_same_user = DeviceId::from_ed25519_bytes([0x55; 32]);
+
+    {
+        let store = FileTrustStore::open(&path).expect("open");
+        assert!(!store.is_trusted(&id_a.device_id()).expect("check"));
+        store
+            .trust_device(TrustedDeviceRecord {
+                device_id: id_a.device_id(),
+                user_id: id_a.user_id(),
+                device_label: "laptop-1".into(),
+                trusted_at_unix: 1_700_000_000,
+            })
+            .expect("trust");
+        assert!(store.is_trusted(&id_a.device_id()).expect("trusted"));
+        // INV-SEC-04: another DeviceId claiming same UserId is NOT automatically trusted.
+        assert!(!store.is_trusted(&other_device_same_user).expect("untrusted"));
+    }
+
+    // Reopen from disk and verify persistence + revocation.
+    let reopened = FileTrustStore::open(&path).expect("reopen");
+    assert!(reopened.is_trusted(&id_a.device_id()).expect("still trusted"));
+    assert!(reopened.revoke_device(&id_a.device_id()).expect("revoke"));
+    assert!(!reopened.is_trusted(&id_a.device_id()).expect("revoked"));
+}

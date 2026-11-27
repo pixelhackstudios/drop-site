@@ -1,0 +1,21 @@
+[package]
+name = "dropsite-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+dropsite-identity = { path = "../dropsite-identity" }
+dropsite-protocol = { path = "../dropsite-protocol" }
+dropsite-transport = { path = "../dropsite-transport" }
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tracing-subscriber.workspace = true
