@@ -1,18 +1,11 @@
-name: DropSite Phase 0 Spikes
+name: DropSite Experimental Spikes
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "spikes/**"
-      - ".github/workflows/spikes.yml"
-      - "scripts/check_repo.py"
+  workflow_dispatch:
   pull_request:
     paths:
       - "spikes/**"
       - ".github/workflows/spikes.yml"
-      - "scripts/check_repo.py"
-  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -23,8 +16,8 @@ env:
   RUST_TOOLCHAIN: "1.98.0"
 
 jobs:
-  spikes-headless:
-    name: Phase 0 Headless Spikes (${{ matrix.os }})
+  spikes-desktop-reference:
+    name: Experimental Desktop Spike (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -39,11 +32,9 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: spikes
-          key: spikes-workspace
+          key: spikes-desktop-iced
           cache-on-failure: "true"
-      - name: Clippy spikes
+      - name: Clippy desktop spike
         run: cargo clippy --locked --manifest-path spikes/Cargo.toml --all-targets -- -D warnings
       - name: Check desktop spike compiles
         run: cargo check --locked --manifest-path spikes/Cargo.toml -p spike-desktop-iced --all-targets
-      - name: Run headless spike tests
-        run: cargo test --locked --manifest-path spikes/Cargo.toml --workspace --exclude spike-desktop-iced

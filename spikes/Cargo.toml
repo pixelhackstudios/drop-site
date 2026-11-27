@@ -1,8 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "transport-streaming",
-    "fs-safety",
     "desktop-iced",
 ]
 
@@ -12,11 +10,6 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]
-anyhow = "1"
-blake3 = "1.8"
-bytes = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "net"] }
-tempfile = "3"
-serde = { version = "1", features = ["derive"] }

@@ -1,9 +1,12 @@
 # DropSite — Modularity & Architectural Boundaries
 
-## 1. Phase 0 Isolation Rule
+## 1. Spike Lifecycle & Retirement
 
-During Phase 0, all experimental prototypes live strictly inside `spikes/` (separate Cargo workspace `spikes/Cargo.toml`).
-Production crates (`crates/*`, `apps/*`) are **not** created until Phase 1 is explicitly authorized after the Phase 0 review gate.
+Spikes exist to resolve specific technical uncertainties before production implementation. Once a spike has fulfilled its purpose and its relevant contracts are covered by production tests, retire it from active development and routine verification. Historical experiments must not become permanent maintenance obligations.
+
+- **Isolation:** Active experimental prototypes live strictly inside `spikes/` (separate Cargo workspace `spikes/Cargo.toml`) and must never be imported by production crates (`crates/*`, `apps/*`).
+- **Retired Phase 0 Spikes (archived in Git history through commit `1c31b2d`):** `spikes/transport-streaming` and `spikes/fs-safety` have been retired following M1.1/M1.2 production coverage (`dropsite-identity`, `dropsite-protocol`, `dropsite-transport`, `dropsite-transfers`, `dropsite-core`). Phase 0 research findings, benchmarks, and ADRs remain preserved in `docs/phase0_evidence_report.md` and `docs/decisions/`.
+- **Active Experimental Reference:** `spikes/desktop-iced` is retained as an isolated reference until M1.5 desktop UI implementation and is excluded from default `make lint` / `make test` targets (verified via dedicated `make check-spikes` / `make lint-spikes` targets and manual/path-filtered CI).
 
 ## 2. Approved M1 Production Workspace (Five Crates + Two Apps)
 
