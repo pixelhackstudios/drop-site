@@ -4,6 +4,7 @@ members = [
     "crates/dropsite-identity",
     "crates/dropsite-protocol",
     "crates/dropsite-transport",
+    "crates/dropsite-transfers",
     "crates/dropsite-core",
     "apps/cli",
 ]
@@ -19,8 +20,11 @@ publish = false
 aes-gcm = "0.10"
 anyhow = "1"
 argon2 = "0.5"
+bao-tree = { version = "0.17", features = ["tokio_fsm"] }
 base64 = "0.23"
 blake3 = "1.8"
+bytes = "1"
+cap-std = "4"
 ciborium = "0.2"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
@@ -28,6 +32,7 @@ iroh = "1.5"
 iroh-mdns-address-lookup = "0.6"
 n0-future = "0.1"
 rand = "0.8"
+rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_bytes = "0.11"
 subtle = "2.6"
@@ -36,4 +41,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "net"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
+unicode-normalization = "0.1"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 zeroize = { version = "1.9", features = ["derive"] }

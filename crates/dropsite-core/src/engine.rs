@@ -1,8 +1,14 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 
 use dropsite_identity::{LocalIdentity, TrustStore};
+use dropsite_transfers::{
+    BudgetSnapshot, FreeSpaceProvider, OsFreeSpaceProvider, ResourceBudgetManager,
+    TransferBudgetConfig,
+};
 use dropsite_transport::{DiscoveryEvent, IrohEndpoint, LanTransportConfig};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 
@@ -11,11 +17,52 @@ use crate::commands::handle_command;
 use crate::pairing::{PAIRING_TIMEOUT, PairingRateLimiter};
 use crate::session::handle_incoming_connection;
 use crate::state::{CommandResult, CoreCommand, CoreEvent, CoreSnapshot};
+use crate::transfer_registry::TransferRegistry;
 
-#[derive(Debug, Clone)]
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_TRANSFER_OFFER_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_TRANSFER_CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Clone)]
 pub struct CoreConfig {
     pub transport: LanTransportConfig,
     pub pairing_timeout: Duration,
+    pub connect_timeout: Duration,
+    pub handshake_timeout: Duration,
+    pub stream_setup_timeout: Duration,
+    pub transfer_offer_timeout: Duration,
+    pub transfer_consent_timeout: Duration,
+    pub transfer_idle_timeout: Duration,
+    pub receive_dir: Option<PathBuf>,
+    pub transfer_budgets: TransferBudgetConfig,
+    pub free_space: Option<Arc<dyn FreeSpaceProvider>>,
+    /// Advertise `Capability::SingleFileTransferV1` in `IdentityHello`.
+    /// Defaults to `false` in Slice 1 until Slice 2 full streaming is wired.
+    pub advertise_single_file_transfer: bool,
+}
+
+impl std::fmt::Debug for CoreConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreConfig")
+            .field("transport", &self.transport)
+            .field("pairing_timeout", &self.pairing_timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("handshake_timeout", &self.handshake_timeout)
+            .field("stream_setup_timeout", &self.stream_setup_timeout)
+            .field("transfer_offer_timeout", &self.transfer_offer_timeout)
+            .field("transfer_consent_timeout", &self.transfer_consent_timeout)
+            .field("transfer_idle_timeout", &self.transfer_idle_timeout)
+            .field("receive_dir_configured", &self.receive_dir.is_some())
+            .field("transfer_budgets", &self.transfer_budgets)
+            .field(
+                "advertise_single_file_transfer",
+                &self.advertise_single_file_transfer,
+            )
+            .finish()
+    }
 }
 
 impl Default for CoreConfig {
@@ -23,6 +70,16 @@ impl Default for CoreConfig {
         Self {
             transport: LanTransportConfig::default(),
             pairing_timeout: PAIRING_TIMEOUT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            stream_setup_timeout: DEFAULT_STREAM_SETUP_TIMEOUT,
+            transfer_offer_timeout: DEFAULT_TRANSFER_OFFER_TIMEOUT,
+            transfer_consent_timeout: DEFAULT_TRANSFER_CONSENT_TIMEOUT,
+            transfer_idle_timeout: DEFAULT_TRANSFER_IDLE_TIMEOUT,
+            receive_dir: None,
+            transfer_budgets: TransferBudgetConfig::default(),
+            free_space: None,
+            advertise_single_file_transfer: false,
         }
     }
 }
@@ -31,11 +88,15 @@ pub(crate) struct RuntimeShared {
     pub identity: LocalIdentity,
     pub trust: Arc<dyn TrustStore>,
     pub endpoint: IrohEndpoint,
-    pub pairing_timeout: Duration,
+    pub config: CoreConfig,
+    pub budgets: ResourceBudgetManager,
+    pub free_space: Arc<dyn FreeSpaceProvider>,
     pub snapshot_tx: watch::Sender<CoreSnapshot>,
     pub event_tx: broadcast::Sender<CoreEvent>,
     pub rate_limiter: Mutex<PairingRateLimiter>,
     pub pending_decisions: Mutex<BTreeMap<String, oneshot::Sender<bool>>>,
+    pub transfer_registry: Mutex<TransferRegistry>,
+    pub next_transfer_local_id: AtomicU64,
     pub state_lock: Mutex<CoreSnapshot>,
 }
 
@@ -58,6 +119,11 @@ impl CoreHandle {
     /// Number of currently reserved pairing rate-limiter slots (for lifecycle diagnostics/tests).
     pub async fn active_pairing_count(&self) -> usize {
         self.shared.rate_limiter.lock().await.active_count()
+    }
+
+    /// Live aggregate resource budget counters (`INV-PERF-03`).
+    pub fn budget_snapshot(&self) -> BudgetSnapshot {
+        self.shared.budgets.snapshot()
     }
 
     pub async fn send(&self, command_id: u64, cmd: CoreCommand) -> CommandResult {
@@ -92,7 +158,7 @@ pub async fn start_core(
         trust,
         CoreConfig {
             transport: transport_cfg,
-            pairing_timeout: PAIRING_TIMEOUT,
+            ..CoreConfig::default()
         },
     )
     .await
@@ -103,7 +169,7 @@ pub async fn start_core_with_config(
     trust: Arc<dyn TrustStore>,
     config: CoreConfig,
 ) -> Result<CoreHandle, CoreError> {
-    let endpoint = IrohEndpoint::bind(config.transport).await?;
+    let endpoint = IrohEndpoint::bind(config.transport.clone()).await?;
     let ticket_str = endpoint.connection_ticket()?.encode_string()?;
     let trusted_devices = trust.list_trusted()?;
     let initial = CoreSnapshot {
@@ -115,33 +181,59 @@ pub async fn start_core_with_config(
         discovered_peers: BTreeMap::new(),
         trusted_devices,
         pending_pairings: BTreeMap::new(),
+        pending_transfer_offers: BTreeMap::new(),
+        active_transfers: BTreeMap::new(),
+        terminal_transfers: VecDeque::new(),
+        latest_terminal_seq: 0,
+        oldest_retained_terminal_seq: None,
+        evicted_terminal_count: 0,
     };
 
+    let budgets = ResourceBudgetManager::new(config.transfer_budgets.clone());
+    let free_space = config
+        .free_space
+        .clone()
+        .unwrap_or_else(|| Arc::new(OsFreeSpaceProvider));
     let (snapshot_tx, _) = watch::channel(initial.clone());
     let (event_tx, _) = broadcast::channel(128);
     let shared = Arc::new(RuntimeShared {
         identity,
         trust,
         endpoint,
-        pairing_timeout: config.pairing_timeout,
+        config,
+        budgets,
+        free_space,
         snapshot_tx,
         event_tx,
         rate_limiter: Mutex::new(PairingRateLimiter::default()),
         pending_decisions: Mutex::new(BTreeMap::new()),
+        transfer_registry: Mutex::new(TransferRegistry::default()),
+        next_transfer_local_id: AtomicU64::new(1),
         state_lock: Mutex::new(initial),
     });
 
+    // Inbound accept loop acquires a global `ConnectionPermit` BEFORE completing QUIC handshake.
     let accept_shared = shared.clone();
     tokio::spawn(async move {
-        while let Some(res) = accept_shared.endpoint.accept().await {
-            if let Ok(conn) = res {
-                let s = accept_shared.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = handle_incoming_connection(s, conn).await {
-                        tracing::warn!(error = %e, "incoming connection terminated");
+        while let Some(incoming) = accept_shared.endpoint.accept_incoming().await {
+            let Ok(conn_permit) = accept_shared.budgets.try_acquire_connection() else {
+                tracing::warn!("global max_connections reached; refusing incoming connection");
+                incoming.refuse();
+                continue;
+            };
+            let s = accept_shared.clone();
+            tokio::spawn(async move {
+                let conn = match incoming.accept().await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::debug!(error = %e, "incoming QUIC handshake failed");
+                        return;
                     }
-                });
-            }
+                };
+                if let Err(e) = handle_incoming_connection(s, conn, conn_permit).await {
+                    tracing::warn!(error = %e, "incoming connection terminated");
+                }
+            });
         }
     });
 

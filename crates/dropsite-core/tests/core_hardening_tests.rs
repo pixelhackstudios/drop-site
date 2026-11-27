@@ -185,6 +185,7 @@ async fn test_stalled_hostile_pairing_times_out_and_releases_slot() {
         CoreConfig {
             transport: loopback_cfg(),
             pairing_timeout: Duration::from_millis(300),
+            ..CoreConfig::default()
         },
     )
     .await

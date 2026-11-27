@@ -24,6 +24,7 @@ impl HandshakeRole {
 pub enum Capability {
     PairingV1,
     StatusPingV1,
+    SingleFileTransferV1,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +91,14 @@ pub enum ErrorCode {
     VersionMismatch,
     Rejected,
     ProtocolViolation,
+    InvalidTransferOffer,
+    TransferBusy,
+    InsufficientStorage,
+    UnsupportedCapability,
+    InvalidStateTransition,
+    IntegrityMismatch,
+    DuplicateTransferId,
+    TrustRevoked,
 }
 
 /// Post-handshake control messages gated on device trust (used for M1.1 ping + asymmetric trust detection).

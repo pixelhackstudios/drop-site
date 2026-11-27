@@ -8,9 +8,16 @@ mod commands;
 mod control;
 pub mod engine;
 pub mod pairing;
+mod pairing_session;
 mod rate_limit;
 mod session;
 pub mod state;
+mod transfer_inbound;
+mod transfer_inbound_active;
+mod transfer_outbound;
+mod transfer_outbound_active;
+mod transfer_registry;
+pub mod transfer_state;
 pub mod wire;
 
 use thiserror::Error;
@@ -18,6 +25,10 @@ use thiserror::Error;
 pub use dropsite_identity::{
     DeviceId, EncryptedFileSecretStore, FileTrustStore, LocalIdentity, SecretBytes, SecretStore,
     TrustStore, TrustedDeviceRecord, UserId,
+};
+pub use dropsite_transfers::{
+    BudgetSnapshot, FreeSpaceProvider, MockFreeSpaceProvider, OsFreeSpaceProvider,
+    TransferBudgetConfig, TransferError,
 };
 pub use dropsite_transport::{InterfacePolicy, LanTransportConfig};
 pub use engine::{CoreConfig, CoreHandle, start_core, start_core_with_config};
@@ -28,6 +39,10 @@ pub use pairing::{
 pub use state::{
     CommandResult, CoreCommand, CoreEvent, CoreSnapshot, PairingState, PendingPairingView,
 };
+pub use transfer_state::{
+    MAX_RETAINED_TERMINAL_TRANSFERS, TerminalTransferRecord, TransferDirection, TransferState,
+    TransferView, WireTransferKey,
+};
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -37,8 +52,12 @@ pub enum CoreError {
     Protocol(#[from] dropsite_protocol::ProtocolError),
     #[error("transport error: {0}")]
     Transport(#[from] dropsite_transport::TransportError),
+    #[error("transfer error: {0}")]
+    Transfer(#[from] dropsite_transfers::TransferError),
     #[error("pairing rate-limited: {0}")]
     RateLimited(String),
+    #[error("operation timed out: {0}")]
+    TimedOut(String),
     #[error("remote peer {0} is not locally trusted (pair before sending trusted commands)")]
     LocalNotTrusted(DeviceId),
     #[error("remote peer {0} does not trust this device (re-pair required)")]

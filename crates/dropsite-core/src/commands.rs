@@ -1,11 +1,15 @@
 use std::sync::Arc;
 
+use dropsite_protocol::TransferCancelReason;
 use dropsite_transport::ConnectionTicket;
 
 use crate::control::run_trusted_ping;
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::session::initiate_pairing;
 use crate::state::{CommandResult, CoreCommand, CoreEvent, PairingState};
+use crate::transfer_outbound::{
+    allocate_local_transfer_id, pin_source_for_send, run_outbound_transfer,
+};
 
 pub(crate) async fn handle_command(
     shared: Arc<RuntimeShared>,
@@ -20,6 +24,8 @@ pub(crate) async fn handle_command(
         },
         CoreCommand::RevokeTrust { device_id } => match shared.trust.revoke_device(&device_id) {
             Ok(removed) => {
+                // Immediately terminate pending and active transfers for the revoked peer.
+                let cancelled = shared.transfer_registry.lock().await.revoke_peer(&device_id);
                 if let Ok(list) = shared.trust.list_trusted() {
                     let seq = mutate_snapshot(&shared, |st| st.trusted_devices = list).await;
                     let _ = shared.event_tx.send(CoreEvent::TrustChanged { seq });
@@ -27,7 +33,11 @@ pub(crate) async fn handle_command(
                 CommandResult {
                     command_id: id,
                     accepted: removed,
-                    message: if removed { "revoked".into() } else { "device not trusted".into() },
+                    message: if removed {
+                        format!("revoked (terminated {cancelled} active/pending transfers)")
+                    } else {
+                        "device not trusted".into()
+                    },
                 }
             }
             Err(e) => CommandResult {
@@ -135,6 +145,71 @@ pub(crate) async fn handle_command(
                     command_id: id,
                     accepted: false,
                     message: e.to_string(),
+                },
+            }
+        }
+        CoreCommand::SendFile { ticket, source_path } => {
+            let t = match ConnectionTicket::decode_string(&ticket) {
+                Ok(t) => t,
+                Err(e) => {
+                    return CommandResult {
+                        command_id: id,
+                        accepted: false,
+                        message: e.to_string(),
+                    };
+                }
+            };
+            // Pin source handle BEFORE dialing or sending TransferOffer (INV-FS-05).
+            let (pinned, outboard_bytes) = match pin_source_for_send(&shared, &source_path) {
+                Ok(p) => p,
+                Err(e) => {
+                    return CommandResult {
+                        command_id: id,
+                        accepted: false,
+                        message: e.to_string(),
+                    };
+                }
+            };
+            let local_id = allocate_local_transfer_id(&shared);
+            let s = shared.clone();
+            tokio::spawn(async move {
+                run_outbound_transfer(s, t, source_path, pinned, outboard_bytes, local_id).await;
+            });
+            CommandResult {
+                command_id: id,
+                accepted: true,
+                message: format!("transfer {local_id} started"),
+            }
+        }
+        CoreCommand::RespondToTransferOffer { local_id, accept } => {
+            let ok = shared
+                .transfer_registry
+                .lock()
+                .await
+                .deliver_consent(local_id, accept);
+            CommandResult {
+                command_id: id,
+                accepted: ok,
+                message: if ok {
+                    "transfer consent delivered".into()
+                } else {
+                    "no pending transfer offer with that local_id".into()
+                },
+            }
+        }
+        CoreCommand::CancelTransfer { local_id } => {
+            let ok = shared
+                .transfer_registry
+                .lock()
+                .await
+                .cancel_local(local_id, TransferCancelReason::UserCancelled);
+            CommandResult {
+                command_id: id,
+                accepted: ok,
+                message: if ok {
+                    "transfer cancellation signaled".into()
+                } else {
+                    "no active or pending transfer with that local_id".into()
                 },
             }
         }

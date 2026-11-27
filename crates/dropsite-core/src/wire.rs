@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use dropsite_identity::{DeviceCertificate, LocalIdentity, SecretBytes};
 use dropsite_protocol::{
     Capability, HandshakeRole, IdentityHello, IdentityProof, MAX_HANDSHAKE_FRAME_BYTES,
@@ -5,7 +7,8 @@ use dropsite_protocol::{
     identity_transcript_hash, sign_identity_proof, verify_identity_proof,
 };
 use dropsite_transport::{
-    IrohConnection, IrohRecvStream, IrohSendStream, TransportPrincipal,
+    ConnectionTicket, IrohConnection, IrohEndpoint, IrohRecvStream, IrohSendStream,
+    TransportPrincipal,
 };
 use rand::RngCore;
 use rand::rngs::OsRng;
@@ -18,6 +21,28 @@ pub struct VerifiedPeerSession {
     pub remote_cert: DeviceCertificate,
     pub h_id: [u8; 32],
     pub negotiated_version: u16,
+    pub remote_caps: Vec<Capability>,
+}
+
+pub async fn connect_ticket_with_timeout(
+    endpoint: &IrohEndpoint,
+    ticket: &ConnectionTicket,
+    deadline: Duration,
+) -> Result<IrohConnection, CoreError> {
+    tokio::time::timeout(deadline, endpoint.connect_ticket(ticket))
+        .await
+        .map_err(|_| CoreError::TimedOut("outbound QUIC connect timed out".into()))?
+        .map_err(Into::into)
+}
+
+pub async fn open_bi_with_timeout(
+    conn: &IrohConnection,
+    deadline: Duration,
+) -> Result<(IrohSendStream, IrohRecvStream), CoreError> {
+    tokio::time::timeout(deadline, conn.open_bi())
+        .await
+        .map_err(|_| CoreError::TimedOut("open_bi stream setup timed out".into()))?
+        .map_err(Into::into)
 }
 
 pub async fn write_stream_kind(send: &mut IrohSendStream, kind: u8) -> Result<(), CoreError> {
@@ -25,10 +50,29 @@ pub async fn write_stream_kind(send: &mut IrohSendStream, kind: u8) -> Result<()
     Ok(())
 }
 
+pub async fn write_stream_kind_with_timeout(
+    send: &mut IrohSendStream,
+    kind: u8,
+    deadline: Duration,
+) -> Result<(), CoreError> {
+    tokio::time::timeout(deadline, write_stream_kind(send, kind))
+        .await
+        .map_err(|_| CoreError::TimedOut("write stream kind timed out".into()))?
+}
+
 pub async fn read_stream_kind(recv: &mut IrohRecvStream) -> Result<u8, CoreError> {
     let mut b = [0u8; 1];
     recv.read_exact(&mut b).await?;
     Ok(b[0])
+}
+
+pub async fn read_stream_kind_with_timeout(
+    recv: &mut IrohRecvStream,
+    deadline: Duration,
+) -> Result<u8, CoreError> {
+    tokio::time::timeout(deadline, read_stream_kind(recv))
+        .await
+        .map_err(|_| CoreError::TimedOut("read stream kind timed out".into()))?
 }
 
 pub async fn write_cbor_frame<T: Serialize>(
@@ -41,6 +85,17 @@ pub async fn write_cbor_frame<T: Serialize>(
     send.write_all(&len).await?;
     send.write_all(&bytes).await?;
     Ok(())
+}
+
+pub async fn write_cbor_frame_with_timeout<T: Serialize>(
+    send: &mut IrohSendStream,
+    val: &T,
+    max_bytes: usize,
+    deadline: Duration,
+) -> Result<(), CoreError> {
+    tokio::time::timeout(deadline, write_cbor_frame(send, val, max_bytes))
+        .await
+        .map_err(|_| CoreError::TimedOut("write CBOR frame timed out".into()))?
 }
 
 pub async fn read_cbor_frame<T: for<'de> Deserialize<'de>>(
@@ -62,12 +117,58 @@ pub async fn read_cbor_frame<T: for<'de> Deserialize<'de>>(
     Ok(decode_bounded(&buf, max_bytes)?)
 }
 
-/// Run the 1-RTT session-bound `IdentityHandshake` (`PROTOCOL.md` §3, `INV-SEC-02`).
+pub async fn read_cbor_frame_with_timeout<T: for<'de> Deserialize<'de>>(
+    recv: &mut IrohRecvStream,
+    max_bytes: usize,
+    deadline: Duration,
+) -> Result<T, CoreError> {
+    tokio::time::timeout(deadline, read_cbor_frame(recv, max_bytes))
+        .await
+        .map_err(|_| CoreError::TimedOut("read CBOR frame timed out".into()))?
+}
+
+/// Run the 1-RTT session-bound `IdentityHandshake` (`PROTOCOL.md` §3, `INV-SEC-02`) with M1.1 caps.
 pub async fn run_identity_handshake(
     conn: &IrohConnection,
     local_tp: TransportPrincipal,
     local_id: &LocalIdentity,
     role: HandshakeRole,
+) -> Result<VerifiedPeerSession, CoreError> {
+    run_identity_handshake_with_caps(conn, local_tp, local_id, role, false).await
+}
+
+pub async fn run_identity_handshake_with_timeout(
+    conn: &IrohConnection,
+    local_tp: TransportPrincipal,
+    local_id: &LocalIdentity,
+    role: HandshakeRole,
+    advertise_single_file_transfer: bool,
+    deadline: Duration,
+) -> Result<VerifiedPeerSession, CoreError> {
+    tokio::time::timeout(
+        deadline,
+        run_identity_handshake_with_caps(
+            conn,
+            local_tp,
+            local_id,
+            role,
+            advertise_single_file_transfer,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        conn.close(5, b"handshake-timeout");
+        CoreError::TimedOut("identity handshake timed out".into())
+    })?
+}
+
+/// Run `IdentityHandshake` with explicit capability advertisement control.
+pub async fn run_identity_handshake_with_caps(
+    conn: &IrohConnection,
+    local_tp: TransportPrincipal,
+    local_id: &LocalIdentity,
+    role: HandshakeRole,
+    advertise_single_file_transfer: bool,
 ) -> Result<VerifiedPeerSession, CoreError> {
     let (mut send, mut recv) = match role {
         HandshakeRole::Initiator => {
@@ -91,13 +192,18 @@ pub async fn run_identity_handshake(
     let tls_raw = conn.export_keying_material(b"dropsite-v1-identity-bind", &[])?;
     let tls_secret = SecretBytes::new(tls_raw.to_vec());
 
+    let mut supported_caps = vec![Capability::PairingV1, Capability::StatusPingV1];
+    if advertise_single_file_transfer {
+        supported_caps.push(Capability::SingleFileTransferV1);
+    }
+
     let mut nonce = [0u8; 32];
     OsRng.fill_bytes(&mut nonce);
     let my_hello = IdentityHello {
         version: PROTOCOL_VERSION_V1,
         role,
         supported_versions: vec![PROTOCOL_VERSION_V1],
-        supported_caps: vec![Capability::PairingV1, Capability::StatusPingV1],
+        supported_caps,
         nonce,
         cert: local_id.certificate().clone(),
     };
@@ -163,5 +269,6 @@ pub async fn run_identity_handshake(
         remote_cert: peer_hello.cert,
         h_id,
         negotiated_version: PROTOCOL_VERSION_V1,
+        remote_caps: peer_hello.supported_caps,
     })
 }

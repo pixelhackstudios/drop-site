@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 dropsite-identity = { path = "../dropsite-identity" }
 dropsite-protocol = { path = "../dropsite-protocol" }
+dropsite-transfers = { path = "../dropsite-transfers" }
 dropsite-transport = { path = "../dropsite-transport" }
 hex.workspace = true
 rand.workspace = true

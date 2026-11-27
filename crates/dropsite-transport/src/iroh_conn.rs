@@ -52,6 +52,24 @@ impl IrohConnection {
         Ok((IrohSendStream { inner: send }, IrohRecvStream { inner: recv }))
     }
 
+    pub async fn open_uni(&self) -> Result<IrohSendStream, TransportError> {
+        let send = self
+            .inner
+            .open_uni()
+            .await
+            .map_err(|e| TransportError::Stream(e.to_string()))?;
+        Ok(IrohSendStream { inner: send })
+    }
+
+    pub async fn accept_uni(&self) -> Result<IrohRecvStream, TransportError> {
+        let recv = self
+            .inner
+            .accept_uni()
+            .await
+            .map_err(|e| TransportError::Stream(e.to_string()))?;
+        Ok(IrohRecvStream { inner: recv })
+    }
+
     pub fn close(&self, code: u32, reason: &[u8]) {
         self.inner.close(code.into(), reason);
     }
@@ -71,6 +89,12 @@ impl IrohSendStream {
             .map_err(|e| TransportError::Stream(e.to_string()))
     }
 
+    pub fn reset(&mut self, code: u32) -> Result<(), TransportError> {
+        self.inner
+            .reset(code.into())
+            .map_err(|e| TransportError::Stream(e.to_string()))
+    }
+
     /// Wait until the peer's QUIC stack acknowledges receipt of all FIN-terminated stream data.
     pub async fn wait_acknowledged(&mut self) -> Result<(), TransportError> {
         match self.inner.stopped().await {
@@ -84,10 +108,23 @@ impl IrohSendStream {
 }
 
 impl IrohRecvStream {
+    pub async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, TransportError> {
+        self.inner
+            .read(buf)
+            .await
+            .map_err(|e| TransportError::Stream(e.to_string()))
+    }
+
     pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError> {
         self.inner
             .read_exact(buf)
             .await
+            .map_err(|e| TransportError::Stream(e.to_string()))
+    }
+
+    pub fn stop(&mut self, code: u32) -> Result<(), TransportError> {
+        self.inner
+            .stop(code.into())
             .map_err(|e| TransportError::Stream(e.to_string()))
     }
 }

@@ -1,7 +1,10 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::PathBuf;
 
 use dropsite_identity::{DeviceId, TrustedDeviceRecord, UserId};
 use dropsite_transport::{PeerAnnouncement, TransportPrincipal};
+
+use crate::transfer_state::{TerminalTransferRecord, TransferState, TransferView};
 
 /// Pairing session lifecycle state (`PROTOCOL.md` §4.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -33,6 +36,9 @@ pub enum CoreCommand {
     RespondToPairing { session_id_hex: String, accept: bool },
     PingTrustedPeer { ticket: String, seq: u64 },
     RevokeTrust { device_id: DeviceId },
+    SendFile { ticket: String, source_path: PathBuf },
+    RespondToTransferOffer { local_id: u64, accept: bool },
+    CancelTransfer { local_id: u64 },
     Shutdown,
 }
 
@@ -55,6 +61,24 @@ pub struct CoreSnapshot {
     pub discovered_peers: BTreeMap<TransportPrincipal, PeerAnnouncement>,
     pub trusted_devices: Vec<TrustedDeviceRecord>,
     pub pending_pairings: BTreeMap<String, PendingPairingView>,
+    pub pending_transfer_offers: BTreeMap<u64, TransferView>,
+    pub active_transfers: BTreeMap<u64, TransferView>,
+    pub terminal_transfers: VecDeque<TerminalTransferRecord>,
+    pub latest_terminal_seq: u64,
+    pub oldest_retained_terminal_seq: Option<u64>,
+    pub evicted_terminal_count: u64,
+}
+
+impl CoreSnapshot {
+    /// Returns the exact number of evicted terminal transfer records missed by a subscriber
+    /// whose last observed terminal sequence was `last_seen_terminal_seq` (0 = no history gap).
+    pub fn terminal_gap_since(&self, last_seen_terminal_seq: u64) -> u64 {
+        let Some(oldest) = self.oldest_retained_terminal_seq else {
+            return 0;
+        };
+        let next_expected = last_seen_terminal_seq.saturating_add(1);
+        oldest.saturating_sub(next_expected)
+    }
 }
 
 /// Bounded transition stream; lagged subscribers must resync from `CoreHandle::snapshot()`.
@@ -99,5 +123,34 @@ pub enum CoreEvent {
     },
     TrustChanged {
         seq: u64,
+    },
+    TransferOfferReceived {
+        seq: u64,
+        local_id: u64,
+        transfer_id_hex: String,
+        peer_device_id: DeviceId,
+        peer_label: String,
+        file_name: String,
+        total_bytes: u64,
+    },
+    TransferStateChanged {
+        seq: u64,
+        local_id: u64,
+        transfer_id_hex: String,
+        state: TransferState,
+    },
+    TransferProgress {
+        seq: u64,
+        local_id: u64,
+        transfer_id_hex: String,
+        bytes_transferred: u64,
+        total_bytes: u64,
+    },
+    TransferTerminal {
+        seq: u64,
+        terminal_seq: u64,
+        local_id: u64,
+        transfer_id_hex: String,
+        state: TransferState,
     },
 }

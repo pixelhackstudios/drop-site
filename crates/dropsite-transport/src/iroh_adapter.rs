@@ -6,7 +6,7 @@ use std::time::Instant;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr,
     address_lookup::AddrFilter,
-    endpoint::{IncomingAddr, PortmapperConfig, presets},
+    endpoint::{Incoming, IncomingAddr, PortmapperConfig, presets},
 };
 use iroh_mdns_address_lookup::{DiscoveryEvent as IrohDiscEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
@@ -184,19 +184,14 @@ impl IrohEndpoint {
         self.connect_ticket(&ticket).await
     }
 
-    /// Accept the next completed 1-RTT incoming connection permitted by `InterfacePolicy`.
-    /// Disallowed remote IP classes or relayed paths are refused BEFORE handshake completion.
-    pub async fn accept(&self) -> Option<Result<IrohConnection, TransportError>> {
+    /// Accept the next incoming connection handle permitted by `InterfacePolicy` BEFORE completing
+    /// the QUIC handshake so callers can enforce global connection budgets (`INV-PERF-03`) first.
+    pub async fn accept_incoming(&self) -> Option<IrohIncoming> {
         loop {
             let incoming = self.inner.accept().await?;
             match incoming.remote_addr() {
                 IncomingAddr::Ip(sa) if self.policy.permits_addr(sa.ip()) => {
-                    return Some(
-                        incoming
-                            .await
-                            .map(|conn| IrohConnection { inner: conn })
-                            .map_err(|e| TransportError::Connect(e.to_string())),
-                    );
+                    return Some(IrohIncoming { inner: incoming });
                 }
                 disallowed => {
                     warn!(?disallowed, policy = ?self.policy, "refusing incoming connection outside InterfacePolicy");
@@ -204,6 +199,13 @@ impl IrohEndpoint {
                 }
             }
         }
+    }
+
+    /// Accept the next completed 1-RTT incoming connection permitted by `InterfacePolicy`.
+    /// Disallowed remote IP classes or relayed paths are refused BEFORE handshake completion.
+    pub async fn accept(&self) -> Option<Result<IrohConnection, TransportError>> {
+        let incoming = self.accept_incoming().await?;
+        Some(incoming.accept().await)
     }
 
     /// Subscribe to bounded local mDNS discovery events (capped at `MAX_DISCOVERED_PEERS`).
@@ -261,5 +263,24 @@ impl IrohEndpoint {
 
     pub async fn close(&self) {
         self.inner.close().await;
+    }
+}
+
+/// Pending incoming QUIC connection (pre-handshake completion), allowing admission checks
+/// to refuse excess connections before allocating session state.
+pub struct IrohIncoming {
+    inner: Incoming,
+}
+
+impl IrohIncoming {
+    pub async fn accept(self) -> Result<IrohConnection, TransportError> {
+        self.inner
+            .await
+            .map(|conn| IrohConnection { inner: conn })
+            .map_err(|e| TransportError::Connect(e.to_string()))
+    }
+
+    pub fn refuse(self) {
+        self.inner.refuse();
     }
 }

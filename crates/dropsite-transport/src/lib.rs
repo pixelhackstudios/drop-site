@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use egress::{EgressMonitor, EgressObservation};
-pub use iroh_adapter::IrohEndpoint;
+pub use iroh_adapter::{IrohEndpoint, IrohIncoming};
 pub use iroh_conn::{IrohConnection, IrohRecvStream, IrohSendStream};
 
 pub const TICKET_PREFIX: &str = "ds1:";
