@@ -80,6 +80,7 @@ impl ConfinedReceiveRoot {
     }
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 enum RenameOutcome {
     Renamed,
     AlreadyExists,
