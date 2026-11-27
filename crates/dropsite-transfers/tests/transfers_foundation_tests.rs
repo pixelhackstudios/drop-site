@@ -1,5 +1,4 @@
 use std::io::Write;
-use std::time::{Duration, Instant};
 
 use dropsite_identity::DeviceId;
 use dropsite_protocol::{BAO_CHUNK_GROUP_LOG, PROTOCOL_VERSION_V1, TransferId, TransferOffer};
@@ -192,6 +191,7 @@ fn test_pre_offer_source_pinning_detects_replacement_mutation_and_rejects_dir() 
 #[test]
 fn test_unix_fifo_and_symlink_rejected_immediately_without_blocking() {
     use std::os::unix::fs::symlink;
+    use std::time::{Duration, Instant};
 
     let dir = tempfile::tempdir().unwrap();
     let mgr = ResourceBudgetManager::new(TransferBudgetConfig::default());
