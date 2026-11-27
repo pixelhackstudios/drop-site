@@ -129,12 +129,14 @@ pub(crate) async fn handle_inbound_transfer_control(
         transfer_id: validated.transfer_id,
     };
     let (consent_tx, consent_rx) = oneshot::channel();
-    let mut cancel_rx = match shared.transfer_registry.lock().await.register_inbound_if_trusted(
-        wire_key,
-        local_id,
-        consent_tx,
-        || shared.trust.is_trusted(&peer_id).unwrap_or(false),
-    ) {
+    // P1-01 & P1-06: Drop registry guard BEFORE matching and awaiting reject network writes.
+    let reg_res = {
+        let mut reg = shared.transfer_registry.lock().await;
+        reg.register_inbound_if_trusted(wire_key, local_id, consent_tx, || {
+            shared.trust.is_trusted(&peer_id).unwrap_or(false)
+        })
+    };
+    let mut cancel_rx = match reg_res {
         Ok(rx) => rx,
         Err(RegisterError::NotTrusted) => {
             send_reject(&mut send, validated.transfer_id, TransferRejectReason::NotTrusted, setup_timeout).await;

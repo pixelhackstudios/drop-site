@@ -97,12 +97,15 @@ pub(crate) async fn run_outbound_transfer(
         session_h_id: verified.h_id,
         transfer_id,
     };
-    // P1-01: Atomically verify peer trust & non-cancellation and attach wire identity under lock.
-    match shared.transfer_registry.lock().await.attach_outbound_wire_if_trusted(
-        view.local_id,
-        wire_key,
-        || shared.trust.is_trusted(&peer_id).unwrap_or(false),
-    ) {
+    // P1-01 & P1-06: Atomically verify peer trust & non-cancellation under lock, then drop the
+    // mutex guard BEFORE matching and awaiting async cleanup (prevents self-deadlock).
+    let attach_res = {
+        let mut reg = shared.transfer_registry.lock().await;
+        reg.attach_outbound_wire_if_trusted(view.local_id, wire_key, || {
+            shared.trust.is_trusted(&peer_id).unwrap_or(false)
+        })
+    };
+    match attach_res {
         Ok(()) => {}
         Err(RegisterError::NotTrusted) => {
             conn.close(6, b"local-not-trusted");

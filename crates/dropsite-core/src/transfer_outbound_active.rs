@@ -66,28 +66,6 @@ pub(crate) async fn run_post_accept_sender(
     let setup_timeout = shared.config.stream_setup_timeout;
     let peer_id = view.peer_device_id;
 
-    // P1-01: Re-verify peer trust & cancellation atomically under `transfer_registry` lock.
-    let auth_check = {
-        let reg = shared.transfer_registry.lock().await;
-        reg.check_active_and_trusted(view.local_id, || {
-            shared.trust.is_trusted(&peer_id).unwrap_or(false)
-        })
-    };
-    match auth_check {
-        Ok(()) => {}
-        Err(RegisterError::NotTrusted) => {
-            send_cancel(send, transfer_id, TransferCancelReason::TrustRevoked, setup_timeout).await;
-            return TransferState::Cancelled { reason: "TrustRevoked".into() };
-        }
-        Err(RegisterError::Cancelled(reason)) => {
-            send_cancel(send, transfer_id, reason, setup_timeout).await;
-            return TransferState::Cancelled { reason: format!("{reason:?}") };
-        }
-        Err(_) => {
-            return TransferState::Cancelled { reason: "transfer no longer active".into() };
-        }
-    }
-
     let Ok(_active_permit) = shared.budgets.try_acquire_active_transfer() else {
         send_cancel(send, transfer_id, TransferCancelReason::ResourceLimit, setup_timeout).await;
         return TransferState::Cancelled { reason: "ResourceLimit".into() };
@@ -118,6 +96,28 @@ pub(crate) async fn run_post_accept_sender(
     } else {
         None
     };
+
+    // P1-01 & P1-07: Re-verify peer trust & cancellation atomically AFTER async free-space I/O.
+    let auth_check = {
+        let reg = shared.transfer_registry.lock().await;
+        reg.check_active_and_trusted(view.local_id, || {
+            shared.trust.is_trusted(&peer_id).unwrap_or(false)
+        })
+    };
+    match auth_check {
+        Ok(()) => {}
+        Err(RegisterError::NotTrusted) => {
+            send_cancel(send, transfer_id, TransferCancelReason::TrustRevoked, setup_timeout).await;
+            return TransferState::Cancelled { reason: "TrustRevoked".into() };
+        }
+        Err(RegisterError::Cancelled(reason)) => {
+            send_cancel(send, transfer_id, reason, setup_timeout).await;
+            return TransferState::Cancelled { reason: format!("{reason:?}") };
+        }
+        Err(_) => {
+            return TransferState::Cancelled { reason: "transfer no longer active".into() };
+        }
+    }
 
     view.state = TransferState::Preparing;
     let seq = mutate_snapshot(shared, |st| {

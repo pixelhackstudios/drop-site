@@ -32,29 +32,8 @@ pub(crate) async fn run_post_consent_receiver(
     let tid = TransferId::from_hex(&view.transfer_id_hex).expect("internal transfer_id hex valid");
     let peer_id = view.peer_device_id;
 
-    // P1-01: Atomically verify peer trust & non-cancellation under `transfer_registry` lock
-    // before transitioning from consent into active transfer state.
-    let auth_check = {
-        let reg = shared.transfer_registry.lock().await;
-        reg.check_active_and_trusted(view.local_id, || {
-            shared.trust.is_trusted(&peer_id).unwrap_or(false)
-        })
-    };
-    match auth_check {
-        Ok(()) => {}
-        Err(RegisterError::NotTrusted) => {
-            send_reject(send, tid, TransferRejectReason::NotTrusted, setup_timeout).await;
-            return TransferState::Cancelled { reason: "TrustRevoked".into() };
-        }
-        Err(RegisterError::Cancelled(reason)) => {
-            send_transfer_cancel(send, tid, reason, setup_timeout).await;
-            return TransferState::Cancelled { reason: format!("{reason:?}") };
-        }
-        Err(_) => return TransferState::Cancelled { reason: "transfer no longer active".into() },
-    }
-
-    // P1-02: Query live free space (off async worker) and atomically reserve staging space
-    // against aggregate staging + shared-FS outboard reservations and `min_free_space_bytes`.
+    // P1-02: Query live free space off async workers (never holding registry lock across I/O)
+    // and atomically reserve staging space against aggregate reservations + free-space floor.
     let Some(receive_dir) = shared.config.receive_dir.clone() else {
         send_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
         return TransferState::Rejected { reason: "InsufficientStorage".into() };
@@ -82,18 +61,48 @@ pub(crate) async fn run_post_consent_receiver(
         return TransferState::Rejected { reason: "InsufficientStorage".into() };
     };
 
+    // P1-01 & P1-07: Serialized activation boundary AFTER async free-space I/O and resource
+    // reservation, immediately before sending TransferAccept (guard dropped before any await).
+    let auth_check = {
+        let reg = shared.transfer_registry.lock().await;
+        reg.check_active_and_trusted(view.local_id, || {
+            shared.trust.is_trusted(&peer_id).unwrap_or(false)
+        })
+    };
+    match auth_check {
+        Ok(()) => {}
+        Err(RegisterError::NotTrusted) => {
+            send_reject(send, tid, TransferRejectReason::NotTrusted, setup_timeout).await;
+            return TransferState::Cancelled { reason: "TrustRevoked".into() };
+        }
+        Err(RegisterError::Cancelled(reason)) => {
+            send_transfer_cancel(send, tid, reason, setup_timeout).await;
+            return TransferState::Cancelled { reason: format!("{reason:?}") };
+        }
+        Err(_) => return TransferState::Cancelled { reason: "transfer no longer active".into() },
+    }
+
     let Ok(accept) = fsm.on_local_accept() else {
         return TransferState::Failed { reason: "invalid accept state".into() };
     };
-    if let Err(e) = write_cbor_frame_with_timeout(
-        send,
-        &TransferMessage::Accept(accept),
-        MAX_CONTROL_FRAME_BYTES,
-        setup_timeout,
-    )
-    .await
-    {
-        return TransferState::Failed { reason: format!("send TransferAccept failed: {e}") };
+    let accept_msg = TransferMessage::Accept(accept);
+    tokio::select! {
+        biased;
+        Ok(()) = cancel_rx.changed() => {
+            let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
+            send_transfer_cancel(send, tid, reason, setup_timeout).await;
+            return TransferState::Cancelled { reason: format!("{reason:?}") };
+        }
+        res = write_cbor_frame_with_timeout(
+            send,
+            &accept_msg,
+            MAX_CONTROL_FRAME_BYTES,
+            setup_timeout,
+        ) => {
+            if let Err(e) = res {
+                return TransferState::Failed { reason: format!("send TransferAccept failed: {e}") };
+            }
+        }
     }
     drop(pending_permit);
 
@@ -147,32 +156,22 @@ async fn validate_post_consent_peer_msg(
     }
     match msg {
         TransferMessage::Cancel(c) => match fsm.on_remote_cancel(c) {
-            Ok(()) => TransferState::Cancelled {
-                reason: format!("{:?}", c.reason),
-            },
+            Ok(()) => TransferState::Cancelled { reason: format!("{:?}", c.reason) },
             Err(e) => {
                 send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid cancel frame", timeout).await;
-                TransferState::Failed {
-                    reason: format!("ProtocolViolation: {e}"),
-                }
+                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
             }
         },
         TransferMessage::Error(err) => match fsm.on_remote_error(err) {
-            Ok(()) => TransferState::Failed {
-                reason: format!("{:?}: {}", err.code, err.detail),
-            },
+            Ok(()) => TransferState::Failed { reason: format!("{:?}: {}", err.code, err.detail) },
             Err(e) => {
                 send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid error frame", timeout).await;
-                TransferState::Failed {
-                    reason: format!("ProtocolViolation: {e}"),
-                }
+                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
             }
         },
         _ => {
             send_protocol_error(send, Some(tid), ErrorCode::InvalidStateTransition, "unexpected frame in Preparing", timeout).await;
-            TransferState::Failed {
-                reason: "ProtocolViolation: unexpected frame in Preparing".into(),
-            }
+            TransferState::Failed { reason: "ProtocolViolation: unexpected frame in Preparing".into() }
         }
     }
 }
