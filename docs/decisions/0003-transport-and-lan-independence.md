@@ -27,14 +27,12 @@ DropSite requires encrypted, multiplexed QUIC peer connections that work complet
 - Dependency/license audit passes `deny.toml`.
 - *Pivot trigger:* If Iroh exhibits hidden egress, excessive resource/dependency cost, or unacceptable LAN/firewall behavior, evaluate Quinn + `mdns-sd`.
 
-## Measured Evidence (Phase 0 Spike A — `iroh 1.5.0`)
+## Measured Evidence (Phase 0 Spike A — `iroh 1.5.0`, Native Host `logos` + CI `ef1c31c`)
 
-- **Critical Discovery (`PortmapperConfig`):** Source inspection of `iroh 1.5.0` revealed that both `Builder::empty()` and `presets::Minimal` default to `PortmapperConfig::Enabled {}` (UPnP/PCP/NAT-PMP SSDP multicast probing, which can raise macOS firewall dialogs). Production LAN-only endpoints **must** explicitly set:
-  - `Endpoint::builder(presets::Minimal)` (crypto provider only; no n0 relays, no Pkarr/DNS)
-  - `.relay_mode(RelayMode::Disabled)`
-  - `.portmapper_config(PortmapperConfig::Disabled)`
-  - Explicit `iroh-mdns-address-lookup 0.6.1` attached only when local discovery is enabled.
-- **Offline Test (Verified in isolated sandbox with zero internet):** Two endpoints bound, connected via `ConnectionTicket`, completed `IdentityHandshake` proof-of-possession with matching `export_keying_material` SAS, and transferred 256 MiB payloads cleanly (`exit 0`).
-- **Monitored Egress Check (Linux `/proc/self/net/*`):** Reported `unauthorized_external_remotes: []` across startup, mDNS init, handshake, transfer, and shutdown. *Limitation:* Because the agent sandbox enforces OS-level egress blocking, an additional internet-available host `tcpdump` check is documented in `docs/phase0_evidence_report.md` for user verification.
-- **Licensing & Dependencies:** `spike-transport-streaming` resolved 437 transitive crates (including `iroh-blobs` for comparison); 100% passed `scripts/check_repo.py` commercial license verification (0 warnings, 0 errors).
-- **Recommendation:** Recommend **Iroh 1.5.0** (with `presets::Minimal` + `RelayMode::Disabled` + `PortmapperConfig::Disabled` behind `dropsite-transport`), keeping Quinn + `mdns-sd` as a clean fallback if host-network `tcpdump` or Windows/macOS firewall testing surfaces regressions. Remains `Proposed` pending Phase 0 review gate.
+- **Critical Discovery (`PortmapperConfig`):** Source inspection of `iroh 1.5.0` revealed that both `Builder::empty()` and `presets::Minimal` default to `PortmapperConfig::Enabled {}` (UPnP/PCP/NAT-PMP SSDP multicast probing). Production LAN-only endpoints **must** explicitly set `presets::Minimal` + `.relay_mode(RelayMode::Disabled)` + `.portmapper_config(PortmapperConfig::Disabled)` + explicit `iroh-mdns-address-lookup 0.6.1`.
+- **Offline & Live-Host Verification:** Two endpoints bound, connected via `ConnectionTicket`, completed `IdentityHandshake` proof-of-possession with matching `export_keying_material`, and transferred 256 MiB payloads cleanly both offline and on live internet-connected host `logos` (`exit 0`, CI green on Linux/macOS/Windows).
+- **Process-Attributed Egress Verification (`egress.rs`):** Upgraded to continuous 20 ms lifecycle `EgressMonitor` returning explicit `EgressObservation`:
+  - Linux (`logos` + `ubuntu-latest`): verified `LinuxSocketSnapshot { external_remotes: [] }` with sibling-process isolation regression tests. *Explicit limitation:* socket snapshots cannot catch unconnected single-shot UDP datagrams between ticks; comprehensive packet attribution requires eBPF, per-process firewall/cgroup tagging, or isolated network namespaces.
+  - macOS & Windows: explicitly reports `EgressObservation::Unsupported` (`is_verified_clean() == false`) rather than silently claiming verified zero egress.
+- **Licensing & Dependencies:** 100% of transitive crates passed `scripts/check_repo.py` commercial license verification (0 warnings, 0 errors).
+- **Recommendation:** Adopt **Iroh 1.5.0** behind `dropsite-transport` for M1.1, retaining Quinn + `mdns-sd` as a documented fallback if physical two-machine LAN / firewall testing reveals regressions. Remains `Proposed` until M1.1 review sign-off.

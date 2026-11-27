@@ -1,14 +1,16 @@
 use std::io::{Read, Write};
 use std::path::Path;
 
+use std::time::Duration;
+
 use anyhow::Result;
-use spike_transport_streaming::active_external_remotes;
 use spike_transport_streaming::bench_bao::{bench_bao_tree, bench_custom_chunked};
 use spike_transport_streaming::bench_blobs::bench_iroh_blobs;
 use spike_transport_streaming::iroh_lan::{
     DROPSITE_ALPN, HandshakeRole, LocalDeviceIdentity, bind_lan_only_endpoint,
     endpoint_addr_from_ticket, make_connection_ticket, run_identity_handshake,
 };
+use spike_transport_streaming::EgressMonitor;
 
 fn hash_file_streaming(path: &Path) -> Result<blake3::Hash> {
     let mut f = std::fs::File::open(path)?;
@@ -63,6 +65,7 @@ async fn main() -> Result<()> {
 
     let mut results = Vec::new();
     let mut sas_match = true;
+    let egress_monitor = EgressMonitor::start(Duration::from_millis(20));
 
     if mode == "all" || mode == "bao" || mode == "custom" {
         let ep_a = bind_lan_only_endpoint(false, vec![DROPSITE_ALPN.to_vec()]).await?;
@@ -111,11 +114,11 @@ async fn main() -> Result<()> {
         results.push(r_blobs);
     }
 
-    let external_remotes = active_external_remotes()?;
+    let egress_obs = egress_monitor.finish().await?;
     println!("=== DropSite Phase 0 Spike A — Transport & Streaming Evidence (mode={mode}) ===");
     println!("payload_mib: {size_mib}");
     println!("sas_verified_match: {sas_match}");
-    println!("unauthorized_external_remotes: {external_remotes:?}");
+    println!("egress_observation: {egress_obs:?}");
     for r in results {
         println!(
             "BENCH | approach={} | payload={} | prep_ms={} | ttfb_ms={} | e2e_ms={} | mib_s={:.2} | read_amp={:.1}x | write_amp={:.1}x | resume_50pct_ms={:?} | peak_rss_kib={:?} | cpu_ms={:?}",
@@ -139,11 +142,12 @@ async fn main() -> Result<()> {
 mod tests {
     use super::*;
     use spike_transport_streaming::{
-        SecretBytes, decode_cbor_bounded, encode_cbor_bounded,
+        EgressObservation, SecretBytes, decode_cbor_bounded, encode_cbor_bounded,
     };
 
     #[tokio::test]
     async fn test_iroh_lan_offline_handshake_egress_and_stolen_cert_rejection() -> Result<()> {
+        let egress_monitor = EgressMonitor::start(Duration::from_millis(20));
         let ep_a = bind_lan_only_endpoint(true, vec![DROPSITE_ALPN.to_vec()]).await?;
         let ep_b = bind_lan_only_endpoint(true, vec![DROPSITE_ALPN.to_vec()]).await?;
 
@@ -191,15 +195,28 @@ mod tests {
             "stolen DeviceCertificate must fail proof-of-possession"
         );
 
-        // 3. Monitored egress: zero unauthorized external remotes in namespace.
-        let ext = active_external_remotes()?;
-        assert!(
-            ext.is_empty(),
-            "detected unauthorized external network connections: {ext:?}"
-        );
-
+        // 3. Monitored egress across the full lifecycle:
+        //    Linux verifies >=1 procfs socket snapshot with zero external remotes;
+        //    non-Linux explicitly reports Unsupported (never silently claiming verified clean).
         ep_a.close().await;
         ep_b.close().await;
+        let obs = egress_monitor.finish().await?;
+        match &obs {
+            EgressObservation::LinuxSocketSnapshot {
+                samples_taken,
+                external_remotes,
+            } => {
+                assert!(*samples_taken >= 1, "expected at least 1 egress sample");
+                assert!(
+                    external_remotes.is_empty(),
+                    "detected unauthorized external network connections: {external_remotes:?}"
+                );
+            }
+            EgressObservation::Unsupported { platform, reason } => {
+                eprintln!("UNVERIFIED egress check on {platform}: {reason}");
+                assert!(!obs.is_verified_clean());
+            }
+        }
         Ok(())
     }
 

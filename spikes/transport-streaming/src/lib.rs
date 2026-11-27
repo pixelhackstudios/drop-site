@@ -6,7 +6,7 @@ pub mod bench_blobs;
 pub mod egress;
 pub mod iroh_lan;
 
-pub use egress::active_external_remotes;
+pub use egress::{EgressMonitor, EgressObservation, observe_active_external_remotes};
 
 use std::fmt;
 use std::net::SocketAddr;

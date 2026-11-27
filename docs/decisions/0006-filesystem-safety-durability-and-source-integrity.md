@@ -41,6 +41,7 @@ All four automated test suites passed (`exit 0`, 109 transitive crates, 0 licens
 4. **Sender Source Integrity (`test_sender_source_integrity_detects_mutation_and_symlink_swap`):**
    - Verified `O_NOFOLLOW` open rejects symlink sources, and both in-place content mutation and symlink substitution mid-transfer are detected and aborted cleanly without full-file duplication.
 
-### Unverified Platforms (Tracked Honestly)
-- **Windows (Unverified — no Windows hardware in Phase 0):** API research confirms path-based `MoveFileExW` alone does not guarantee parent-directory confinement against junction/reparse races; M1.2 Windows implementation should evaluate handle-based `CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` + `SetFileInformationByHandle(FileRenameInfoEx)` (without `FILE_RENAME_FLAG_REPLACE_IF_EXISTS`) alongside `cap-std`'s Windows confinement and verify on native Windows CI/hardware.
-- **macOS (Unverified — no macOS hardware in Phase 0):** `renameatx_np(..., RENAME_EXCL)` and `F_FULLFSYNC` durability require native macOS verification in CI/hardware. Remains `Proposed` pending Phase 0 review gate.
+### Cross-Platform Verification Coverage (Accurate as of CI `ef1c31c`)
+- **Linux (`ubuntu-latest` + `logos`):** All 4 suites (wire path/collisions, `cap-std` confinement + 16-thread `renameat2(RENAME_NOREPLACE)`, 7-step crash checkpoints + `sync_dir` + post-finalization recovery, sender `O_NOFOLLOW` + mutation/symlink swap) **verified**.
+- **macOS (`macos-latest` CI):** Wire path/collisions + sender `O_NOFOLLOW` mutation/symlink swap (`#[cfg(unix)]`) **verified**. Atomic no-clobber (`renameatx_np(RENAME_EXCL)`) and `F_FULLFSYNC` durability are **unimplemented and unverified** (Linux-gated tests excluded on macOS).
+- **Windows (`windows-latest` CI):** Wire path/collisions **verified**. Sender source integrity, handle-based confinement (`CreateFileW(FILE_FLAG_OPEN_REPARSE_POINT)` + `SetFileInformationByHandle(FileRenameInfoEx)`), and crash durability are **unimplemented and unverified** (excluded on Windows). Remains `Proposed` until M1.2–M1.4 platform verification completes.

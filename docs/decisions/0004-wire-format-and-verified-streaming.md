@@ -18,15 +18,15 @@ DropSite needs:
    - **Custom fixed-chunk BLAKE3 streaming**: Baseline comparison.
 3. **End-to-end UX metric focus:** Measure preparation time, time to first payload byte, end-to-end completion, disk read/write amplification, peak RAM, CPU usage, and resume overhead—not steady-state throughput alone.
 
-## Measured Evidence (Phase 0 Spike A — 256 MiB Release Benchmarks on Linux x86_64)
+## Measured Evidence (Phase 0 Spike A — Native 256 MiB Release Benchmarks on `logos`, Linux x86_64)
 
-Measured on Ubuntu Linux 7.0.0-44-generic, Intel i7-10700K, 30 GiB RAM, `rustc 1.98.0`, `--release` profile, isolated per-process runs over LAN-only `iroh 1.5.0` QUIC:
+Measured on Ubuntu Linux (`logos`) 7.0.0-44-generic, Intel i7-10700K, 30 GiB RAM, `rustc 1.98.0`, `--release` profile, isolated per-process runs over local loopback `iroh 1.5.0` QUIC (not physical LAN; roundtrip + 50% resume also verified in CI `ef1c31c` across Linux, macOS, and Windows):
 
 | Approach | Prep | TTFB | E2E | Throughput | Read Amp | Write Amp | 50% Resume | Peak RSS (`VmHWM`) | CPU Time |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **`bao-tree 0.17.0` (outboard + raw Iroh QUIC)** | 89 ms | 90 ms | 1,063 ms* | 240.83 MiB/s | 2.0x | 1.0x | 475 ms | **21.4 MiB** | 3,970 ms** |
-| **`custom-blake3-1MiB` (single-pass + raw Iroh QUIC)** | 0 ms | 3 ms | 487 ms | 525.67 MiB/s | 1.0x | 1.0x | N/A | **26.8 MiB** | 1,510 ms |
-| **`iroh-blobs 0.103.1` (`FsStore` + `TryReference` + `export`)** | 108 ms | 110 ms | 649 ms | 394.45 MiB/s | 2.0x | 2.0x | Store bitfield | **28.2 MiB** | 2,040 ms |
+| **`bao-tree 0.17.0` (outboard + raw Iroh QUIC)** | 80 ms | 81 ms | 1,016 ms* | 251.97 MiB/s | 2.0x | 1.0x | 479 ms | **22.0 MiB** | 3,940 ms** |
+| **`custom-blake3-1MiB` (single-pass + raw Iroh QUIC)** | 0 ms | 3 ms | 501 ms | 510.98 MiB/s | 1.0x | 1.0x | N/A | **27.2 MiB** | 1,550 ms |
+| **`iroh-blobs 0.103.1` (`FsStore` + `TryReference` + `export`)** | 106 ms | 108 ms | 652 ms | 392.64 MiB/s | 2.0x | 2.0x | Store bitfield | **28.6 MiB** | 2,010 ms |
 
 *\*Spike A's `bao-tree` adapter issued unbuffered 16 KiB `tokio::fs` read/write calls per leaf; slab-buffered I/O in production will close the throughput gap toward ~500 MiB/s. \*\*Includes both full transfer and 50% resume pass.*
 

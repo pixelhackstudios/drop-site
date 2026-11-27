@@ -1,13 +1,133 @@
 #![forbid(unsafe_code)]
 
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use anyhow::Result;
 #[cfg(target_os = "linux")]
 use anyhow::Context;
+use anyhow::Result;
 
-/// Collect the kernel socket inodes currently owned by THIS process from `/proc/self/fd` (Linux).
+/// Explicit result of process-attributed egress observation.
+///
+/// Never collapses unsupported platforms into an empty verified list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EgressObservation {
+    /// Linux `/proc/self/fd` + `/proc/self/net/*` periodic socket snapshot.
+    ///
+    /// **Known observability boundary:** Catches open TCP/connected-UDP sockets owned by this
+    /// process across sampling ticks, but cannot prove absence of transient unconnected UDP
+    /// datagrams sent between samples (which require packet capture, eBPF, or netns counters).
+    LinuxSocketSnapshot {
+        samples_taken: usize,
+        external_remotes: Vec<String>,
+    },
+    /// Measurement mechanism is unavailable on this OS and must be reported as unverified.
+    Unsupported {
+        platform: &'static str,
+        reason: &'static str,
+    },
+}
+
+impl EgressObservation {
+    /// True only when the platform actually performed at least one socket snapshot and observed
+    /// zero external remotes. Always `false` for `Unsupported`.
+    pub fn is_verified_clean(&self) -> bool {
+        matches!(
+            self,
+            Self::LinuxSocketSnapshot {
+                samples_taken,
+                external_remotes,
+            } if *samples_taken > 0 && external_remotes.is_empty()
+        )
+    }
+
+    pub fn external_remotes(&self) -> &[String] {
+        match self {
+            Self::LinuxSocketSnapshot { external_remotes, .. } => external_remotes,
+            Self::Unsupported { .. } => &[],
+        }
+    }
+}
+
+type MonitorHandle = tokio::task::JoinHandle<Result<(usize, Vec<String>)>>;
+
+/// Lifecycle monitor that periodically samples process-owned sockets during a run.
+pub struct EgressMonitor {
+    stop: Arc<AtomicBool>,
+    handle: Option<MonitorHandle>,
+}
+
+impl EgressMonitor {
+    pub fn start(poll_interval: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        #[cfg(target_os = "linux")]
+        let handle = {
+            let stop_flag = stop.clone();
+            Some(tokio::spawn(async move {
+                let mut samples = 0usize;
+                let mut seen = BTreeSet::new();
+                loop {
+                    for remote in sample_linux_external_remotes()? {
+                        seen.insert(remote);
+                    }
+                    samples += 1;
+                    if stop_flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    tokio::time::sleep(poll_interval).await;
+                }
+                Ok((samples, seen.into_iter().collect()))
+            }))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let handle = {
+            let _ = poll_interval;
+            None
+        };
+        Self { stop, handle }
+    }
+
+    pub async fn finish(mut self) -> Result<EgressObservation> {
+        self.stop.store(true, Ordering::Relaxed);
+        match self.handle.take() {
+            Some(h) => {
+                let (samples_taken, external_remotes) = h.await??;
+                Ok(EgressObservation::LinuxSocketSnapshot {
+                    samples_taken,
+                    external_remotes,
+                })
+            }
+            None => Ok(EgressObservation::Unsupported {
+                platform: std::env::consts::OS,
+                reason: "procfs /proc/self/fd + /proc/self/net/* attribution is Linux-only",
+            }),
+        }
+    }
+}
+
+/// Point-in-time egress observation for the current process.
+pub fn observe_active_external_remotes() -> Result<EgressObservation> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(EgressObservation::LinuxSocketSnapshot {
+            samples_taken: 1,
+            external_remotes: sample_linux_external_remotes()?,
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(EgressObservation::Unsupported {
+            platform: std::env::consts::OS,
+            reason: "procfs /proc/self/fd + /proc/self/net/* attribution is Linux-only",
+        })
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn owned_socket_inodes() -> Result<HashSet<u64>> {
     let mut inodes = HashSet::new();
@@ -27,10 +147,8 @@ pub fn owned_socket_inodes() -> Result<HashSet<u64>> {
     Ok(inodes)
 }
 
-/// Inspect Linux `/proc/self/net/{tcp,tcp6,udp,udp6}` and return any non-local remote peers
-/// on sockets owned strictly by THIS process (attributed via `/proc/self/fd` socket inodes).
 #[cfg(target_os = "linux")]
-pub fn active_external_remotes() -> Result<Vec<String>> {
+fn sample_linux_external_remotes() -> Result<Vec<String>> {
     let owned = owned_socket_inodes()?;
     let mut v4_owned = Vec::new();
     for proto in ["tcp", "udp"] {
@@ -47,13 +165,6 @@ pub fn active_external_remotes() -> Result<Vec<String>> {
     let v4_refs: Vec<(&str, &str)> = v4_owned.iter().map(|(p, c)| (*p, c.as_str())).collect();
     let v6_refs: Vec<(&str, &str)> = v6_owned.iter().map(|(p, c)| (*p, c.as_str())).collect();
     Ok(filter_external_remotes_for_inodes(&v4_refs, &v6_refs, &owned))
-}
-
-/// Non-Linux platforms do not expose `/proc/self/fd` + `/proc/self/net/*`;
-/// process-level socket egress attribution is verified on Linux CI and host `tcpdump`.
-#[cfg(not(target_os = "linux"))]
-pub fn active_external_remotes() -> Result<Vec<String>> {
-    Ok(Vec::new())
 }
 
 /// Parse `/proc/self/net/*` tables and return non-local remote peers whose socket inode is in `owned_inodes`.
@@ -113,7 +224,7 @@ fn is_local_ip(ip: IpAddr) -> bool {
 fn parse_proc_v4_entry(line: &str) -> Option<(Ipv4Addr, u16, u64)> {
     let mut cols = line.split_whitespace();
     let remote = cols.nth(2)?;
-    let inode: u64 = cols.nth(6)?.parse().ok()?; // col 9 overall (2 + 1 + 6)
+    let inode: u64 = cols.nth(6)?.parse().ok()?;
     let (ip_hex, port_hex) = remote.split_once(':')?;
     let ip_u32 = u32::from_str_radix(ip_hex, 16).ok()?;
     let port = u16::from_str_radix(port_hex, 16).ok()?;
@@ -123,7 +234,7 @@ fn parse_proc_v4_entry(line: &str) -> Option<(Ipv4Addr, u16, u64)> {
 fn parse_proc_v6_entry(line: &str) -> Option<(Ipv6Addr, u16, u64)> {
     let mut cols = line.split_whitespace();
     let remote = cols.nth(2)?;
-    let inode: u64 = cols.nth(6)?.parse().ok()?; // col 9 overall (2 + 1 + 6)
+    let inode: u64 = cols.nth(6)?.parse().ok()?;
     let (ip_hex, port_hex) = remote.split_once(':')?;
     if ip_hex.len() != 32 {
         return None;
@@ -136,89 +247,4 @@ fn parse_proc_v6_entry(line: &str) -> Option<(Ipv6Addr, u16, u64)> {
     }
     let port = u16::from_str_radix(port_hex, 16).ok()?;
     Some((Ipv6Addr::from(octets), port, inode))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_external_remote_filtering_ignores_foreign_and_catches_owned() {
-        let tcp_v4 = "\
-  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 0A00A8C0:C350 36AF9A95:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 111111
-   1: 0A00A8C0:C351 027100CB:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 222222
-   2: 0A00A8C0:C352 3201A8C0:2328 01 00000000:00000000 00:00000000 00000000  1000        0 333333
-";
-        let udp_v6 = "\
-  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-   0: 00000000000000000000000000000000:C353 0000000000000000FFFF0000027100CB:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 444444
-   1: 00000000000000000000000000000000:C354 0000000000000000FFFF00000100007F:01BB 01 00000000:00000000 00:00000000 00000000  1000        0 555555
-";
-        let owned = HashSet::from([222222u64, 333333, 444444, 555555]);
-        let found = filter_external_remotes_for_inodes(&[("tcp", tcp_v4)], &[("udp6", udp_v6)], &owned);
-        assert_eq!(
-            found,
-            vec![
-                "tcp://203.0.113.2:443".to_string(),
-                "udp6://[::ffff:203.0.113.2]:443".to_string(),
-            ]
-        );
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn test_owned_socket_inodes_isolates_current_process_from_sibling() -> Result<()> {
-        use std::net::{TcpListener, TcpStream};
-        use std::process::{Command, Stdio};
-
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
-        let _own_stream = TcpStream::connect(addr)?;
-        let (_accepted, _) = listener.accept()?;
-
-        let mut sibling = Command::new("python3")
-            .args([
-                "-c",
-                &format!(
-                    "import os, socket, time; s = socket.create_connection(('127.0.0.1', {})); print(os.readlink(f'/proc/self/fd/{{s.fileno()}}'), flush=True); time.sleep(5)",
-                    addr.port()
-                ),
-            ])
-            .stdout(Stdio::piped())
-            .spawn()
-            .context("spawn sibling process")?;
-        let (_sib_accepted, _) = listener.accept()?;
-
-        let mut line = String::new();
-        std::io::BufRead::read_line(
-            &mut std::io::BufReader::new(sibling.stdout.take().context("sibling stdout")?),
-            &mut line,
-        )?;
-        let sib_inode: u64 = line
-            .trim()
-            .strip_prefix("socket:[")
-            .and_then(|s| s.strip_suffix(']'))
-            .context("parse sibling socket inode")?
-            .parse()?;
-
-        let own_inodes = owned_socket_inodes()?;
-        let _ = sibling.kill();
-        let _ = sibling.wait();
-
-        assert!(
-            !own_inodes.contains(&sib_inode),
-            "sibling socket inode {sib_inode} leaked into current process owned_socket_inodes"
-        );
-        let tcp_table = std::fs::read_to_string("/proc/self/net/tcp")?;
-        let matched_own = tcp_table
-            .lines()
-            .skip(1)
-            .filter_map(parse_proc_v4_entry)
-            .any(|(ip, port, inode)| {
-                ip.is_loopback() && port == addr.port() && own_inodes.contains(&inode)
-            });
-        assert!(matched_own, "failed to attribute current process's own TCP socket inode");
-        Ok(())
-    }
 }

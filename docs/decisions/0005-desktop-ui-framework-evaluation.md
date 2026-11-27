@@ -28,13 +28,12 @@ Iced remains a candidate until evaluated across all eight areas:
 
 Agents build and statically audit `spikes/desktop-iced` (compile time, binary size, license tree, widget/API capability) **without launching any GUI window**. Interactive visual, HiDPI, text/IME, and idle GPU measurements require explicit user authorization and execution.
 
-## Measured Evidence (Phase 0 Spike B — Static & Build Audit, No GUI Launch)
+## Measured Evidence (Phase 0 Spike B — Native Wayland Measurement on `logos` + CI `ef1c31c`)
 
-- **Build & Footprint (`iced 0.14.0` + `rfd 0.17.2`, `--release`):**
-  - Clean compilation with zero clippy warnings (`cargo clippy --all-targets -- -D warnings`).
-  - Unstripped Linux release binary size: **24 MiB**.
-  - Transitive dependencies: **396 crates**; 100% passed `scripts/check_repo.py` commercial license verification (0 errors, 0 warnings; dual-licensed crates allow choosing MIT/Apache-2.0).
-- **Architecture Fit (Verified in `spikes/desktop-iced`):** `CoreCommand` / `CommandResult` / `CoreSnapshot` / `CoreEvent` wired cleanly via `Subscription::run_with` (with `RecvError::Lagged` -> `ResyncSnapshot` recovery), `Task::perform`, `rfd::AsyncFileDialog`, `window::Event::FileDropped`, custom `Theme::custom` dark palette, and `text_editor` multi-line widget.
-- **Rendering Defaults Confirmed (`iced-0.14.0/Cargo.toml`):** Reactive rendering is enabled by default (`unconditional-rendering` off), with both `wgpu` (GPU) and `tiny-skia` (CPU fallback) available.
-- **Important Gap Identified — Accessibility (`AccessKit`):** Source audit of `iced 0.14.0` and `iced_winit 0.14.1` confirmed **no `accesskit` crate integration** (`accesskit=False`). Keyboard navigation is supported, but screen-reader / assistive-technology integration is not built into upstream `iced 0.14.0` (whereas Slint ships AccessKit support).
-- **Unverified Interactive Criteria (Requires Explicit User Launch):** Idle CPU/RAM/GPU usage, frame pacing under transfer load, text/IME/clipboard feel, HiDPI/fractional scaling, system tray/notifications, and Windows/macOS native packaging remain **unverified** until Scott authorizes and runs `spikes/target/release/spike-desktop-iced`. Remains `Proposed` pending interactive check and review gate.
+- **Build & Footprint (`iced 0.14.0` + `rfd 0.17.2`):** Clean compilation across Linux, macOS, and Windows CI (`clippy -D warnings`: 0 warnings). Unstripped Linux `--release` binary: **24 MiB**; **396** transitive crates, 100% commercially compatible licenses.
+- **Measured 10s Steady-State Idle Resources on `logos` (Wayland, NVIDIA RTX 3080 + Intel UHD 630):**
+  - **`wgpu` default (RTX 3080 Vulkan, `MSAAx4`):** **0.50% idle CPU**, **212.3 MiB `VmRSS`**, **91.0 MiB `Pss`**, **53.7 MiB `Private_Dirty`**, **27 MiB VRAM**. `/proc/<pid>/smaps` confirmed ~155 MiB of the RSS comes from Vulkan/LLVM/NVIDIA shared driver mappings (`libLLVM.so.21.1` 40.8 MiB, `/dev/nvidiactl` 28.7 MiB, `libnvidia-*` ~55 MiB), while DropSite's Rust `[heap]` is only **15.1 MiB**.
+  - **`wgpu` + `WGPU_POWER_PREF=low` (Intel UHD 630):** **Crashed on hybrid-GPU Wayland** (`failed to import supplied dmabufs` → `ERROR_SURFACE_LOST_KHR` → `wgpu` panic).
+  - **`ICED_BACKEND=tiny-skia` (CPU software renderer):** **0.40% idle CPU**, **26.1 MiB `VmRSS`**, **18.2 MiB `Pss`**, **5.3 MiB `Private_Dirty`**, **0 MiB VRAM** (Rust `[heap]`: **2.8 MiB**).
+- **Retained Open Framework Concern — Accessibility (`AccessKit`):** Upstream `iced 0.14.0` / `iced_winit 0.14.1` do **not** include `AccessKit` screen-reader integration (`accesskit=False`). Keyboard navigation works, but assistive technology support remains an explicit evaluation concern vs. Slint prior to M1.5.
+- **Unverified Criteria:** Native macOS/Windows desktop rendering, HiDPI/fractional scaling across OSes, IME edge cases, and system tray/notifications remain unverified until M1.5. Remains `Proposed`.
