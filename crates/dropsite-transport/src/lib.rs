@@ -6,6 +6,7 @@
 
 pub mod egress;
 mod iroh_adapter;
+mod iroh_conn;
 
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
@@ -17,7 +18,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub use egress::{EgressMonitor, EgressObservation};
-pub use iroh_adapter::{IrohConnection, IrohEndpoint, IrohRecvStream, IrohSendStream};
+pub use iroh_adapter::IrohEndpoint;
+pub use iroh_conn::{IrohConnection, IrohRecvStream, IrohSendStream};
 
 pub const TICKET_PREFIX: &str = "ds1:";
 pub const MAX_TICKET_BYTES: usize = 2048;
@@ -153,6 +155,8 @@ pub struct LanTransportConfig {
     pub alpn: Vec<u8>,
     pub enable_mdns: bool,
     pub interface_policy: InterfacePolicy,
+    /// Optional explicit local socket addresses to bind (every address must satisfy `interface_policy`).
+    pub bind_addrs: Vec<SocketAddr>,
     pub discovery_ttl: Duration,
 }
 
@@ -162,6 +166,7 @@ impl Default for LanTransportConfig {
             alpn: b"/dropsite/1".to_vec(),
             enable_mdns: true,
             interface_policy: InterfacePolicy::LanOnly,
+            bind_addrs: Vec::new(),
             discovery_ttl: Duration::from_secs(60),
         }
     }

@@ -1,19 +1,37 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use dropsite_identity::{LocalIdentity, TrustStore};
-use dropsite_transport::{ConnectionTicket, DiscoveryEvent, IrohEndpoint, LanTransportConfig};
+use dropsite_transport::{DiscoveryEvent, IrohEndpoint, LanTransportConfig};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 
 use crate::CoreError;
-use crate::pairing::PairingRateLimiter;
-use crate::session::{handle_incoming_connection, initiate_pairing, run_trusted_ping};
-use crate::state::{CommandResult, CoreCommand, CoreEvent, CoreSnapshot, PairingState};
+use crate::commands::handle_command;
+use crate::pairing::{PAIRING_TIMEOUT, PairingRateLimiter};
+use crate::session::handle_incoming_connection;
+use crate::state::{CommandResult, CoreCommand, CoreEvent, CoreSnapshot};
+
+#[derive(Debug, Clone)]
+pub struct CoreConfig {
+    pub transport: LanTransportConfig,
+    pub pairing_timeout: Duration,
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        Self {
+            transport: LanTransportConfig::default(),
+            pairing_timeout: PAIRING_TIMEOUT,
+        }
+    }
+}
 
 pub(crate) struct RuntimeShared {
     pub identity: LocalIdentity,
     pub trust: Arc<dyn TrustStore>,
     pub endpoint: IrohEndpoint,
+    pub pairing_timeout: Duration,
     pub snapshot_tx: watch::Sender<CoreSnapshot>,
     pub event_tx: broadcast::Sender<CoreEvent>,
     pub rate_limiter: Mutex<PairingRateLimiter>,
@@ -35,6 +53,11 @@ impl CoreHandle {
 
     pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
         self.shared.event_tx.subscribe()
+    }
+
+    /// Number of currently reserved pairing rate-limiter slots (for lifecycle diagnostics/tests).
+    pub async fn active_pairing_count(&self) -> usize {
+        self.shared.rate_limiter.lock().await.active_count()
     }
 
     pub async fn send(&self, command_id: u64, cmd: CoreCommand) -> CommandResult {
@@ -64,7 +87,23 @@ pub async fn start_core(
     trust: Arc<dyn TrustStore>,
     transport_cfg: LanTransportConfig,
 ) -> Result<CoreHandle, CoreError> {
-    let endpoint = IrohEndpoint::bind(transport_cfg).await?;
+    start_core_with_config(
+        identity,
+        trust,
+        CoreConfig {
+            transport: transport_cfg,
+            pairing_timeout: PAIRING_TIMEOUT,
+        },
+    )
+    .await
+}
+
+pub async fn start_core_with_config(
+    identity: LocalIdentity,
+    trust: Arc<dyn TrustStore>,
+    config: CoreConfig,
+) -> Result<CoreHandle, CoreError> {
+    let endpoint = IrohEndpoint::bind(config.transport).await?;
     let ticket_str = endpoint.connection_ticket()?.encode_string()?;
     let trusted_devices = trust.list_trusted()?;
     let initial = CoreSnapshot {
@@ -84,6 +123,7 @@ pub async fn start_core(
         identity,
         trust,
         endpoint,
+        pairing_timeout: config.pairing_timeout,
         snapshot_tx,
         event_tx,
         rate_limiter: Mutex::new(PairingRateLimiter::default()),
@@ -162,134 +202,4 @@ pub(crate) async fn mutate_snapshot(
     shared.snapshot_tx.send_replace(st.clone());
     let _ = shared.event_tx.send(CoreEvent::SnapshotUpdated { seq });
     seq
-}
-
-async fn handle_command(shared: Arc<RuntimeShared>, id: u64, cmd: CoreCommand) -> CommandResult {
-    match cmd {
-        CoreCommand::Shutdown => CommandResult {
-            command_id: id,
-            accepted: true,
-            message: "shutting down".into(),
-        },
-        CoreCommand::RevokeTrust { device_id } => match shared.trust.revoke_device(&device_id) {
-            Ok(removed) => {
-                if let Ok(list) = shared.trust.list_trusted() {
-                    let seq = mutate_snapshot(&shared, |st| st.trusted_devices = list).await;
-                    let _ = shared.event_tx.send(CoreEvent::TrustChanged { seq });
-                }
-                CommandResult {
-                    command_id: id,
-                    accepted: removed,
-                    message: if removed { "revoked".into() } else { "device not trusted".into() },
-                }
-            }
-            Err(e) => CommandResult {
-                command_id: id,
-                accepted: false,
-                message: e.to_string(),
-            },
-        },
-        CoreCommand::RespondToPairing {
-            session_id_hex,
-            accept,
-        } => {
-            let sender = shared.pending_decisions.lock().await.remove(&session_id_hex);
-            match sender {
-                Some(tx) => {
-                    if accept {
-                        mutate_snapshot(&shared, |st| {
-                            if let Some(p) = st.pending_pairings.get_mut(&session_id_hex) {
-                                p.state = PairingState::LocalConfirmedAwaitingPeer;
-                            }
-                        })
-                        .await;
-                    }
-                    let _ = tx.send(accept);
-                    CommandResult {
-                        command_id: id,
-                        accepted: true,
-                        message: "pairing decision delivered".into(),
-                    }
-                }
-                None => CommandResult {
-                    command_id: id,
-                    accepted: false,
-                    message: "no pending pairing with that session_id".into(),
-                },
-            }
-        }
-        CoreCommand::PairWithTicket { ticket } => match ConnectionTicket::decode_string(&ticket) {
-            Ok(t) => {
-                let s = shared.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = initiate_pairing(s, t).await {
-                        tracing::warn!(error = %e, "outbound pairing failed");
-                    }
-                });
-                CommandResult {
-                    command_id: id,
-                    accepted: true,
-                    message: "pairing started".into(),
-                }
-            }
-            Err(e) => CommandResult {
-                command_id: id,
-                accepted: false,
-                message: e.to_string(),
-            },
-        },
-        CoreCommand::PairWithDiscovered { principal } => {
-            let ann = shared
-                .state_lock
-                .lock()
-                .await
-                .discovered_peers
-                .get(&principal)
-                .cloned();
-            match ann {
-                Some(a) => {
-                    let t = ConnectionTicket {
-                        version: 1,
-                        principal: a.principal,
-                        direct_addrs: a.direct_addrs,
-                    };
-                    let s = shared.clone();
-                    tokio::spawn(async move {
-                        let _ = initiate_pairing(s, t).await;
-                    });
-                    CommandResult {
-                        command_id: id,
-                        accepted: true,
-                        message: "pairing started".into(),
-                    }
-                }
-                None => CommandResult {
-                    command_id: id,
-                    accepted: false,
-                    message: "peer not in discovery table".into(),
-                },
-            }
-        }
-        CoreCommand::PingTrustedPeer { ticket, seq: ping_seq } => {
-            match ConnectionTicket::decode_string(&ticket) {
-                Ok(t) => match run_trusted_ping(&shared, &t, ping_seq).await {
-                    Ok(msg) => CommandResult {
-                        command_id: id,
-                        accepted: true,
-                        message: msg,
-                    },
-                    Err(e) => CommandResult {
-                        command_id: id,
-                        accepted: false,
-                        message: e.to_string(),
-                    },
-                },
-                Err(e) => CommandResult {
-                    command_id: id,
-                    accepted: false,
-                    message: e.to_string(),
-                },
-            }
-        }
-    }
 }

@@ -1,16 +1,19 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::time::Instant;
 
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMode, TransportAddr,
-    endpoint::{Connection, PortmapperConfig, RecvStream, SendStream, presets},
+    address_lookup::AddrFilter,
+    endpoint::{IncomingAddr, PortmapperConfig, presets},
 };
 use iroh_mdns_address_lookup::{DiscoveryEvent as IrohDiscEvent, MdnsAddressLookup};
 use n0_future::StreamExt;
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
+use crate::iroh_conn::IrohConnection;
 use crate::{
     ConnectionTicket, DiscoveryEvent, InterfacePolicy, LanTransportConfig, MAX_DISCOVERED_PEERS,
     PeerAnnouncement, TransportError, TransportPrincipal,
@@ -26,32 +29,54 @@ pub struct IrohEndpoint {
     mdns: Option<MdnsAddressLookup>,
 }
 
-/// Authenticated 1-RTT QUIC peer connection (no 0-RTT application data permitted, `INV-NET-04`).
-#[derive(Clone)]
-pub struct IrohConnection {
-    inner: Connection,
-}
-
-pub struct IrohSendStream {
-    inner: SendStream,
-}
-
-pub struct IrohRecvStream {
-    inner: RecvStream,
-}
-
 impl IrohEndpoint {
     pub async fn bind(config: LanTransportConfig) -> Result<Self, TransportError> {
-        let inner = Endpoint::builder(presets::Minimal)
+        let mut builder = Endpoint::builder(presets::Minimal)
             .relay_mode(RelayMode::Disabled)
             .portmapper_config(PortmapperConfig::Disabled)
-            .alpns(vec![config.alpn.clone()])
+            .alpns(vec![config.alpn.clone()]);
+
+        // Enforce socket-level binding restrictions for LoopbackOnly or explicit bind_addrs.
+        if !config.bind_addrs.is_empty() {
+            builder = builder.clear_ip_transports();
+            for &sa in &config.bind_addrs {
+                if !config.interface_policy.permits_addr(sa.ip()) {
+                    return Err(TransportError::Bind(format!(
+                        "bind address {sa} violates {:?}",
+                        config.interface_policy
+                    )));
+                }
+                builder = builder
+                    .bind_addr(sa)
+                    .map_err(|e| TransportError::Bind(e.to_string()))?;
+            }
+        } else if config.interface_policy == InterfacePolicy::LoopbackOnly {
+            builder = builder
+                .clear_ip_transports()
+                .bind_addr("127.0.0.1:0")
+                .map_err(|e| TransportError::Bind(e.to_string()))?;
+        }
+
+        let inner = builder
             .bind()
             .await
             .map_err(|e| TransportError::Bind(e.to_string()))?;
 
         let mdns = if config.enable_mdns {
+            let policy = config.interface_policy;
+            let filter = AddrFilter::new(move |addrs: &Vec<TransportAddr>| {
+                let filtered: Vec<TransportAddr> = addrs
+                    .iter()
+                    .filter(|addr| match addr {
+                        TransportAddr::Ip(sa) => policy.permits_addr(sa.ip()),
+                        _ => false,
+                    })
+                    .cloned()
+                    .collect();
+                Cow::Owned(filtered)
+            });
             let lookup = MdnsAddressLookup::builder()
+                .addr_filter(filter)
                 .build(inner.id())
                 .map_err(|e| TransportError::Discovery(e.to_string()))?;
             inner
@@ -63,13 +88,22 @@ impl IrohEndpoint {
             None
         };
 
-        debug!(principal = %TransportPrincipal(*inner.id().as_bytes()).short_hex(), "LAN transport bound");
+        debug!(
+            principal = %TransportPrincipal(*inner.id().as_bytes()).short_hex(),
+            bound = ?inner.bound_sockets(),
+            "LAN transport bound"
+        );
         Ok(Self {
             inner,
             alpn: config.alpn,
             policy: config.interface_policy,
             mdns,
         })
+    }
+
+    /// Return actual OS-bound local socket addresses for verification and diagnostics.
+    pub fn bound_addrs(&self) -> Vec<SocketAddr> {
+        self.inner.bound_sockets()
     }
 
     pub fn local_principal(&self) -> TransportPrincipal {
@@ -85,9 +119,7 @@ impl IrohEndpoint {
             .filter(|sa| self.policy.permits_addr(sa.ip()))
             .collect();
         if direct_addrs.is_empty() {
-            // Fall back to bound local socket addresses if address watcher has not settled yet.
-            let local_addrs = self.inner.bound_sockets();
-            for sa in local_addrs {
+            for sa in self.inner.bound_sockets() {
                 if sa.ip().is_unspecified() {
                     let lo = match sa {
                         SocketAddr::V4(v4) => SocketAddr::from(([127, 0, 0, 1], v4.port())),
@@ -152,15 +184,26 @@ impl IrohEndpoint {
         self.connect_ticket(&ticket).await
     }
 
-    /// Accept the next completed 1-RTT incoming connection (`None` when endpoint closes).
+    /// Accept the next completed 1-RTT incoming connection permitted by `InterfacePolicy`.
+    /// Disallowed remote IP classes or relayed paths are refused BEFORE handshake completion.
     pub async fn accept(&self) -> Option<Result<IrohConnection, TransportError>> {
-        let incoming = self.inner.accept().await?;
-        Some(
-            incoming
-                .await
-                .map(|conn| IrohConnection { inner: conn })
-                .map_err(|e| TransportError::Connect(e.to_string())),
-        )
+        loop {
+            let incoming = self.inner.accept().await?;
+            match incoming.remote_addr() {
+                IncomingAddr::Ip(sa) if self.policy.permits_addr(sa.ip()) => {
+                    return Some(
+                        incoming
+                            .await
+                            .map(|conn| IrohConnection { inner: conn })
+                            .map_err(|e| TransportError::Connect(e.to_string())),
+                    );
+                }
+                disallowed => {
+                    warn!(?disallowed, policy = ?self.policy, "refusing incoming connection outside InterfacePolicy");
+                    incoming.refuse();
+                }
+            }
+        }
     }
 
     /// Subscribe to bounded local mDNS discovery events (capped at `MAX_DISCOVERED_PEERS`).
@@ -218,70 +261,5 @@ impl IrohEndpoint {
 
     pub async fn close(&self) {
         self.inner.close().await;
-    }
-}
-
-impl IrohConnection {
-    pub fn remote_principal(&self) -> TransportPrincipal {
-        TransportPrincipal(*self.inner.remote_id().as_bytes())
-    }
-
-    /// Export 32 bytes of RFC 5705 TLS 1.3 keying material bound to this active session.
-    pub fn export_keying_material(
-        &self,
-        label: &[u8],
-        context: &[u8],
-    ) -> Result<[u8; 32], TransportError> {
-        let mut out = [0u8; 32];
-        self.inner
-            .export_keying_material(&mut out, label, context)
-            .map_err(|e| TransportError::KeyExport(format!("{e:?}")))?;
-        Ok(out)
-    }
-
-    pub async fn open_bi(&self) -> Result<(IrohSendStream, IrohRecvStream), TransportError> {
-        let (send, recv) = self
-            .inner
-            .open_bi()
-            .await
-            .map_err(|e| TransportError::Stream(e.to_string()))?;
-        Ok((IrohSendStream { inner: send }, IrohRecvStream { inner: recv }))
-    }
-
-    pub async fn accept_bi(&self) -> Result<(IrohSendStream, IrohRecvStream), TransportError> {
-        let (send, recv) = self
-            .inner
-            .accept_bi()
-            .await
-            .map_err(|e| TransportError::Stream(e.to_string()))?;
-        Ok((IrohSendStream { inner: send }, IrohRecvStream { inner: recv }))
-    }
-
-    pub fn close(&self, code: u32, reason: &[u8]) {
-        self.inner.close(code.into(), reason);
-    }
-}
-
-impl IrohSendStream {
-    pub async fn write_all(&mut self, buf: &[u8]) -> Result<(), TransportError> {
-        self.inner
-            .write_all(buf)
-            .await
-            .map_err(|e| TransportError::Stream(e.to_string()))
-    }
-
-    pub fn finish(&mut self) -> Result<(), TransportError> {
-        self.inner
-            .finish()
-            .map_err(|e| TransportError::Stream(e.to_string()))
-    }
-}
-
-impl IrohRecvStream {
-    pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), TransportError> {
-        self.inner
-            .read_exact(buf)
-            .await
-            .map_err(|e| TransportError::Stream(e.to_string()))
     }
 }

@@ -2,14 +2,9 @@
 
 //! DropSite Headless CLI (`apps/cli`) — drives `dropsite-core` exclusively.
 //!
-//! Commands:
-//!   init --data-dir <dir> --label <name> [--passphrase <pw>]
-//!   whoami --data-dir <dir> [--passphrase <pw>]
-//!   trust-list --data-dir <dir>
-//!   trust-revoke --data-dir <dir> --device-id <hex>
-//!   listen --data-dir <dir> [--passphrase <pw> | --ephemeral --label <name>] [--auto-accept] [--loopback]
-//!   pair --data-dir <dir> --ticket <ds1:...> [--passphrase <pw> | --ephemeral --label <name>] [--auto-accept] [--loopback]
-//!   ping --data-dir <dir> --ticket <ds1:...> [--passphrase <pw>] [--loopback]
+//! Passphrases are NEVER accepted via CLI argv (`--passphrase` is explicitly rejected to avoid
+//! leaking secrets into shell history and OS process listings). Provide passphrases via
+//! `--passphrase-stdin` or `DROPSITE_PASSPHRASE` (or use `--ephemeral` for CI/testing).
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -31,6 +26,7 @@ async fn main() -> Result<()> {
         .init();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
+    reject_argv_passphrase(&args)?;
     let Some(cmd) = args.first().map(String::as_str) else {
         print_usage();
         return Ok(());
@@ -50,17 +46,25 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+fn reject_argv_passphrase(args: &[String]) -> Result<()> {
+    if args.iter().any(|a| a == "--passphrase" || a.starts_with("--passphrase=")) {
+        bail!("--passphrase CLI argument is prohibited (leaks via shell history/ps); use --passphrase-stdin or DROPSITE_PASSPHRASE");
+    }
+    Ok(())
+}
+
 fn print_usage() {
     println!(
         "dropsite-cli (M1.1)\n\
+         Passphrase input: --passphrase-stdin or DROPSITE_PASSPHRASE env var (CLI argv --passphrase is forbidden)\n\
          Commands:\n  \
-           init         --data-dir <dir> --label <name> --passphrase <pw>\n  \
-           whoami       --data-dir <dir> --passphrase <pw>\n  \
+           init         --data-dir <dir> --label <name> [--passphrase-stdin]\n  \
+           whoami       --data-dir <dir> [--passphrase-stdin]\n  \
            trust-list   --data-dir <dir>\n  \
            trust-revoke --data-dir <dir> --device-id <hex>\n  \
-           listen       --data-dir <dir> [--passphrase <pw> | --ephemeral --label <name>] [--auto-accept] [--loopback]\n  \
-           pair         --data-dir <dir> --ticket <ds1:...> [--passphrase <pw> | --ephemeral --label <name>] [--auto-accept] [--loopback]\n  \
-           ping         --data-dir <dir> --ticket <ds1:...> --passphrase <pw> [--loopback]"
+           listen       --data-dir <dir> [--passphrase-stdin | --ephemeral --label <name>] [--auto-accept] [--loopback]\n  \
+           pair         --data-dir <dir> --ticket <ds1:...> [--passphrase-stdin | --ephemeral --label <name>] [--auto-accept] [--loopback]\n  \
+           ping         --data-dir <dir> --ticket <ds1:...> [--passphrase-stdin] [--loopback]"
     );
 }
 
@@ -72,11 +76,21 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
-fn passphrase_from_args(args: &[String]) -> Result<SecretBytes> {
-    let pw = flag_val(args, "--passphrase")
-        .or_else(|| std::env::var("DROPSITE_PASSPHRASE").ok())
-        .context("passphrase required via --passphrase or DROPSITE_PASSPHRASE (no plaintext fallback)")?;
-    Ok(SecretBytes::new(pw.into_bytes()))
+fn read_passphrase(args: &[String]) -> Result<SecretBytes> {
+    if has_flag(args, "--passphrase-stdin") {
+        let mut line = String::new();
+        io::stdin().read_line(&mut line).context("failed to read passphrase from stdin")?;
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            bail!("empty passphrase provided on stdin");
+        }
+        return Ok(SecretBytes::new(trimmed.as_bytes().to_vec()));
+    }
+    match std::env::var("DROPSITE_PASSPHRASE") {
+        Ok(pw) if !pw.is_empty() => Ok(SecretBytes::new(pw.into_bytes())),
+        Ok(_) => bail!("DROPSITE_PASSPHRASE is set but empty"),
+        Err(_) => bail!("passphrase required via --passphrase-stdin or DROPSITE_PASSPHRASE (no plaintext fallback)"),
+    }
 }
 
 fn load_or_create_identity(args: &[String], data_dir: &Path) -> Result<LocalIdentity> {
@@ -84,7 +98,7 @@ fn load_or_create_identity(args: &[String], data_dir: &Path) -> Result<LocalIden
         let label = flag_val(args, "--label").unwrap_or_else(|| "ephemeral-cli".into());
         return Ok(LocalIdentity::generate(&label)?);
     }
-    let pw = passphrase_from_args(args)?;
+    let pw = read_passphrase(args)?;
     let store = EncryptedFileSecretStore::new(data_dir.join("identity.keystore"), pw)?;
     if let Some(id) = store.load_identity()? {
         return Ok(id);
@@ -99,11 +113,7 @@ fn make_transport_cfg(args: &[String]) -> LanTransportConfig {
     let loopback = has_flag(args, "--loopback");
     LanTransportConfig {
         enable_mdns: !loopback && !has_flag(args, "--no-mdns"),
-        interface_policy: if loopback {
-            InterfacePolicy::LoopbackOnly
-        } else {
-            InterfacePolicy::LanOnly
-        },
+        interface_policy: if loopback { InterfacePolicy::LoopbackOnly } else { InterfacePolicy::LanOnly },
         ..Default::default()
     }
 }
@@ -111,7 +121,7 @@ fn make_transport_cfg(args: &[String]) -> LanTransportConfig {
 fn cmd_init(args: &[String]) -> Result<()> {
     let dir = PathBuf::from(flag_val(args, "--data-dir").context("--data-dir required")?);
     let label = flag_val(args, "--label").context("--label required")?;
-    let pw = passphrase_from_args(args)?;
+    let pw = read_passphrase(args)?;
     let store = EncryptedFileSecretStore::new(dir.join("identity.keystore"), pw)?;
     if store.load_identity()?.is_some() {
         bail!("identity already exists in {}", dir.display());
@@ -126,7 +136,7 @@ fn cmd_init(args: &[String]) -> Result<()> {
 
 fn cmd_whoami(args: &[String]) -> Result<()> {
     let dir = PathBuf::from(flag_val(args, "--data-dir").context("--data-dir required")?);
-    let pw = passphrase_from_args(args)?;
+    let pw = read_passphrase(args)?;
     let store = EncryptedFileSecretStore::new(dir.join("identity.keystore"), pw)?;
     let id = store.load_identity()?.context("no identity initialized; run `init`")?;
     println!("USER_ID={}", id.user_id());
@@ -154,15 +164,19 @@ fn cmd_trust_revoke(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn make_trust_store(args: &[String], dir: &Path) -> Result<Arc<dyn TrustStore>> {
+    if has_flag(args, "--ephemeral") {
+        Ok(Arc::new(FileTrustStore::ephemeral()))
+    } else {
+        Ok(Arc::new(FileTrustStore::open(dir.join("trust.cbor"))?))
+    }
+}
+
 async fn cmd_listen(args: &[String]) -> Result<()> {
     let dir = PathBuf::from(flag_val(args, "--data-dir").context("--data-dir required")?);
     let auto_accept = has_flag(args, "--auto-accept");
     let id = load_or_create_identity(args, &dir)?;
-    let trust: Arc<dyn TrustStore> = if has_flag(args, "--ephemeral") {
-        Arc::new(FileTrustStore::ephemeral())
-    } else {
-        Arc::new(FileTrustStore::open(dir.join("trust.cbor"))?)
-    };
+    let trust = make_trust_store(args, &dir)?;
     let core = start_core(id, trust, make_transport_cfg(args)).await?;
     let snap = core.snapshot();
     println!("DEVICE_ID={}", snap.device_id);
@@ -213,11 +227,7 @@ async fn cmd_pair(args: &[String]) -> Result<()> {
     let ticket = flag_val(args, "--ticket").context("--ticket required")?;
     let auto_accept = has_flag(args, "--auto-accept");
     let id = load_or_create_identity(args, &dir)?;
-    let trust: Arc<dyn TrustStore> = if has_flag(args, "--ephemeral") {
-        Arc::new(FileTrustStore::ephemeral())
-    } else {
-        Arc::new(FileTrustStore::open(dir.join("trust.cbor"))?)
-    };
+    let trust = make_trust_store(args, &dir)?;
     let core = start_core(id, trust, make_transport_cfg(args)).await?;
     run_pair_flow(&core, ticket, auto_accept).await?;
     core.shutdown().await;
