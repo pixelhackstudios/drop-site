@@ -198,6 +198,10 @@ def check_workspace_licenses(manifest: Path, errors: list[str], warnings: list[s
     return audited
 
 
+UNRELEASED_RESUME_FEATURE = "unreleased-file-resume"
+TEST_ONLY_FEATURES = (UNRELEASED_RESUME_FEATURE, "resume-test-hooks")
+
+
 def check_production_layering(errors: list[str]) -> None:
     root_cargo = ROOT / "Cargo.toml"
     if not root_cargo.is_file():
@@ -220,9 +224,18 @@ def check_production_layering(errors: list[str]) -> None:
         if name not in PERMITTED_DAG:
             continue
         allowed_internal = PERMITTED_DAG[name]
+        # The incomplete M1.4 resume capability may only reach test builds.
+        for feature in TEST_ONLY_FEATURES:
+            if any(feature in entry for entry in pkg.get("features", {}).get("default", [])):
+                errors.append(f"Release gate violation: `{name}` enables `{feature}` by default")
         # Direct internal deps check
         for dep in pkg["dependencies"]:
             dname = dep["name"]
+            for feature in TEST_ONLY_FEATURES:
+                if feature in dep.get("features", []) and dep.get("kind") != "dev":
+                    errors.append(
+                        f"Release gate violation: `{name}` enables `{feature}` outside dev-dependencies"
+                    )
             if dname.startswith("spike-"):
                 errors.append(f"Layering violation: production crate `{name}` depends on spike `{dname}`")
             if dname in PERMITTED_DAG and dname not in allowed_internal:

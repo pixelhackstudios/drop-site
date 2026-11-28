@@ -35,8 +35,12 @@ pub(crate) struct RuntimeShared {
     pub rate_limiter: Mutex<PairingRateLimiter>,
     pub pending_decisions: Mutex<BTreeMap<String, oneshot::Sender<bool>>>,
     pub transfer_registry: Mutex<TransferRegistry>,
+    pub trust_gate: crate::trust_gate::TrustGate,
     pub receive_root: Mutex<Option<Arc<ConfinedReceiveRoot>>>,
     pub retained_resumes: Mutex<BTreeMap<String, RetainedResumeClaim>>,
+    pub failed_discards: Mutex<Vec<dropsite_transfers::DiscardFailure>>,
+    /// Sender resume IDs with an attempt in flight; duplicate requests coalesce.
+    pub sender_retries: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>,
     pub next_transfer_local_id: AtomicU64,
     pub state_lock: Mutex<CoreSnapshot>,
 }
@@ -193,6 +197,7 @@ pub async fn start_core_with_config(
     let mut startup_recovery_errors = Vec::new();
     let mut initial_receive_root = None;
     let mut retained_resumes = BTreeMap::new();
+    let mut failed_discards = Vec::new();
     match crate::transfer_io::run_startup_recovery(
         config.receive_dir.clone(),
         budgets.clone(),
@@ -208,17 +213,32 @@ pub async fn start_core_with_config(
                         .as_ref()
                         .expect("retained stage requires opened receive root")
                         .clone();
-                    let claimed = crate::resume_recovery::claim_on_startup(
+                    // A stage that cannot be claimed (for example, owned by another
+                    // process sharing the profile) is reported and left untouched.
+                    match crate::resume_recovery::claim_on_startup(
                         root,
                         staging_key.clone(),
                         budgets.clone(),
                         trust.clone(),
                         identity.device_id(),
+                        &config,
                         &mut retained_resumes,
                     )
-                    .await?;
-                    if !claimed {
-                        outcome = RecoveryOutcome::DiscardedIneligibleResume;
+                    .await
+                    {
+                        Ok(crate::resume_recovery::StartupClaim::Retained) => {}
+                        Ok(crate::resume_recovery::StartupClaim::Discarded(failure)) => {
+                            outcome = RecoveryOutcome::DiscardedIneligibleResume;
+                            if let Some(failure) = failure {
+                                tracing::warn!(staging_key = %staging_key, error = %failure, "resume discard incomplete");
+                                startup_recovery_errors.push(format!("{staging_key}: {failure}"));
+                                failed_discards.push(failure);
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(staging_key = %staging_key, error = %error, "resume stage claim failed");
+                            startup_recovery_errors.push(format!("{staging_key}: {error}"));
+                        }
                     }
                 }
                 match &outcome {
@@ -265,6 +285,7 @@ pub async fn start_core_with_config(
         startup_recovery_outcomes,
         startup_recovery_errors,
         staging_cleanup_errors: VecDeque::new(),
+        resumable_transfers: BTreeMap::new(),
     };
 
     let free_space = config
@@ -285,8 +306,11 @@ pub async fn start_core_with_config(
         rate_limiter: Mutex::new(PairingRateLimiter::default()),
         pending_decisions: Mutex::new(BTreeMap::new()),
         transfer_registry: Mutex::new(TransferRegistry::default()),
+        trust_gate: Default::default(),
         receive_root: Mutex::new(initial_receive_root),
         retained_resumes: Mutex::new(retained_resumes),
+        failed_discards: Mutex::new(failed_discards),
+        sender_retries: Default::default(),
         next_transfer_local_id: AtomicU64::new(1),
         state_lock: Mutex::new(initial),
     });
@@ -352,6 +376,14 @@ pub async fn start_core_with_config(
         shared.clone(),
         trust_observer_shutdown,
     ));
+    // Startup reconciliation: release ineligible retained state and publish the
+    // resumable projection before the handle is returned.
+    crate::resume_lifecycle::sweep_once(&shared).await;
+    let (stop_resume_sweeper, resume_sweeper_shutdown) = oneshot::channel();
+    tokio::spawn(crate::resume_lifecycle::run_sweeper(
+        shared.clone(),
+        resume_sweeper_shutdown,
+    ));
     let cmd_shared = shared.clone();
     tokio::spawn(async move {
         while let Some((id, cmd, reply)) = cmd_rx.recv().await {
@@ -374,6 +406,7 @@ pub async fn start_core_with_config(
             }
         }
         let _ = stop_trust_observer.send(());
+        let _ = stop_resume_sweeper.send(());
     });
 
     Ok(CoreHandle { shared, cmd_tx })

@@ -115,10 +115,16 @@ pub(crate) async fn run_outbound_transfer(
     // P1-01 & P1-06: Atomically verify peer trust & non-cancellation under lock, then drop the
     // mutex guard BEFORE matching and awaiting async cleanup (prevents self-deadlock).
     let attach_res = {
+        let (decision, generation) = shared
+            .admission_decision(peer_id, verified.supports_file_resume())
+            .await;
         let mut reg = shared.transfer_registry.lock().await;
-        reg.attach_outbound_wire_if_trusted(view.local_id, wire_key, || {
-            shared.trust.is_trusted(&peer_id).unwrap_or(false)
-        })
+        let attached =
+            reg.attach_outbound_wire_if_trusted(view.local_id, wire_key, || decision.trusted());
+        if let (Ok(()), Some(generation)) = (&attached, generation) {
+            reg.bind_resume_generation(view.local_id, generation);
+        }
+        attached
     };
     match attach_res {
         Ok(()) => {}

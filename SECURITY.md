@@ -46,10 +46,24 @@ Use established, audited cryptographic primitives only:
   The activation marker is cleared after the grant has been synchronized.
   If the marker clearance rolls back after power loss, the result is another
   denial until pairing is retried.
-- Linux resume authorization requires file and parent-directory synchronization.
-  macOS and Windows retain ordinary trust operations and withhold resume trust
-  generations until their durability contracts are established. Hardware
-  power-loss testing remains outstanding.
+- Trust records use the strongest unprivileged persistence each platform
+  provides (`INV-FS-03`). Linux synchronizes the record and its parent
+  directory with `fsync`. macOS uses `F_FULLFSYNC` for both and falls back to
+  `fsync`, without the drive cache barrier, on file systems that reject it.
+  Windows flushes the record with `FlushFileBuffers` before and after the
+  rename. Unprivileged NTFS has no parent-directory flush, so on Windows a
+  sudden power loss can roll back a completed trust replacement, including a
+  revocation. Hardware power-loss testing remains outstanding on all platforms.
+- Resume authorization requires the peer's current trust generation from a
+  persistent store. An ephemeral store never authorizes resume. Every resume
+  admission, activation and publication check compares the exact generation
+  bound at the original admission, so a revoked and re-paired device cannot
+  resume an earlier transfer. Trust reads run off the async runtime under a
+  shared gate. Local revocation holds that gate exclusively across the store
+  update and the transfer sweep, so admission cannot race it.
+- A receiver retry intent authorizes nothing. The original sender checks its
+  own durable record and the receiver's trust generation, then runs its
+  ordinary retry with fresh authentication and attempt binding.
 
 
 ## 4. `unsafe` Rust Policy

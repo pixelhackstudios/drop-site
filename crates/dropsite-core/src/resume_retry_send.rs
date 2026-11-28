@@ -27,6 +27,7 @@ use crate::transfer_io::{
 };
 use crate::transfer_outbound_active::await_sender_complete;
 use crate::transfer_state::{TransferDirection, TransferKind, TransferState};
+use crate::trust_gate::TrustRequirement;
 use crate::wire::{
     connect_ticket_with_timeout, open_bi_with_timeout, run_identity_handshake_with_policy_timeout,
     write_cbor_frame_with_timeout, write_stream_kind_with_timeout,
@@ -42,6 +43,11 @@ pub(crate) async fn send_retry(
     if !policy.advertise_file_resume {
         return Err(ProtocolError::Violation("file resume unavailable".into()).into());
     }
+    let Some(_in_flight) = crate::resume_commands::SenderRetryGuard::claim(&shared, id) else {
+        return Err(
+            TransferError::Io("a retry for this transfer is already in progress".into()).into(),
+        );
+    };
     let profile = config
         .resume_state_dir
         .clone()
@@ -56,7 +62,7 @@ pub(crate) async fn send_retry(
     .await
     .map_err(worker_error)??;
     if record.commitment.sender != shared.identity.device_id()
-        || !crate::resume_recovery::within_expiry(record.accepted_at_unix)
+        || !crate::resume_recovery::within_expiry(&shared.config, record.accepted_at_unix)
     {
         return Err(ProtocolError::Violation("sender resume record is ineligible".into()).into());
     }
@@ -75,12 +81,12 @@ pub(crate) async fn send_retry(
     )
     .await?;
     let peer = verified.remote_cert.device_id;
-    let check_auth = || {
-        shared.trust.trust_generation(&peer).ok().flatten()
-            == Some(record.receiver_trust_generation)
-            && crate::resume_recovery::within_expiry(record.accepted_at_unix)
-    };
-    if !verified.supports_file_resume() || peer != record.commitment.receiver || !check_auth() {
+    let need = TrustRequirement::Generation(record.receiver_trust_generation);
+    if !verified.supports_file_resume()
+        || peer != record.commitment.receiver
+        || !crate::resume_recovery::within_expiry(&shared.config, record.accepted_at_unix)
+        || !shared.trust_decision(peer, need).await.trusted()
+    {
         return Err(CoreError::LocalNotTrusted(peer));
     }
     let mut attempt = [0; 16];
@@ -94,10 +100,11 @@ pub(crate) async fn send_retry(
         TransferDirection::Outbound,
     );
     let mut cancel = {
+        let decision = shared.trust_decision(peer, need).await;
         let mut registry = shared.transfer_registry.lock().await;
         let cancel = registry.register_outbound_early(view.local_id, TransferKind::SingleFile);
         if registry
-            .attach_outbound_wire_if_trusted(view.local_id, key, check_auth)
+            .attach_outbound_wire_if_trusted(view.local_id, key, || decision.trusted())
             .is_err()
         {
             registry.unregister(view.local_id);
@@ -130,7 +137,7 @@ pub(crate) async fn send_retry(
     let result = {
         let play = async {
             let (source, outboard) = prepared?;
-            if !check_auth() {
+            if !authorized(&shared, view.local_id, peer, &record).await {
                 return Err(CoreError::LocalNotTrusted(peer));
             }
             let (mut send, recv) = open_bi_with_timeout(&conn, timeout).await?;
@@ -161,7 +168,7 @@ pub(crate) async fn send_retry(
             else {
                 return Err(ProtocolError::Violation("expected resume ranges".into()).into());
             };
-            if !check_auth() {
+            if !authorized(&shared, view.local_id, peer, &record).await {
                 return Err(CoreError::LocalNotTrusted(peer));
             }
             let start = frame(FileResumeMessage::Start {
@@ -227,6 +234,7 @@ pub(crate) async fn send_retry(
     };
     cancel_flag.store(result.is_err(), Ordering::SeqCst);
     tracker.wait_idle().await;
+    view.resume_stream_bytes = Some(wire_bytes.load(Ordering::Relaxed));
     let state = match result {
         Ok((mut fsm, mut send, mut ctrl)) => {
             await_sender_complete(
@@ -247,10 +255,7 @@ pub(crate) async fn send_retry(
             reason: error.to_string(),
         },
     };
-    if matches!(
-        state,
-        TransferState::Completed { .. } | TransferState::Cancelled { .. }
-    ) {
+    if crate::resume_commands::ends_sender_eligibility(&state) {
         match tokio::task::spawn_blocking(move || store.remove(id)).await {
             Ok(Ok(())) => {}
             _ => tracing::warn!("could not remove terminal sender resume record"),
@@ -258,6 +263,7 @@ pub(crate) async fn send_retry(
     }
     finalize_transfer_record(&shared, view, state.clone()).await;
     conn.close(0, b"resume-attempt-ended");
+    crate::resume_commands::publish_resumable(&shared).await;
     Ok(state)
 }
 
@@ -312,4 +318,19 @@ fn prepare_source(
         ));
     }
     Ok((source, outboard))
+}
+
+/// The attempt is still registered, uncancelled, within its eligibility period,
+/// and bound to the receiver's original trust generation.
+async fn authorized(
+    shared: &RuntimeShared,
+    local_id: u64,
+    peer: dropsite_identity::DeviceId,
+    record: &SenderResumeRecord,
+) -> bool {
+    crate::resume_recovery::within_expiry(&shared.config, record.accepted_at_unix)
+        && shared
+            .check_transfer_authorized(local_id, peer)
+            .await
+            .is_ok()
 }

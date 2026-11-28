@@ -270,12 +270,9 @@ pub(crate) async fn run_sender_streaming(
     }
 
     let peer_id = view.peer_device_id;
-    let auth = {
-        let reg = shared.transfer_registry.lock().await;
-        reg.check_active_and_trusted(view.local_id, || {
-            shared.trust.is_trusted(&peer_id).unwrap_or(false)
-        })
-    };
+    let auth = shared
+        .check_transfer_authorized(view.local_id, peer_id)
+        .await;
     match auth {
         Ok(()) => {}
         Err(RegisterError::NotTrusted) => {
@@ -354,6 +351,7 @@ pub(crate) async fn run_sender_streaming(
     let mut last_progress_at = Instant::now();
 
     let io_tracker = BlockingIoTracker::new();
+    let mut peer_terminated = false;
     let stream_outcome: Result<(), TransferState> = {
         let mut sink = IrohTransferSink(&mut data_send);
         let send_fut = stream_send_verified_with_hooks(
@@ -399,6 +397,7 @@ pub(crate) async fn run_sender_streaming(
                 },
                 remote = ctrl_rx.next_frame() => {
                     cancel_flag.store(true, Ordering::SeqCst);
+                    peer_terminated |= remote.is_ok();
                     break Err(match remote {
                         Ok(m) => handle_unexpected_or_terminal_sender_msg(fsm, &m, send, tid, setup_timeout, "Streaming").await,
                         Err(e) => classify_control_read_error(e, send, tid, setup_timeout, "Streaming").await,
@@ -427,6 +426,17 @@ pub(crate) async fn run_sender_streaming(
         }
         // P1-15: Join any in-flight blocking slab read before reporting terminal cleanup complete.
         io_tracker.wait_idle().await;
+        // A transport loss is an interruption and keeps the record. A local
+        // cancel, trust revocation, or a terminal frame from the peer (whose
+        // stage is gone) ends eligibility.
+        if local_cancel.is_some() || peer_terminated {
+            crate::resume_attempt::remove_terminal_sender_record(
+                shared,
+                resume_commitment.as_ref(),
+                &term_state,
+            )
+            .await;
+        }
         return term_state;
     }
 

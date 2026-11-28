@@ -21,6 +21,7 @@ use crate::transfer_inbound_active::finalize_transfer_record;
 use crate::transfer_io::publish_transfer_state;
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{TransferState, TransferView, WireTransferKey};
+use crate::trust_gate::TrustRequirement;
 use crate::wire::{
     connect_ticket_with_timeout, open_bi_with_timeout, run_identity_handshake_with_policy_timeout,
     write_stream_kind_with_timeout,
@@ -164,10 +165,11 @@ pub(crate) async fn run_outbound_folder_transfer(
         transfer_id,
     };
     let attach_res = {
+        let decision = shared
+            .trust_decision(peer_id, TrustRequirement::Member)
+            .await;
         let mut reg = shared.transfer_registry.lock().await;
-        reg.attach_outbound_wire_if_trusted(view.local_id, wire_key, || {
-            shared.trust.is_trusted(&peer_id).unwrap_or(false)
-        })
+        reg.attach_outbound_wire_if_trusted(view.local_id, wire_key, || decision.trusted())
     };
     match attach_res {
         Ok(()) => {}

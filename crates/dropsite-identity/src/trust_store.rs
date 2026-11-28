@@ -249,10 +249,10 @@ impl TrustStore for FileTrustStore {
         &self,
         device_id: &DeviceId,
     ) -> Result<Option<TrustGeneration>, IdentityError> {
-        // Linux supplies file and containing-directory synchronization. Keep
-        // durable resume authorization unavailable on other platforms until
-        // their replacement durability has been established.
-        if self.disk.is_none() || !cfg!(target_os = "linux") {
+        // Only a persistent store executing the platform's strongest
+        // unprivileged persistence contract can authorize resume. See
+        // `trust_sync` for the level each platform achieves.
+        if self.disk.is_none() {
             return Ok(None);
         }
         let disk = self.disk.as_ref().expect("persistent store checked above");

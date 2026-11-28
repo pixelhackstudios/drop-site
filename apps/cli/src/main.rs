@@ -7,6 +7,7 @@
 //! `--passphrase-stdin` or `DROPSITE_PASSPHRASE` (or use `--ephemeral` for CI/testing).
 
 mod args;
+mod resume_cli;
 mod send_cli;
 mod transfer_cli;
 
@@ -52,6 +53,9 @@ async fn main() -> Result<()> {
         "pair" => cmd_pair(&args[1..]).await?,
         "ping" => cmd_ping(&args[1..]).await?,
         "send" => cmd_send(&args[1..]).await?,
+        "resumable" => resume_cli::cmd_resumable(&args[1..]).await?,
+        "retry" => resume_cli::cmd_retry(&args[1..]).await?,
+        "discard" => resume_cli::cmd_discard(&args[1..]).await?,
         other => bail!("unknown command `{other}` (run `--help`)"),
     }
     Ok(())

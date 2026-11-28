@@ -118,6 +118,7 @@ pub(crate) async fn persist_commitment(
     recv_root: Arc<dropsite_transfers::ConfinedReceiveRoot>,
     staged: dropsite_transfers::StagedTransfer,
     commitment: FileResumeCommitment,
+    local_id: u64,
     tid: TransferId,
     send: &mut IrohSendStream,
 ) -> Result<
@@ -128,10 +129,9 @@ pub(crate) async fn persist_commitment(
     TransferState,
 > {
     let setup_timeout = shared.config.stream_setup_timeout;
-    let peer = commitment.sender;
-    let generation = match shared.trust.trust_generation(&peer) {
-        Ok(Some(generation)) => generation,
-        _ => {
+    let generation = match shared.bound_generation(local_id).await {
+        Some(generation) => generation,
+        None => {
             cleanup_staged_async(shared, recv_root, staged).await;
             send_transfer_cancel(send, tid, TransferCancelReason::TrustRevoked, setup_timeout)
                 .await;

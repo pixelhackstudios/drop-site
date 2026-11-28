@@ -5,13 +5,30 @@ use dropsite_identity::{DeviceId, TrustedDeviceRecord, UserId};
 use dropsite_transfers::RecoveryOutcome;
 use dropsite_transport::{PeerAnnouncement, TransportPrincipal};
 
-use crate::transfer_state::{TerminalTransferRecord, TransferKind, TransferState, TransferView};
+use crate::transfer_state::{
+    TerminalTransferRecord, TransferDirection, TransferKind, TransferState, TransferView,
+};
 
 /// Surfaced startup crash-recovery outcome projected into `CoreSnapshot` (`P1-08`, `P1-16`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartupRecoveryItem {
     pub staging_key: String,
     pub outcome: RecoveryOutcome,
+}
+
+/// A retained single-file transfer that this device can retry or discard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumableTransferView {
+    /// Durable resume identifier, lowercase hexadecimal.
+    pub id_hex: String,
+    /// `Outbound` when this device is the original sender.
+    pub role: TransferDirection,
+    pub peer_device_id: DeviceId,
+    pub file_name: String,
+    pub total_bytes: u64,
+    /// Receiver only: durably checkpointed bytes that will not be resent.
+    pub checkpointed_bytes: Option<u64>,
+    pub expires_at_unix: u64,
 }
 
 /// Pairing session lifecycle state (`PROTOCOL.md` §4.2).
@@ -71,6 +88,16 @@ pub enum CoreCommand {
     CancelTransfer {
         local_id: u64,
     },
+    /// Retry a retained single-file transfer. The original sender starts the
+    /// attempt itself; a receiver asks the sender at `ticket` to start it.
+    RetryTransfer {
+        id_hex: String,
+        ticket: String,
+    },
+    /// Durably end local eligibility of a retained transfer and release it.
+    DiscardResumable {
+        id_hex: String,
+    },
     Shutdown,
 }
 
@@ -108,6 +135,8 @@ pub struct CoreSnapshot {
     pub startup_recovery_errors: Vec<String>,
     /// Bounded runtime staging cleanup errors (`P1-17`; never silently discarded).
     pub staging_cleanup_errors: VecDeque<String>,
+    /// Retained single-file transfers keyed by durable resume ID (M1.4).
+    pub resumable_transfers: BTreeMap<String, ResumableTransferView>,
 }
 
 impl CoreSnapshot {

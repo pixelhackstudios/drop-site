@@ -34,6 +34,8 @@ pub mod path_guard;
 mod platform;
 pub mod recovery;
 mod resume_checkpoint;
+mod resume_discard;
+mod resume_fault;
 mod resume_sender;
 mod resume_stream;
 mod source_dir_audit;
@@ -111,6 +113,7 @@ pub use resume_checkpoint::{
     load_single_file_resume_checkpoint, persist_single_file_resume_checkpoint,
     resume_staging_charge, verify_single_file_resume_checkpoint,
 };
+pub use resume_discard::{DiscardFailure, ResidualResumeStage};
 pub use resume_sender::{SenderResumeRecord, SenderResumeStore};
 pub use resume_stream::{RESUME_RECEIVE_BUFFER_BYTES, stream_recv_resume_verified};
 pub use source_dir_pin::{DirHandleCache, ScannedDirMeta, ScannedFolderPlan};

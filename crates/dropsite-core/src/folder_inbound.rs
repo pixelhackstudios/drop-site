@@ -27,6 +27,7 @@ use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{
     TransferDirection, TransferKind, TransferState, TransferView, WireTransferKey,
 };
+use crate::trust_gate::TrustRequirement;
 use crate::wire::VerifiedPeerSession;
 
 /// Handle an inbound `STREAM_KIND_FOLDER_CONTROL` (`0x06`) stream (`PROTOCOL.md` §6).
@@ -43,7 +44,10 @@ pub(crate) async fn handle_inbound_folder_control(
     let mut ctrl_rx =
         FolderControlFrameReader::new(recv, MAX_CONTROL_FRAME_BYTES, shared.budgets.clone());
 
-    if !shared.trust.is_trusted(&peer_id)? {
+    if !shared
+        .trust_blocking(move |trust| trust.is_trusted(&peer_id))
+        .await?
+    {
         send_folder_protocol_error(
             &mut send,
             None,
@@ -181,13 +185,16 @@ pub(crate) async fn handle_inbound_folder_control(
     };
     let (consent_tx, consent_rx) = oneshot::channel();
     let reg_res = {
+        let decision = shared
+            .trust_decision(peer_id, TrustRequirement::Member)
+            .await;
         let mut reg = shared.transfer_registry.lock().await;
         reg.register_inbound_if_trusted(
             wire_key,
             TransferKind::Folder,
             local_id,
             consent_tx,
-            || shared.trust.is_trusted(&peer_id).unwrap_or(false),
+            || decision.trusted(),
         )
     };
     let mut cancel_rx = match reg_res {
@@ -234,6 +241,7 @@ pub(crate) async fn handle_inbound_folder_control(
         bytes_prepared: 0,
         bytes_transferred: 0,
         resume_payload_bytes: None,
+        resume_stream_bytes: None,
         entries_audited: 0,
         dirs_synced: 0,
         state: TransferState::PendingConsent,

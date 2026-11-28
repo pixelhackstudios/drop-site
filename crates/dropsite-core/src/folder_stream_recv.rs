@@ -199,7 +199,9 @@ pub(crate) async fn run_folder_receiver_streaming(
             let _ = data_recv.stop(5);
             io_tracker.wait_idle().await;
             match Arc::try_unwrap(staged_arc) {
-                Ok(s) => cleanup_staged_folder_async(shared, recv_root, s).await,
+                Ok(s) => {
+                    cleanup_staged_folder_async(shared, recv_root, s).await;
+                }
                 Err(arc_s) => {
                     cleanup_staging_async(shared, recv_root, arc_s.staging_key.clone()).await
                 }

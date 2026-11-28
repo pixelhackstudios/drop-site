@@ -21,6 +21,7 @@ use crate::transfer_state::{
     TransferKind, TransferState, TransferView, WireTransferKey, record_terminal_transfer,
 };
 use crate::transfer_stream_recv::run_receiver_streaming;
+use crate::trust_gate::TrustRequirement;
 use crate::wire::{read_cbor_frame_with_timeout, write_cbor_frame_with_timeout};
 
 #[allow(clippy::too_many_arguments)]
@@ -136,12 +137,9 @@ pub(crate) async fn run_post_consent_receiver(
 
     // P1-01 & P1-07: Serialized activation boundary AFTER async free-space I/O and resource
     // reservation, immediately before sending TransferAccept (guard dropped before any await).
-    let auth_check = {
-        let reg = shared.transfer_registry.lock().await;
-        reg.check_active_and_trusted(view.local_id, || {
-            shared.trust.is_trusted(&peer_id).unwrap_or(false)
-        })
-    };
+    let auth_check = shared
+        .check_transfer_authorized(view.local_id, peer_id)
+        .await;
     match auth_check {
         Ok(()) => {}
         Err(RegisterError::NotTrusted) => {
@@ -220,7 +218,10 @@ pub(crate) async fn handle_inbound_transfer_data(
     _admission_permit: StreamAdmissionPermit,
 ) {
     if !shared.config.advertise_single_file_transfer
-        || !shared.trust.is_trusted(&peer_id).unwrap_or(false)
+        || !shared
+            .trust_decision(peer_id, TrustRequirement::Member)
+            .await
+            .trusted()
     {
         let _ = recv.stop(1);
         return;

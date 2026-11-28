@@ -67,14 +67,14 @@ pub struct ResumeProofFile {
 /// quota; Core must retain it until retry, discard, or shutdown.
 pub struct RetainedResumeClaim {
     pub record: SingleFileResumeCheckpoint,
-    _transfer_dir: Dir,
-    _lock_file: File,
-    _dir_permit: OpenFilePermit,
-    _lock_permit: OpenFilePermit,
-    _storage_permit: ResumeStoragePermit,
+    pub(crate) _transfer_dir: Dir,
+    pub(crate) _lock_file: File,
+    pub(crate) _dir_permit: OpenFilePermit,
+    pub(crate) _lock_permit: OpenFilePermit,
+    pub(crate) _storage_permit: ResumeStoragePermit,
 }
 
-enum ResumeStoragePermit {
+pub(crate) enum ResumeStoragePermit {
     Live(StagingSpacePermit),
     Restored(RetainedStagingPermit),
 }
@@ -183,23 +183,6 @@ impl RetainedResumeClaim {
                 ResumeStoragePermit::Restored(permit) => permit.activate(),
             },
         })
-    }
-
-    /// Delete an ineligible or expired stage while its exclusive lock is held.
-    /// A cleanup error must be surfaced by Core before it accepts new work.
-    pub fn discard(self, root: &ConfinedReceiveRoot) -> Result<(), TransferError> {
-        let key = self.record.staging_key.clone();
-        let Self {
-            record: _,
-            _transfer_dir: transfer_dir,
-            _lock_file: lock_file,
-            _dir_permit,
-            _lock_permit,
-            _storage_permit,
-        } = self;
-        let result = root.cleanup_owned_staging(&key, transfer_dir, lock_file);
-        drop((_dir_permit, _lock_permit, _storage_permit));
-        result
     }
 }
 
@@ -330,8 +313,10 @@ pub fn persist_single_file_resume_checkpoint(
 ) -> Result<DurabilityLevel, TransferError> {
     record.validate()?;
     let encoded = encode_cde_bounded(record, MAX_RESUME_RECORD_BYTES)?;
+    use crate::resume_fault::{CheckpointBoundary, reached};
     let payload_durability = sync_file_durable_level(payload)?;
     let proof_durability = sync_file_durable_level(proof)?;
+    reached(CheckpointBoundary::PayloadSynced);
     let _ = transfer_dir.remove_file(RESUME_TEMP_NAME);
     let _temp_permit = budgets.try_acquire_open_file()?;
     let (mut temp, _) = open_child_file_create_new_nofollow(transfer_dir, RESUME_TEMP_NAME, None)?;
@@ -339,10 +324,13 @@ pub fn persist_single_file_resume_checkpoint(
         .map_err(|e| TransferError::Io(format!("write resume record failed: {e}")))?;
     let record_durability = sync_file_durable_level(&temp)?;
     drop(temp);
+    reached(CheckpointBoundary::TempSynced);
     transfer_dir
         .rename(RESUME_TEMP_NAME, transfer_dir, RESUME_RECORD_NAME)
         .map_err(|e| TransferError::Io(format!("replace resume record failed: {e}")))?;
+    reached(CheckpointBoundary::Renamed);
     let dir_durability = sync_dir_handle(transfer_dir)?;
+    reached(CheckpointBoundary::DirSynced);
     Ok(combine_durability(
         combine_durability(payload_durability, proof_durability),
         combine_durability(record_durability, dir_durability),

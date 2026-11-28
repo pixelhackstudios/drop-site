@@ -7,6 +7,7 @@
 pub mod cert;
 pub mod secret_store;
 pub mod trust_store;
+mod trust_sync;
 
 use std::fmt;
 

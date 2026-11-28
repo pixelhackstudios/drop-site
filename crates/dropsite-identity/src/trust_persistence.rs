@@ -190,7 +190,7 @@ fn replace_record_contents(
         File::create(temp).map_err(|err| storage("create temporary trust record", err))?;
     file.write_all(&encoded)
         .map_err(|err| storage("write temporary trust record", err))?;
-    file.sync_all()
+    crate::trust_sync::sync_file(&file)
         .map_err(|err| storage("sync temporary trust record", err))?;
     drop(file);
     fs::rename(temp, path).map_err(|err| storage("replace trust record", err))
@@ -205,12 +205,8 @@ fn sync_parent(path: &Path) -> Result<(), IdentityError> {
             "sync trust directory after replacement: injected failure",
         ));
     }
-    #[cfg(unix)]
-    File::open(path.parent().expect("validated trust directory"))
-        .and_then(|dir| dir.sync_all())
+    crate::trust_sync::sync_after_replace(path)
         .map_err(|err| storage("sync trust directory after replacement", err))?;
-    #[cfg(not(unix))]
-    let _ = path;
     Ok(())
 }
 
@@ -264,7 +260,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn ambiguous_grant_remains_denied_until_explicit_pairing_retry() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("trust.cbor");

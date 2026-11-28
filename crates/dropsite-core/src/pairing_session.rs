@@ -129,12 +129,15 @@ pub(crate) async fn finalize_pairing(
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0);
-            let persist_res = shared.trust.trust_device(TrustedDeviceRecord {
+            let record = TrustedDeviceRecord {
                 device_id: peer_id,
                 user_id: peer_cert.user_id,
                 device_label: peer_cert.device_label.clone(),
                 trusted_at_unix: now,
-            });
+            };
+            let persist_res = shared
+                .trust_blocking(move |trust| trust.trust_device(record))
+                .await;
             if let Err(e) = persist_res {
                 release_failed_pairing(shared, &peer_id, slot_key, prompt_key, e.to_string()).await;
                 return Err(e.into());
@@ -144,7 +147,10 @@ pub(crate) async fn finalize_pairing(
                 .lock()
                 .await
                 .finish_session(&peer_id, slot_key, false);
-            let list = shared.trust.list_trusted().unwrap_or_default();
+            let list = shared
+                .trust_blocking(|trust| trust.list_trusted())
+                .await
+                .unwrap_or_default();
             let seq = mutate_snapshot(shared, |st| {
                 st.pending_pairings.remove(prompt_key);
                 st.trusted_devices = list;

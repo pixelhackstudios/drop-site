@@ -179,7 +179,11 @@ pub(crate) async fn run_folder_receiver_finalize(
     {
         drop(recv_res.file_roots);
         drop(manifest);
-        cleanup_staged_folder_async(shared, recv_root, staged).await;
+        if let Some(error) = cleanup_staged_folder_async(shared, recv_root, staged).await {
+            return TransferState::Failed {
+                reason: format!("{term:?}; staging cleanup failed: {error}"),
+            };
+        }
         return term;
     }
 

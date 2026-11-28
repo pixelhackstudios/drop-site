@@ -287,12 +287,7 @@ pub(crate) async fn check_folder_auth_or_cancel(
     tid: TransferId,
     timeout: Duration,
 ) -> Option<TransferState> {
-    let auth = {
-        let reg = shared.transfer_registry.lock().await;
-        reg.check_active_and_trusted(local_id, || {
-            shared.trust.is_trusted(&peer_id).unwrap_or(false)
-        })
-    };
+    let auth = shared.check_transfer_authorized(local_id, peer_id).await;
     match auth {
         Ok(()) => None,
         Err(RegisterError::NotTrusted) => {
@@ -317,18 +312,13 @@ pub(crate) async fn cleanup_staged_folder_async(
     shared: &Arc<RuntimeShared>,
     root: Arc<ConfinedReceiveRoot>,
     staged: StagedFolderTransfer,
-) {
+) -> Option<String> {
     let key = staged.staging_key.clone();
-    match tokio::task::spawn_blocking(move || staged.cleanup(&root)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => record_staging_cleanup_error(shared, &key, e.to_string()).await,
-        Err(e) => {
-            record_staging_cleanup_error(
-                shared,
-                &key,
-                format!("folder cleanup worker panicked: {e}"),
-            )
-            .await
-        }
-    }
+    let error = match tokio::task::spawn_blocking(move || staged.cleanup(&root)).await {
+        Ok(Ok(())) => return None,
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => format!("folder cleanup worker panicked: {e}"),
+    };
+    record_staging_cleanup_error(shared, &key, error.clone()).await;
+    Some(error)
 }

@@ -33,7 +33,11 @@ pub fn print_usage() {
                         [--auto-accept] [--test-auto-accept-transfers] [--loopback] [--timeout-secs <n>]\n  \
            pair         --data-dir <dir> --ticket <ds1:...> [--passphrase-stdin | --ephemeral --label <name>] [--auto-accept] [--loopback]\n  \
            ping         --data-dir <dir> --ticket <ds1:...> [--passphrase-stdin] [--loopback]\n  \
-           send         --data-dir <dir> --ticket <ds1:...> (--file <path> | --folder <path>) [--passphrase-stdin | --ephemeral --label <name>] [--loopback] [--timeout-secs <n>]"
+           send         --data-dir <dir> --ticket <ds1:...> (--file <path> | --folder <path>) [--passphrase-stdin | --ephemeral --label <name>] [--loopback] [--timeout-secs <n>]\n  \
+           resumable    --data-dir <dir> [--receive-dir <dir>] [--passphrase-stdin] [--loopback]\n  \
+           retry        --data-dir <dir> --id <hex> --ticket <ds1:...> [--receive-dir <dir>] [--passphrase-stdin] [--loopback] [--timeout-secs <n>]\n  \
+           discard      --data-dir <dir> --id <hex> [--receive-dir <dir>] [--passphrase-stdin] [--loopback]\n\
+         Retained transfers are available only in builds with single-file resume enabled."
     );
 }
 

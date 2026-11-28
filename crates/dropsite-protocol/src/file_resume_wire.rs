@@ -18,6 +18,8 @@ pub const MAX_FILE_RESUME_FRAME_BYTES: usize = 4096;
 // Missing has two envelope fields, one enum entry, and four message fields.
 // Each interval adds its array element and two fields.
 pub const MAX_FILE_RESUME_COLLECTION_ITEMS: usize = 2 + 1 + 4 + 3 * MAX_FILE_RESUME_RANGES;
+/// Upper bound for the connection ticket carried by a receiver retry intent.
+pub const MAX_RESUME_INTENT_TICKET_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileResumeFrame {
@@ -51,6 +53,12 @@ pub enum FileResumeMessage {
         #[serde(with = "serde_bytes")]
         binding: [u8; 32],
     },
+    /// The receiver asks the original sender to start a retry from `ticket`.
+    /// It authorizes nothing. The sender runs its ordinary retry, which
+    /// authenticates the receiver afresh. Never valid inside a negotiation.
+    Intent { id: FileResumeId, ticket: String },
+    /// The sender started, or coalesced into, a retry for `id`.
+    IntentAccepted { id: FileResumeId },
 }
 
 impl FileResumeFrame {
@@ -89,6 +97,13 @@ impl FileResumeFrame {
                 // The exact EOF is validated by the negotiation against local durable state.
                 let maximum_end = ranges.last().map_or(0, |range| range.end);
                 validate_file_resume_ranges(maximum_end, ranges)
+            }
+            FileResumeMessage::Intent { ticket, .. }
+                if ticket.is_empty() || ticket.len() > MAX_RESUME_INTENT_TICKET_BYTES =>
+            {
+                Err(ProtocolError::Violation(
+                    "single-file resume intent ticket out of bounds".into(),
+                ))
             }
             _ => Ok(()),
         }
@@ -379,6 +394,41 @@ mod tests {
         wire.observe(ResumeWireActor::Sender, &start).unwrap();
         assert_eq!(wire.phase(), ResumeWirePhase::Streaming);
         assert!(wire.observe(ResumeWireActor::Sender, &start).is_err());
+    }
+
+    #[test]
+    fn retry_intent_is_bounded_and_never_part_of_a_negotiation() {
+        let id = accepted().id;
+        let max = "t".repeat(MAX_RESUME_INTENT_TICKET_BYTES);
+        let intent = frame(FileResumeMessage::Intent {
+            id,
+            ticket: max.clone(),
+        });
+        assert_eq!(
+            FileResumeFrame::decode(&intent.encode().unwrap()).unwrap(),
+            intent
+        );
+        for ticket in [String::new(), format!("{max}t")] {
+            let bad = frame(FileResumeMessage::Intent { id, ticket });
+            assert!(bad.encode().is_err());
+            let bytes = encode_cde_bounded(&bad, MAX_FILE_RESUME_FRAME_BYTES).unwrap();
+            assert!(FileResumeFrame::decode(&bytes).is_err());
+        }
+        let accepted_record = accepted();
+        let session = [7; 32];
+        let attempt = TransferId([8; 16]);
+        for actor in [ResumeWireActor::Sender, ResumeWireActor::Receiver] {
+            for message in [
+                intent.clone(),
+                frame(FileResumeMessage::IntentAccepted { id }),
+            ] {
+                let mut retry = FileResumeNegotiation::retry(&accepted_record, &session, attempt);
+                assert!(retry.observe(actor, &message).is_err());
+                let mut initial =
+                    FileResumeNegotiation::initial(&accepted_record, &session, attempt);
+                assert!(initial.observe(actor, &message).is_err());
+            }
+        }
     }
 
     #[test]

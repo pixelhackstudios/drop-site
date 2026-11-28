@@ -170,12 +170,9 @@ pub(crate) async fn run_post_accept_sender(
     };
 
     // P1-01 & P1-07: Re-verify peer trust & cancellation atomically AFTER async free-space I/O.
-    let auth_check = {
-        let reg = shared.transfer_registry.lock().await;
-        reg.check_active_and_trusted(view.local_id, || {
-            shared.trust.is_trusted(&peer_id).unwrap_or(false)
-        })
-    };
+    let auth_check = shared
+        .check_transfer_authorized(view.local_id, peer_id)
+        .await;
     match auth_check {
         Ok(()) => {}
         Err(RegisterError::NotTrusted) => {

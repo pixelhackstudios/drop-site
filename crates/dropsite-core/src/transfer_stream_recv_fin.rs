@@ -61,7 +61,11 @@ pub(crate) async fn run_receiver_finalize(
     )
     .await
     {
-        cleanup_staged_async(shared, recv_root, staged).await;
+        if let Some(error) = cleanup_staged_async(shared, recv_root, staged).await {
+            return TransferState::Failed {
+                reason: format!("{term:?}; staging cleanup failed: {error}"),
+            };
+        }
         return term;
     }
 
@@ -249,12 +253,7 @@ pub(crate) async fn check_auth_or_cancel(
     tid: TransferId,
     timeout: Duration,
 ) -> Option<TransferState> {
-    let auth = {
-        let reg = shared.transfer_registry.lock().await;
-        reg.check_active_and_trusted(local_id, || {
-            shared.trust.is_trusted(&peer_id).unwrap_or(false)
-        })
-    };
+    let auth = shared.check_transfer_authorized(local_id, peer_id).await;
     match auth {
         Ok(()) => None,
         Err(RegisterError::NotTrusted) => {
@@ -291,20 +290,21 @@ pub(crate) async fn record_staging_cleanup_error(
     .await;
 }
 
+/// Clean up a pre-commit stage. A failure is surfaced in `CoreSnapshot` and
+/// returned so the caller does not report a clean terminal state (`P1-17`).
 pub(crate) async fn cleanup_staged_async(
     shared: &Arc<RuntimeShared>,
     root: Arc<ConfinedReceiveRoot>,
     staged: StagedTransfer,
-) {
+) -> Option<String> {
     let key = staged.staging_key.clone();
-    match tokio::task::spawn_blocking(move || staged.cleanup(&root)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => record_staging_cleanup_error(shared, &key, e.to_string()).await,
-        Err(e) => {
-            record_staging_cleanup_error(shared, &key, format!("cleanup worker panicked: {e}"))
-                .await
-        }
-    }
+    let error = match tokio::task::spawn_blocking(move || staged.cleanup(&root)).await {
+        Ok(Ok(())) => return None,
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => format!("cleanup worker panicked: {e}"),
+    };
+    record_staging_cleanup_error(shared, &key, error.clone()).await;
+    Some(error)
 }
 
 pub(crate) async fn cleanup_handle_async(

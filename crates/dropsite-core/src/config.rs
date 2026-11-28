@@ -21,7 +21,10 @@ pub const DEFAULT_FINALIZE_ACK_TIMEOUT: Duration = Duration::from_secs(60);
 /// Compile-time capability gate (`P1-06`, `PROTOCOL.md` §6.1): enabled in Slice 3 now that
 /// end-to-end M1.3 folder transfer runtime is complete.
 pub const FOLDER_TRANSFER_SUPPORTED: bool = true;
-pub const FILE_RESUME_SUPPORTED: bool = cfg!(all(test, target_os = "linux"));
+/// Single-file resume is available only to test builds until M1.4 Slice 1
+/// acceptance: Core unit tests, or integration test binaries that enable the
+/// `unreleased-file-resume` feature through a dev-dependency.
+pub const FILE_RESUME_SUPPORTED: bool = cfg!(any(test, feature = "unreleased-file-resume"));
 
 #[derive(Clone)]
 pub struct CoreConfig {
@@ -48,6 +51,13 @@ pub struct CoreConfig {
     pub stream_io_fault_hooks: StreamIoFaultHooks,
     #[cfg(test)]
     pub(crate) reset_before_resume_ack: bool,
+    #[cfg(test)]
+    pub(crate) trust_observation_interval: Duration,
+    #[cfg(test)]
+    pub(crate) resume_sweep_interval: Duration,
+    /// Seconds added to the wall clock for resume eligibility checks.
+    #[cfg(test)]
+    pub(crate) resume_clock_offset_secs: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl CoreConfig {
@@ -110,6 +120,12 @@ impl Default for CoreConfig {
             stream_io_fault_hooks: StreamIoFaultHooks::default(),
             #[cfg(test)]
             reset_before_resume_ack: false,
+            #[cfg(test)]
+            trust_observation_interval: crate::transfer_trust::TRUST_OBSERVATION_INTERVAL,
+            #[cfg(test)]
+            resume_sweep_interval: crate::resume_lifecycle::RESUME_SWEEP_INTERVAL,
+            #[cfg(test)]
+            resume_clock_offset_secs: Arc::default(),
         }
     }
 }

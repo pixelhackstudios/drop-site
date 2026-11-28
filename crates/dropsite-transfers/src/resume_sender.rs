@@ -21,6 +21,8 @@ use crate::{TransferError, ValidatedFileName};
 
 const RESUME_DIR_NAME: &str = ".dropsite-resume";
 const RESUME_LOCK_NAME: &str = ".resume.lock";
+const RECORD_SUFFIX: &str = ".cbor";
+const TEMP_SUFFIX: &str = ".cbor.tmp";
 const MAX_RECORD_BYTES: usize = 8192;
 const MAX_SOURCE_PATH_BYTES: usize = 4096;
 
@@ -100,44 +102,88 @@ impl SenderResumeStore {
             id.0.iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>();
-        name.push_str(".cbor");
+        name.push_str(RECORD_SUFFIX);
         name
     }
 
-    // Called under the stable profile lock so admission and creation are one
-    // operation across independently opened stores. Abort scanning at the cap.
-    fn check_capacity(&self, peer: dropsite_identity::DeviceId) -> Result<(), TransferError> {
+    /// Under the stable profile lock, delete interrupted temporary records and
+    /// undecodable entries, then remove valid records `keep` rejects. Returns
+    /// the records that remain. A record that cannot be read is ineligible:
+    /// retry requires a complete, validated record.
+    fn reconcile_locked(
+        &self,
+        mut keep: impl FnMut(&SenderResumeRecord) -> bool,
+    ) -> Result<Vec<SenderResumeRecord>, TransferError> {
         let entries = self
             .dir
             .entries()
             .map_err(|e| TransferError::Io(format!("list sender resume records failed: {e}")))?;
-        let mut total = 0;
-        let mut for_peer = 0;
+        let mut names = Vec::new();
         for entry in entries {
             let name = entry
                 .map_err(|e| TransferError::Io(format!("inspect sender resume entry failed: {e}")))?
                 .file_name();
-            if name == RESUME_LOCK_NAME {
-                continue;
+            if name != RESUME_LOCK_NAME {
+                names.push(name);
             }
-            total += 1;
-            if total >= crate::MAX_RESUME_RECORDS_PER_PROFILE {
-                return Err(TransferError::BudgetExceeded(
-                    "sender resume profile limit reached".into(),
-                ));
-            }
-            let name = name
+        }
+        let mut kept = Vec::new();
+        let mut removed = false;
+        for name in names {
+            let record = name
                 .to_str()
-                .ok_or_else(|| TransferError::Io("invalid sender resume entry name".into()))?;
-            let record = self.read_named(name)?;
-            if record.commitment.receiver == peer {
-                for_peer += 1;
-                if for_peer >= crate::MAX_RESUME_RECORDS_PER_PEER {
-                    return Err(TransferError::BudgetExceeded(
-                        "sender resume peer limit reached".into(),
-                    ));
+                .filter(|name| name.ends_with(RECORD_SUFFIX) && !name.ends_with(TEMP_SUFFIX))
+                .and_then(|name| self.read_named(name).ok());
+            match record {
+                Some(record) if keep(&record) => kept.push(record),
+                _ => {
+                    self.remove_entry(&name)?;
+                    removed = true;
                 }
             }
+        }
+        if removed {
+            let _ = sync_dir_handle(&self.dir)?;
+        }
+        Ok(kept)
+    }
+
+    fn remove_entry(&self, name: &std::ffi::OsStr) -> Result<(), TransferError> {
+        match self.dir.remove_file(name) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(TransferError::Io(format!(
+                "remove sender resume entry failed: {err}"
+            ))),
+        }
+    }
+
+    /// Reconcile the store and return every remaining eligible record.
+    pub fn retain(
+        &self,
+        keep: impl FnMut(&SenderResumeRecord) -> bool,
+    ) -> Result<Vec<SenderResumeRecord>, TransferError> {
+        let _lock = self.lock()?;
+        self.reconcile_locked(keep)
+    }
+
+    // Called under the stable profile lock so admission and creation are one
+    // operation across independently opened stores.
+    fn check_capacity(&self, peer: dropsite_identity::DeviceId) -> Result<(), TransferError> {
+        let records = self.reconcile_locked(|_| true)?;
+        if records.len() >= crate::MAX_RESUME_RECORDS_PER_PROFILE {
+            return Err(TransferError::BudgetExceeded(
+                "sender resume profile limit reached".into(),
+            ));
+        }
+        let for_peer = records
+            .iter()
+            .filter(|record| record.commitment.receiver == peer)
+            .count();
+        if for_peer >= crate::MAX_RESUME_RECORDS_PER_PEER {
+            return Err(TransferError::BudgetExceeded(
+                "sender resume peer limit reached".into(),
+            ));
         }
         Ok(())
     }
@@ -157,11 +203,22 @@ impl SenderResumeStore {
             }
         }
         self.check_capacity(record.commitment.receiver)?;
-        let (mut file, _) = open_child_file_create_new_nofollow(&self.dir, &name, None)?;
-        file.write_all(&encoded)
-            .map_err(|e| TransferError::Io(format!("write sender resume record failed: {e}")))?;
-        let _ = sync_file_durable_level(&file)?;
+        // Write a complete record under a temporary name, then publish it by
+        // rename. The final name never holds a partial record.
+        let temp = format!("{name}.tmp");
+        let (mut file, _) = open_child_file_create_new_nofollow(&self.dir, &temp, None)?;
+        let written = file
+            .write_all(&encoded)
+            .map_err(|e| TransferError::Io(format!("write sender resume record failed: {e}")))
+            .and_then(|()| sync_file_durable_level(&file).map(|_| ()));
         drop(file);
+        if let Err(error) = written {
+            let _ = self.dir.remove_file(&temp);
+            return Err(error);
+        }
+        self.dir
+            .rename(&temp, &self.dir, &name)
+            .map_err(|e| TransferError::Io(format!("publish sender resume record failed: {e}")))?;
         let _ = sync_dir_handle(&self.dir)?;
         Ok(())
     }
@@ -198,11 +255,10 @@ impl SenderResumeStore {
         Ok(record)
     }
 
+    /// Durably remove a record. Removing an absent record succeeds.
     pub fn remove(&self, id: FileResumeId) -> Result<(), TransferError> {
         let _lock = self.lock()?;
-        self.dir
-            .remove_file(Self::record_name(id))
-            .map_err(|e| TransferError::Io(format!("remove sender resume record failed: {e}")))?;
+        self.remove_entry(std::ffi::OsStr::new(&Self::record_name(id)))?;
         let _ = sync_dir_handle(&self.dir)?;
         Ok(())
     }

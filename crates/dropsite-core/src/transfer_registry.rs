@@ -168,6 +168,15 @@ impl TransferRegistry {
         true
     }
 
+    /// The trust a registered transfer requires. Resume attempts are bound to the
+    /// generation recorded in both peers' durable commitments.
+    pub(crate) fn trust_requirement(&self, id: u64) -> crate::trust_gate::TrustRequirement {
+        match self.controls.get(&id).and_then(|c| c.resume_generation) {
+            Some(generation) => crate::trust_gate::TrustRequirement::Generation(generation),
+            None => crate::trust_gate::TrustRequirement::Member,
+        }
+    }
+
     pub(crate) fn bind_resume_generation(&mut self, id: u64, generation: TrustGeneration) {
         if let Some(control) = self.controls.get_mut(&id) {
             control.resume_generation = Some(generation);

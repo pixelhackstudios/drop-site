@@ -4,13 +4,12 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use dropsite_core::{
-    CoreCommand, CoreConfig, CoreEvent, DurabilityLevel, TransferKind, TransferState,
-    start_core_with_config,
+    CoreCommand, CoreEvent, DurabilityLevel, TransferKind, TransferState, start_core_with_config,
 };
 
 use crate::args::{
-    escape_for_terminal, flag_val, has_flag, load_or_create_identity, make_transport_cfg,
-    make_trust_store, prompt_folder_transfer_yes_no, prompt_pairing_yes_no, prompt_transfer_yes_no,
+    escape_for_terminal, flag_val, has_flag, load_or_create_identity, make_trust_store,
+    prompt_folder_transfer_yes_no, prompt_pairing_yes_no, prompt_transfer_yes_no,
 };
 
 pub async fn cmd_listen(args: &[String]) -> Result<()> {
@@ -25,11 +24,7 @@ pub async fn cmd_listen(args: &[String]) -> Result<()> {
     let receive_dir = flag_val(args, "--receive-dir").map(PathBuf::from);
     let id = load_or_create_identity(args, &dir)?;
     let trust = make_trust_store(args, &dir)?;
-    let cfg = CoreConfig {
-        transport: make_transport_cfg(args),
-        receive_dir,
-        ..CoreConfig::default()
-    };
+    let cfg = crate::resume_cli::core_config(args, &dir, receive_dir);
     let core = start_core_with_config(id, trust, cfg).await?;
     let snap = core.snapshot();
     println!("DEVICE_ID={}", snap.device_id);
@@ -135,6 +130,15 @@ pub async fn cmd_listen(args: &[String]) -> Result<()> {
                     cmd_id += 1;
                 }
                 Ok(CoreEvent::TransferTerminal { local_id, kind, state, .. }) => {
+                    if let Some(bytes) = core
+                        .snapshot()
+                        .terminal_transfers
+                        .iter()
+                        .find(|record| record.view.local_id == local_id)
+                        .and_then(|record| record.view.resume_payload_bytes)
+                    {
+                        println!("RESUME_PAYLOAD_BYTES local_id={local_id} bytes={bytes}");
+                    }
                     print_transfer_terminal(local_id, kind, &state);
                     let _ = io::stdout().flush();
                 }
@@ -149,7 +153,7 @@ pub async fn cmd_listen(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn print_transfer_terminal(local_id: u64, kind: TransferKind, state: &TransferState) {
+pub(crate) fn print_transfer_terminal(local_id: u64, kind: TransferKind, state: &TransferState) {
     let key = match kind {
         TransferKind::SingleFile => "file",
         TransferKind::Folder => "folder",

@@ -18,5 +18,9 @@ serde_bytes.workspace = true
 thiserror.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_vendor = "apple")'.dependencies]
+# Safe `fcntl(F_FULLFSYNC)` for trust record durability (`INV-FS-03`).
+rustix.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

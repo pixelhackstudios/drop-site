@@ -23,6 +23,7 @@ use crate::transfer_io::{ControlFrameReader, IrohTransferSource, publish_transfe
 use crate::transfer_registry::IncomingDataStream;
 use crate::transfer_state::{TransferDirection, TransferKind, TransferState};
 use crate::transfer_stream_recv_fin::{cleanup_staged_async, run_receiver_finalize};
+use crate::trust_gate::TrustRequirement;
 use crate::wire::{VerifiedPeerSession, write_cbor_frame_with_timeout};
 
 pub(crate) async fn receive_retry(
@@ -42,22 +43,23 @@ pub(crate) async fn receive_retry(
         .get_or_open_receive_root()
         .await?
         .ok_or_else(|| TransferError::Io("receive root unavailable".into()))?;
-    let mut owned = shared.retained_resumes.lock().await;
-    let (key, claim) = owned
-        .iter()
-        .find(|(_, claim)| {
-            let record = &claim.record;
-            record.commitment.id == id
-                && record.commitment.sender == peer
-                && record.commitment.receiver == shared.identity.device_id()
-        })
-        .ok_or_else(|| ProtocolError::Violation("resume record unavailable".into()))?;
-    let record = claim.record.clone();
-    let check_auth = || {
-        crate::resume_recovery::within_expiry(record.accepted_at_unix)
-            && shared.trust.trust_generation(&peer).ok().flatten()
-                == Some(record.peer_trust_generation)
+    let (key, claim) = {
+        let mut owned = shared.retained_resumes.lock().await;
+        let key = owned
+            .iter()
+            .find(|(_, claim)| {
+                let record = &claim.record;
+                record.commitment.id == id
+                    && record.commitment.sender == peer
+                    && record.commitment.receiver == shared.identity.device_id()
+            })
+            .map(|(key, _)| key.clone())
+            .ok_or_else(|| ProtocolError::Violation("resume record unavailable".into()))?;
+        let claim = owned.remove(&key).expect("located retained claim");
+        (key, claim)
     };
+    let record = claim.record.clone();
+    let need = TrustRequirement::Generation(record.peer_trust_generation);
     let (wire_key, mut view) = attempt_view(
         &shared,
         &verified,
@@ -65,23 +67,26 @@ pub(crate) async fn receive_retry(
         &record.commitment,
         TransferDirection::Inbound,
     );
-    let mut cancel = {
+    let eligible = crate::resume_recovery::within_expiry(&shared.config, record.accepted_at_unix);
+    let registered = {
+        let decision = shared.trust_decision(peer, need).await;
         let mut registry = shared.transfer_registry.lock().await;
-        let cancel = registry
+        registry
             .register_inbound_if_trusted(
                 wire_key,
                 TransferKind::SingleFile,
                 view.local_id,
                 None,
-                check_auth,
+                || eligible && decision.trusted(),
             )
-            .map_err(|_| ProtocolError::Violation("resume activation denied".into()))?;
-        registry.bind_resume_generation(view.local_id, record.peer_trust_generation);
-        cancel
+            .inspect(|_| {
+                registry.bind_resume_generation(view.local_id, record.peer_trust_generation)
+            })
     };
-    let key = key.clone();
-    let claim = owned.remove(&key).expect("locked retained claim");
-    drop(owned);
+    let Ok(mut cancel) = registered else {
+        return_retained(&shared, root, key, claim).await;
+        return Err(ProtocolError::Violation("resume activation denied".into()).into());
+    };
     drop(admission);
     let mut ctrl = ControlFrameReader::new(recv, MAX_CONTROL_FRAME_BYTES);
 
@@ -103,24 +108,7 @@ pub(crate) async fn receive_retry(
             if let Ok(Err(failure)) = failure {
                 let (claim, error) = *failure;
                 tracing::debug!(error = %error, "retained resume activation failed");
-                let mut owned = shared.retained_resumes.lock().await;
-                if crate::resume_recovery::can_retain(&owned, &claim) {
-                    owned.insert(key, claim);
-                } else {
-                    drop(owned);
-                    let result = tokio::task::spawn_blocking(move || claim.discard(&root)).await;
-                    let cleanup_error = match result {
-                        Ok(Ok(())) => None,
-                        Ok(Err(error)) => Some(error.to_string()),
-                        Err(error) => Some(error.to_string()),
-                    };
-                    if let Some(error) = cleanup_error {
-                        crate::transfer_stream_recv_fin::record_staging_cleanup_error(
-                            &shared, &key, error,
-                        )
-                        .await;
-                    }
-                }
+                return_retained(&shared, root, key, claim).await;
             }
             finalize_transfer_record(
                 &shared,
@@ -173,7 +161,7 @@ pub(crate) async fn receive_retry(
                 return Err(ProtocolError::Violation("expected resume start".into()).into());
             };
             negotiation.observe(ResumeWireActor::Sender, &start)?;
-            if !check_auth() {
+            if !authorized(&shared, view.local_id, peer, &record).await {
                 return Err(CoreError::LocalNotTrusted(peer));
             }
             publish_transfer_state(&shared, &mut view, TransferState::Streaming).await;
@@ -214,8 +202,10 @@ pub(crate) async fn receive_retry(
     view.resume_payload_bytes = Some(progress.load(Ordering::Relaxed));
     let (staged, proof, checkpoint, reservation) = active.into_parts();
     drop(proof);
+    let authorized =
+        attempt_result.is_ok() && authorized(&shared, view.local_id, peer, &record).await;
     let state = match attempt_result {
-        Ok(mut fsm) if check_auth() => {
+        Ok(mut fsm) if authorized => {
             run_receiver_finalize(
                 &shared,
                 verified.negotiated_version,
@@ -279,5 +269,40 @@ pub(crate) async fn receive_retry(
     };
     drop((reservation, active_permit));
     finalize_transfer_record(&shared, view, state).await;
+    crate::resume_commands::publish_resumable(&shared).await;
     Ok(())
+}
+
+/// The attempt is still registered, uncancelled, within its eligibility period,
+/// and bound to the sender's original trust generation.
+async fn authorized(
+    shared: &RuntimeShared,
+    local_id: u64,
+    peer: dropsite_identity::DeviceId,
+    record: &dropsite_transfers::SingleFileResumeCheckpoint,
+) -> bool {
+    crate::resume_recovery::within_expiry(&shared.config, record.accepted_at_unix)
+        && shared
+            .check_transfer_authorized(local_id, peer)
+            .await
+            .is_ok()
+}
+
+/// Return an unactivated claim to Core ownership with its lock and quota, or
+/// discard it when the retained limits no longer admit it.
+async fn return_retained(
+    shared: &Arc<RuntimeShared>,
+    root: Arc<dropsite_transfers::ConfinedReceiveRoot>,
+    key: String,
+    claim: dropsite_transfers::RetainedResumeClaim,
+) {
+    let mut owned = shared.retained_resumes.lock().await;
+    if crate::resume_recovery::can_retain(&owned, &claim) {
+        owned.insert(key, claim);
+        drop(owned);
+    } else {
+        drop(owned);
+        crate::resume_lifecycle::discard_claim(shared, root, claim).await;
+    }
+    crate::resume_commands::publish_resumable(shared).await;
 }

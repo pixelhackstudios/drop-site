@@ -25,6 +25,7 @@ use crate::state::CoreEvent;
 use crate::transfer_io::{ControlWriteAbort, publish_transfer_state};
 use crate::transfer_registry::{IncomingDataStream, RegisterError};
 use crate::transfer_state::{TransferKind, TransferState, TransferView, WireTransferKey};
+use crate::trust_gate::TrustRequirement;
 use crate::wire::{VerifiedPeerSession, read_framed_prefix_and_canonical_with_timeout};
 
 #[allow(clippy::too_many_arguments)]
@@ -122,12 +123,9 @@ pub(crate) async fn run_post_consent_folder_receiver(
         };
     };
 
-    let auth_check = {
-        let reg = shared.transfer_registry.lock().await;
-        reg.check_active_and_trusted(view.local_id, || {
-            shared.trust.is_trusted(&peer_id).unwrap_or(false)
-        })
-    };
+    let auth_check = shared
+        .check_transfer_authorized(view.local_id, peer_id)
+        .await;
     match auth_check {
         Ok(()) => {}
         Err(RegisterError::NotTrusted) => {
@@ -330,7 +328,10 @@ pub(crate) async fn handle_inbound_folder_data(
     let peer_id = verified.remote_cert.device_id;
     if !shared.config.advertise_folder_transfer
         || !verified.supports_folder_transfer()
-        || !shared.trust.is_trusted(&peer_id).unwrap_or(false)
+        || !shared
+            .trust_decision(peer_id, TrustRequirement::Member)
+            .await
+            .trusted()
     {
         let _ = recv.stop(1);
         return;

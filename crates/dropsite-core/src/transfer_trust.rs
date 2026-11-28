@@ -7,12 +7,16 @@ use tokio::time::{MissedTickBehavior, interval};
 
 use crate::engine::RuntimeShared;
 
-const TRUST_OBSERVATION_INTERVAL: Duration = Duration::from_millis(100);
+pub(crate) const TRUST_OBSERVATION_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Recheck authenticated, registered file attempts, including while their
 /// network streams are idle. Storage I/O runs outside the registry lock.
 pub(crate) async fn observe(shared: Arc<RuntimeShared>, mut shutdown: oneshot::Receiver<()>) {
-    let mut ticks = interval(TRUST_OBSERVATION_INTERVAL);
+    #[cfg(test)]
+    let period = shared.config.trust_observation_interval;
+    #[cfg(not(test))]
+    let period = TRUST_OBSERVATION_INTERVAL;
+    let mut ticks = interval(period);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {

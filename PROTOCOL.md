@@ -222,6 +222,25 @@ same binding in `Start`. The data stream carries Bao proofs and payload for
 only those ranges. An empty range set requires independently verified
 receiver contents.
 
+Either user may select Retry, but only the original sender initiates the
+retry handshake. A receiver that selects Retry opens a fresh authenticated
+session to the original sender and sends `Intent { id, ticket }` as the first
+`Resume` frame on a single-file control stream. The ticket is the receiver's
+own connection ticket, at most 2048 bytes. The sender checks that its durable
+record names the authenticated peer as receiver, is within its eligibility
+period, and matches the receiver's current trust generation. It then replies
+`IntentAccepted { id }` and starts its ordinary retry against the ticket, which
+authenticates the receiver again. An intent authorizes nothing by itself.
+Concurrent intents and local requests for one durable ID coalesce into a single
+sender attempt. `Intent` and `IntentAccepted` are never valid inside an initial
+or retry negotiation.
+
+Both peers bind the transfer to the peer's trust generation when they admit a
+resume-negotiated offer, and record that same generation in their durable
+commitments. Retry admission, activation, streaming, and the final
+publication check require that exact generation. A revoked and re-paired
+device has a different generation and cannot resume the earlier transfer.
+
 The retry uses the existing cancellation, error, and completion frame shapes.
 For a retry, the `TransferComplete.offer_commitment` field contains the retry
 binding. Completion still requires verified contents and durable publication.

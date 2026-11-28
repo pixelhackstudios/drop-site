@@ -27,18 +27,33 @@ pub(crate) async fn handle_command(
             accepted: true,
             message: "shutting down".into(),
         },
+        CoreCommand::RetryTransfer { id_hex, ticket } => {
+            crate::resume_commands::handle_retry(shared, id, id_hex, ticket).await
+        }
+        CoreCommand::DiscardResumable { id_hex } => {
+            crate::resume_commands::handle_discard(shared, id, id_hex).await
+        }
         CoreCommand::RevokeTrust { device_id } => {
-            // P1-01: Hold `transfer_registry` lock across BOTH trust store revocation AND peer
-            // transfer sweep so no concurrent inbound/outbound transfer can register with stale trust.
+            // P1-01: Hold the trust gate exclusively across BOTH trust store revocation AND the
+            // peer transfer sweep. Every registry authorization reads trust under the shared gate,
+            // so no concurrent transfer can register with stale trust. Storage I/O stays off the
+            // async workers and does not hold the transfer registry.
             let (revoke_res, cancelled) = {
-                let mut reg = shared.transfer_registry.lock().await;
-                let res = shared.trust.revoke_device(&device_id);
-                let cancelled = reg.revoke_peer(&device_id);
+                let _exclusive = shared.trust_gate.exclusive().await;
+                let res = shared
+                    .trust_blocking(move |trust| trust.revoke_device(&device_id))
+                    .await;
+                let cancelled = shared
+                    .transfer_registry
+                    .lock()
+                    .await
+                    .revoke_peer(&device_id);
                 (res, cancelled)
             };
+            crate::resume_lifecycle::sweep_once(&shared).await;
             match revoke_res {
                 Ok(removed) => {
-                    if let Ok(list) = shared.trust.list_trusted() {
+                    if let Ok(list) = shared.trust_blocking(|trust| trust.list_trusted()).await {
                         let seq = mutate_snapshot(&shared, |st| st.trusted_devices = list).await;
                         let _ = shared.event_tx.send(CoreEvent::TrustChanged { seq });
                     }
@@ -244,6 +259,7 @@ pub(crate) async fn handle_command(
                 bytes_prepared: 0,
                 bytes_transferred: 0,
                 resume_payload_bytes: None,
+                resume_stream_bytes: None,
                 entries_audited: 0,
                 dirs_synced: 0,
                 state: TransferState::Offered,

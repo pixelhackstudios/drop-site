@@ -51,6 +51,7 @@ pub(crate) fn attempt_view(
         bytes_prepared: 0,
         bytes_transferred: 0,
         resume_payload_bytes: None,
+        resume_stream_bytes: None,
         entries_audited: 0,
         dirs_synced: 0,
         state: TransferState::Preparing,
@@ -111,10 +112,7 @@ pub(crate) async fn remove_terminal_sender_record(
     commitment: Option<&FileResumeCommitment>,
     state: &TransferState,
 ) {
-    if !matches!(
-        state,
-        TransferState::Completed { .. } | TransferState::Cancelled { .. }
-    ) {
+    if !crate::resume_commands::ends_sender_eligibility(state) {
         return;
     }
     let (Some(commitment), Some(profile)) = (commitment, shared.config.resume_state_dir.clone())

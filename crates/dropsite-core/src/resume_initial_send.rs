@@ -26,9 +26,9 @@ pub(crate) async fn persist_commitment(
             reason: "resume profile state directory missing".into(),
         });
     };
-    let generation = match shared.trust.trust_generation(&view.peer_device_id) {
-        Ok(Some(generation)) => generation,
-        _ => {
+    let generation = match shared.bound_generation(view.local_id).await {
+        Some(generation) => generation,
+        None => {
             send_cancel(send, tid, TransferCancelReason::TrustRevoked, setup_timeout).await;
             return Err(TransferState::Cancelled {
                 reason: "resume trust generation unavailable".into(),

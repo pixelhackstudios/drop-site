@@ -24,8 +24,11 @@ pub mod pairing;
 mod pairing_session;
 mod rate_limit;
 mod resume_attempt;
+mod resume_commands;
 mod resume_initial_receive;
 mod resume_initial_send;
+mod resume_intent;
+mod resume_lifecycle;
 mod resume_recovery;
 mod resume_retry_receive;
 mod resume_retry_send;
@@ -42,6 +45,7 @@ mod transfer_stream_recv;
 mod transfer_stream_recv_fin;
 mod transfer_stream_send;
 mod transfer_trust;
+mod trust_gate;
 pub mod wire;
 mod wire_io;
 
@@ -66,7 +70,7 @@ pub use pairing::{
 };
 pub use state::{
     CommandResult, CoreCommand, CoreEvent, CoreSnapshot, PairingState, PendingPairingView,
-    StartupRecoveryItem,
+    ResumableTransferView, StartupRecoveryItem,
 };
 pub use transfer_state::{
     MAX_RETAINED_TERMINAL_TRANSFERS, TerminalTransferRecord, TransferDirection, TransferKind,
@@ -93,5 +97,13 @@ pub enum CoreError {
     NotTrusted(DeviceId),
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod resume_integration_test;
+#[cfg(test)]
+mod resume_lifecycle_test;
+#[cfg(all(test, target_os = "linux"))]
+mod resume_measure_checkpoint_test;
+#[cfg(all(test, target_os = "linux"))]
+mod resume_measure_test;
+#[cfg(test)]
+mod resume_trust_test;

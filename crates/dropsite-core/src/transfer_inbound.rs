@@ -41,7 +41,10 @@ pub(crate) async fn handle_inbound_transfer_control(
     let setup_timeout = shared.config.stream_setup_timeout;
 
     // 1. Pre-decode trust gate (INV-SEC-03): reject untrusted peers BEFORE decoding Offer CBOR!
-    if !shared.trust.is_trusted(&peer_id)? {
+    if !shared
+        .trust_blocking(move |trust| trust.is_trusted(&peer_id))
+        .await?
+    {
         send_protocol_error(
             &mut send,
             None,
@@ -116,6 +119,16 @@ pub(crate) async fn handle_inbound_transfer_control(
                 admission_permit,
             )
             .await;
+        }
+        TransferMessage::Resume(frame)
+            if verified.supports_file_resume()
+                && matches!(
+                    frame.message,
+                    dropsite_protocol::file_resume_wire::FileResumeMessage::Intent { .. }
+                ) =>
+        {
+            drop(admission_permit);
+            return crate::resume_intent::receive_intent(shared, verified, frame, send, recv).await;
         }
         _ => {
             send_protocol_error(
@@ -226,14 +239,21 @@ pub(crate) async fn handle_inbound_transfer_control(
     let (consent_tx, consent_rx) = oneshot::channel();
     // P1-01 & P1-06: Drop registry guard BEFORE matching and awaiting reject network writes.
     let reg_res = {
+        let (decision, generation) = shared
+            .admission_decision(peer_id, verified.supports_file_resume())
+            .await;
         let mut reg = shared.transfer_registry.lock().await;
-        reg.register_inbound_if_trusted(
+        let registered = reg.register_inbound_if_trusted(
             wire_key,
             TransferKind::SingleFile,
             local_id,
             consent_tx,
-            || shared.trust.is_trusted(&peer_id).unwrap_or(false),
-        )
+            || decision.trusted(),
+        );
+        if let (Ok(_), Some(generation)) = (&registered, generation) {
+            reg.bind_resume_generation(local_id, generation);
+        }
+        registered
     };
     let mut cancel_rx = match reg_res {
         Ok(rx) => rx,
@@ -281,6 +301,7 @@ pub(crate) async fn handle_inbound_transfer_control(
         bytes_prepared: 0,
         bytes_transferred: 0,
         resume_payload_bytes: None,
+        resume_stream_bytes: None,
         entries_audited: 0,
         dirs_synced: 0,
         state: TransferState::PendingConsent,

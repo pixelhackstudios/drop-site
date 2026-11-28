@@ -190,6 +190,7 @@ pub(crate) async fn run_receiver_streaming(
             recv_root.clone(),
             staged,
             commitment,
+            view.local_id,
             tid,
             send,
         )

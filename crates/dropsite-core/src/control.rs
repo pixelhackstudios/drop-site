@@ -25,7 +25,10 @@ pub(crate) async fn handle_control_stream(
     let deadline = shared.config.stream_setup_timeout;
     let msg: ControlMessage =
         read_cbor_frame_with_timeout(recv, MAX_CONTROL_FRAME_BYTES, deadline).await?;
-    if !shared.trust.is_trusted(&peer_id)? {
+    if !shared
+        .trust_blocking(move |trust| trust.is_trusted(&peer_id))
+        .await?
+    {
         write_cbor_frame_with_timeout(
             send,
             &ControlMessage::Error(ErrorCode::NotTrusted),
@@ -69,7 +72,10 @@ pub(crate) async fn run_trusted_ping(
     let peer_id = verified.remote_cert.device_id;
 
     // Mutual authorization: verify LOCAL trust of the authenticated remote DeviceId BEFORE issuing trusted ops.
-    if !shared.trust.is_trusted(&peer_id)? {
+    if !shared
+        .trust_blocking(move |trust| trust.is_trusted(&peer_id))
+        .await?
+    {
         conn.close(6, b"local-not-trusted");
         return Err(CoreError::LocalNotTrusted(peer_id));
     }

@@ -12,6 +12,12 @@ use crate::CoreError;
 
 const RETENTION_SECS: u64 = 24 * 60 * 60;
 
+pub(crate) enum StartupClaim {
+    Retained,
+    /// Deleted under lock. A failure stays charged for Core to retry.
+    Discarded(Option<dropsite_transfers::DiscardFailure>),
+}
+
 /// Restore the sole Core owner for a durable receiver record before opening
 /// the listener. Invalid, expired, or excess records are deleted under lock.
 pub(crate) async fn claim_on_startup(
@@ -20,8 +26,9 @@ pub(crate) async fn claim_on_startup(
     budgets: ResourceBudgetManager,
     trust: Arc<dyn TrustStore>,
     local: DeviceId,
+    config: &crate::CoreConfig,
     owned: &mut BTreeMap<String, RetainedResumeClaim>,
-) -> Result<bool, CoreError> {
+) -> Result<StartupClaim, CoreError> {
     let root_for_worker = root.clone();
     let claim = tokio::task::spawn_blocking(move || {
         claim_retained_single_file_resume(&root_for_worker, &key, &budgets)
@@ -44,20 +51,16 @@ pub(crate) async fn claim_on_startup(
         })??;
     let eligible = record.commitment.receiver == local
         && checked_trust == Some(generation)
-        && within_expiry(record.accepted_at_unix)
+        && within_expiry(config, record.accepted_at_unix)
         && can_retain(owned, &claim);
     if eligible {
         owned.insert(record.staging_key.clone(), claim);
-        Ok(true)
+        Ok(StartupClaim::Retained)
     } else {
-        tokio::task::spawn_blocking(move || claim.discard(&root))
+        let failure = crate::resume_lifecycle::discard_blocking(root, claim)
             .await
-            .map_err(|e| {
-                CoreError::Transfer(dropsite_transfers::TransferError::Io(format!(
-                    "resume discard worker failed: {e}"
-                )))
-            })??;
-        Ok(false)
+            .err();
+        Ok(StartupClaim::Discarded(failure))
     }
 }
 
@@ -77,6 +80,7 @@ pub(crate) async fn retain_interrupted(
     let generation = expected.peer_trust_generation;
     let key = expected.staging_key.clone();
     let cleanup_root = root.clone();
+    let config = shared.config.clone();
     let result = tokio::task::spawn_blocking(move || {
         let record =
             dropsite_transfers::load_single_file_resume_checkpoint(&staged.transfer_dir, &budgets);
@@ -87,7 +91,7 @@ pub(crate) async fn retain_interrupted(
             && record.commitment == expected.commitment
             && record.peer_trust_generation == generation
             && record.accepted_at_unix == expected.accepted_at_unix
-            && within_expiry(record.accepted_at_unix)
+            && within_expiry(&config, record.accepted_at_unix)
             && let Ok(dir_permit) = budgets.try_acquire_open_file()
         {
             return Ok(Some(RetainedResumeClaim::retain_live(
@@ -124,35 +128,35 @@ pub(crate) async fn retain_interrupted(
         let mut owned = shared.retained_resumes.lock().await;
         if can_retain(&owned, &claim) {
             owned.insert(key, claim);
+            drop(owned);
+            crate::resume_commands::publish_resumable(shared).await;
             return;
         }
     }
-    match tokio::task::spawn_blocking(move || claim.discard(&root)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => {
-            crate::transfer_stream_recv_fin::record_staging_cleanup_error(
-                shared,
-                &key,
-                err.to_string(),
-            )
-            .await
-        }
-        Err(err) => {
-            crate::transfer_stream_recv_fin::record_staging_cleanup_error(
-                shared,
-                &key,
-                err.to_string(),
-            )
-            .await
-        }
-    }
+    crate::resume_lifecycle::discard_claim(shared, root, claim).await;
 }
 
-pub(crate) fn within_expiry(accepted_at_unix: u64) -> bool {
-    SystemTime::now()
+/// When a record accepted at `accepted_at_unix` stops being eligible.
+pub(crate) fn expires_at(accepted_at_unix: u64) -> u64 {
+    accepted_at_unix.saturating_add(RETENTION_SECS)
+}
+
+/// Whether a record accepted at `accepted_at_unix` is still within the
+/// approved 24-hour eligibility period.
+pub(crate) fn within_expiry(config: &crate::CoreConfig, accepted_at_unix: u64) -> bool {
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
-        .and_then(|now| now.as_secs().checked_sub(accepted_at_unix))
+        .map(|now| now.as_secs());
+    #[cfg(test)]
+    let now = now.map(|now| {
+        now + config
+            .resume_clock_offset_secs
+            .load(std::sync::atomic::Ordering::SeqCst)
+    });
+    #[cfg(not(test))]
+    let _ = config;
+    now.and_then(|now| now.checked_sub(accepted_at_unix))
         .is_some_and(|age| age <= RETENTION_SECS)
 }
 

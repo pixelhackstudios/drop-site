@@ -107,6 +107,9 @@ pub struct TransferView {
     pub bytes_transferred: u64,
     /// Authenticated payload bytes received on this retry, excluding retained bytes.
     pub resume_payload_bytes: Option<u64>,
+    /// Sender retry only: encoded Bao bytes (payload and proofs) written to the
+    /// data stream. Excludes QUIC and TLS framing.
+    pub resume_stream_bytes: Option<u64>,
     /// Source entries audited during post-stream `Folder` tree audit (`P2-4`).
     pub entries_audited: u64,
     /// Directories synced during pre-rename bottom-up `Folder` finalization (`P2-4`).

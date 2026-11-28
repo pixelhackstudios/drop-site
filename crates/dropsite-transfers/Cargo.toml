@@ -30,3 +30,8 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[features]
+# Test builds only: process exit at checkpoint persistence boundaries.
+# `scripts/check_repo.py` rejects it outside dev-dependency feature chains.
+resume-test-hooks = []
