@@ -24,10 +24,23 @@ pub enum IdentityMatchQuality {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryOutcome {
-    RecoveredCompleted { final_name: String },
-    RecoveredIdentityUncertain { final_name: String, reason: String },
-    RecoveredContentUncertain { final_name: String, reason: String },
+    RecoveredCompleted {
+        final_name: String,
+    },
+    RecoveredIdentityUncertain {
+        final_name: String,
+        reason: String,
+    },
+    RecoveredContentUncertain {
+        final_name: String,
+        reason: String,
+    },
+    /// Positively confirmed pre-commit abandonment backed by `finalize.cbor` (`AbortingPreCommit`
+    /// or `Finalizing` with intact staged payload still present prior to atomic rename).
     CleanedAbandonedStaging,
+    /// Cleaned residual staging directory with no `finalize.cbor` journal present (could be a
+    /// pre-journal crash or post-commit cleanup interrupted after journal deletion).
+    CleanedUnjournaledStaging,
     SkippedLiveTransfer,
     NoRecord,
 }
@@ -212,7 +225,7 @@ pub fn recover_post_finalization_crash_with_budgets_and_hooks(
             );
             drop((transfer_dir_permit, lock_permit));
             res?;
-            return Ok(RecoveryOutcome::CleanedAbandonedStaging);
+            return Ok(RecoveryOutcome::CleanedUnjournaledStaging);
         }
         Err(e) => {
             return Err(TransferError::Io(format!(

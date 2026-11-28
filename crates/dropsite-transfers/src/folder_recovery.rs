@@ -4,14 +4,14 @@ use std::io::ErrorKind;
 use cap_std::fs::Dir;
 
 use crate::confinement::ConfinedReceiveRoot;
-use crate::durability::{FinalizationPhase, FolderFinalizationRecord, persist_record_durable};
+use crate::durability::{FinalizationPhase, FolderFinalizationRecord};
 use crate::folder_confinement::STAGED_FOLDER_TREE_NAME;
-use crate::folder_durability::{persist_completed_folder_record, sync_folder_post_rename};
+use crate::folder_durability::{persist_folder_record, sync_folder_post_rename};
 use crate::folder_recovery_manifest::{
     load_and_verify_recovery_manifest, validate_folder_journal_basic,
 };
 use crate::folder_recovery_tree::{TreeVerifyResult, verify_published_tree};
-use crate::platform::{StagedFileEvidence, combine_durability, open_child_dir_nofollow};
+use crate::platform::{StagedFileEvidence, open_child_dir_nofollow};
 use crate::recovery::{IdentityMatchQuality, RecoveryFaultHooks, RecoveryOutcome};
 use crate::{OpenFilePermit, ResourceBudgetManager, TransferError};
 
@@ -68,10 +68,7 @@ pub(crate) fn recover_folder_record(
         Ok(_) => {
             let mut aborting = record.clone();
             aborting.phase = FinalizationPhase::AbortingPreCommit;
-            {
-                let _rec_permit = budgets.try_acquire_open_file()?;
-                let _ = persist_record_durable(&transfer_dir, &aborting)?;
-            }
+            persist_folder_record(&transfer_dir, &mut aborting, budgets, Default::default())?;
             if hooks.simulate_crash_after_phase_persist {
                 return Err(TransferError::Io(
                     "simulated crash after persisting AbortingPreCommit".into(),
@@ -120,10 +117,7 @@ pub(crate) fn recover_folder_record(
                 final_name: record.attempted_name.clone(),
                 reason: reason.clone(),
             };
-            {
-                let _rec_permit = budgets.try_acquire_open_file()?;
-                let _ = persist_record_durable(&transfer_dir, &updated)?;
-            }
+            persist_folder_record(&transfer_dir, &mut updated, budgets, Default::default())?;
             if hooks.simulate_crash_after_phase_persist {
                 return Err(TransferError::Io(
                     "simulated second crash after persisting PublishedContentUncertain".into(),
@@ -136,8 +130,7 @@ pub(crate) fn recover_folder_record(
             })
         }
         TreeVerifyResult::Verified => {
-            let post_dur = sync_folder_post_rename(root, &transfer_dir, budgets)?;
-            let final_dur = combine_durability(record.pre_rename_durability, post_dur);
+            sync_folder_post_rename(root, &transfer_dir, budgets)?;
             let mut updated = record.clone();
             let outcome = match quality {
                 IdentityMatchQuality::Strong => {
@@ -160,13 +153,7 @@ pub(crate) fn recover_folder_record(
                     }
                 }
             };
-            let _ = persist_completed_folder_record(
-                &transfer_dir,
-                &mut updated,
-                final_dur,
-                budgets,
-                None,
-            )?;
+            persist_folder_record(&transfer_dir, &mut updated, budgets, Default::default())?;
             if hooks.simulate_crash_after_phase_persist {
                 return Err(TransferError::Io(
                     "simulated second crash after persisting recovery phase".into(),

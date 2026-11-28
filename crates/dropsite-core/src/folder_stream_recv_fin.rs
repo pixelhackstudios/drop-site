@@ -47,9 +47,19 @@ pub(crate) async fn recover_after_finalize_failure_async(
     .await;
     match rec_res {
         // Only positive journaled abandonment confirms pre-commit; a missing record (`NoRecord`)
-        // cannot rule out concurrent post-commit cleanup and must preserve uncertainty.
+        // or journal-less residual staging directory (`CleanedUnjournaledStaging`, e.g. post-commit
+        // cleanup interrupted after deleting `finalize.cbor`) cannot rule out publication and must
+        // preserve uncertainty.
         Ok(Ok(RecoveryOutcome::CleanedAbandonedStaging)) => {
             FinalizeFailureRecovery::ConfirmedPreCommit
+        }
+        Ok(Ok(RecoveryOutcome::CleanedUnjournaledStaging)) => {
+            FinalizeFailureRecovery::PreserveAsUncertain {
+                final_name: desired_name,
+                reason: format!(
+                    "{err_desc}; journal-less staging cleaned during post-failure recovery (commit boundary unknown)"
+                ),
+            }
         }
         Ok(Ok(RecoveryOutcome::NoRecord)) => FinalizeFailureRecovery::PreserveAsUncertain {
             final_name: desired_name,
@@ -384,19 +394,44 @@ mod tests {
         .unwrap();
         let root = Arc::new(ConfinedReceiveRoot::open(recv_dir.path()).unwrap());
         let shared = core.shared_for_test();
-        let outcome = recover_after_finalize_failure_async(
-            &shared,
-            root,
-            "0123456789abcdef0123456789abcdef".into(),
-            "missing_folder".into(),
-            "simulated worker panic".into(),
-        )
-        .await;
-        assert!(matches!(
-            outcome,
-            FinalizeFailureRecovery::PreserveAsUncertain { ref final_name, ref reason }
-                if final_name == "missing_folder" && reason.contains("commit boundary unknown")
-        ));
+        let key = "0123456789abcdef0123456789abcdef";
+        for residual_staging in [false, true] {
+            if residual_staging {
+                let budgets = &shared.budgets;
+                let staged = root
+                    .create_staged_folder_transfer(
+                        key,
+                        budgets.try_acquire_open_file().unwrap(),
+                        budgets.try_acquire_open_file().unwrap(),
+                        budgets.try_acquire_open_file().unwrap(),
+                    )
+                    .unwrap();
+                drop(staged);
+            }
+            let outcome = recover_after_finalize_failure_async(
+                &shared,
+                root.clone(),
+                key.into(),
+                "missing_folder".into(),
+                "simulated worker panic".into(),
+            )
+            .await;
+            assert!(
+                matches!(
+                    outcome,
+                    FinalizeFailureRecovery::PreserveAsUncertain { ref final_name, ref reason }
+                        if final_name == "missing_folder" && reason.contains("commit boundary unknown")
+                ),
+                "expected commit uncertainty with residual_staging={residual_staging}"
+            );
+            assert!(
+                !recv_dir
+                    .path()
+                    .join(dropsite_transfers::STAGING_DIR_NAME)
+                    .join(key)
+                    .exists()
+            );
+        }
         core.shutdown().await;
     }
 }

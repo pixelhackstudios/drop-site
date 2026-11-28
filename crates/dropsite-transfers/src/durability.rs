@@ -96,7 +96,11 @@ pub struct FinalizeFaultHooks {
     #[doc(hidden)]
     pub force_durability_override: Option<DurabilityLevel>,
     #[doc(hidden)]
-    pub simulate_journal_sync_durability: Option<DurabilityLevel>,
+    pub simulate_journal_file_sync_durability: Option<DurabilityLevel>,
+    #[doc(hidden)]
+    pub simulate_journal_dir_sync_durability: Option<DurabilityLevel>,
+    #[doc(hidden)]
+    pub simulate_crash_after_completed_journal_replace: bool,
 }
 
 /// Incrementally hash an open file from offset 0 using a caller-owned scratch buffer.
