@@ -22,8 +22,10 @@ mod folder_stream_send;
 pub mod folder_wire;
 pub mod pairing;
 mod pairing_session;
+mod publication_guard;
 mod rate_limit;
 mod resume_attempt;
+mod resume_capacity;
 mod resume_commands;
 mod resume_initial_receive;
 mod resume_initial_send;
@@ -68,6 +70,7 @@ pub use pairing::{
     InboundSlotAction, PAIRING_TIMEOUT, PairingOutcome, PairingRateLimiter, PairingSlotKind,
     should_yield_simultaneous_pairing,
 };
+pub use resume_commands::DISCARD_CLEANUP_PENDING;
 pub use state::{
     CommandResult, CoreCommand, CoreEvent, CoreSnapshot, PairingState, PendingPairingView,
     ResumableTransferView, StartupRecoveryItem,
@@ -98,6 +101,12 @@ pub enum CoreError {
 }
 
 #[cfg(test)]
+mod resume_checkpoint_policy_test;
+#[cfg(test)]
+mod resume_discard_test;
+#[cfg(test)]
+mod resume_fallback_test;
+#[cfg(test)]
 mod resume_integration_test;
 #[cfg(test)]
 mod resume_lifecycle_test;
@@ -105,5 +114,11 @@ mod resume_lifecycle_test;
 mod resume_measure_checkpoint_test;
 #[cfg(all(test, target_os = "linux"))]
 mod resume_measure_test;
+#[cfg(all(test, target_os = "linux"))]
+mod resume_offline_lan_test;
+#[cfg(test)]
+mod resume_ownership_test;
+#[cfg(test)]
+mod resume_publication_test;
 #[cfg(test)]
 mod resume_trust_test;

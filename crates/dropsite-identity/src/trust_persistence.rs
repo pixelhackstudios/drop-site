@@ -186,8 +186,8 @@ fn replace_record_contents(
     let mut encoded = Vec::new();
     ciborium::into_writer(record, &mut encoded)
         .map_err(|err| storage("encode trust record", err))?;
-    let mut file =
-        File::create(temp).map_err(|err| storage("create temporary trust record", err))?;
+    let mut file = crate::trust_sync::create_record(temp)
+        .map_err(|err| storage("create temporary trust record", err))?;
     file.write_all(&encoded)
         .map_err(|err| storage("write temporary trust record", err))?;
     crate::trust_sync::sync_file(&file)

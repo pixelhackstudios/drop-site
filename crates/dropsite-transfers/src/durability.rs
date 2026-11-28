@@ -160,6 +160,39 @@ pub fn finalize_transfer_durable_with_hooks(
     cancel_flag: &AtomicBool,
     hooks: FinalizeFaultHooks,
 ) -> Result<FinalizeOutcome, TransferError> {
+    finalize_transfer_durable_guarded(
+        root,
+        staged,
+        desired_name,
+        total_bytes,
+        expected_bao_root,
+        cancel_flag,
+        hooks,
+        &|rename| {
+            rename();
+            true
+        },
+    )
+}
+
+/// Decides, at the instant of publication, whether the atomic rename may run.
+/// It must call `rename` exactly once and return `true`, or not call it and
+/// return `false`. Core holds the authorization it checks across the call.
+pub type CommitGuard<'a> = &'a dyn Fn(&mut dyn FnMut()) -> bool;
+
+/// `finalize_transfer_durable_with_hooks`, with the atomic rename run inside
+/// `commit_guard`. A refusal is handled as a cancellation before commit.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_transfer_durable_guarded(
+    root: &ConfinedReceiveRoot,
+    staged: StagedTransfer,
+    desired_name: &str,
+    total_bytes: u64,
+    expected_bao_root: [u8; 32],
+    cancel_flag: &AtomicBool,
+    hooks: FinalizeFaultHooks,
+    commit_guard: CommitGuard<'_>,
+) -> Result<FinalizeOutcome, TransferError> {
     let StagedTransfer {
         staging_key,
         transfer_dir,
@@ -199,7 +232,16 @@ pub fn finalize_transfer_durable_with_hooks(
             }
         }
 
-        if cancel_flag.load(Ordering::SeqCst) {
+        let mut renamed = None;
+        let authorized = !cancel_flag.load(Ordering::SeqCst)
+            && commit_guard(&mut || {
+                renamed = Some(root.finalize_candidate_atomic(
+                    &transfer_dir,
+                    &cand,
+                    staged_evidence.identity,
+                ));
+            });
+        if !authorized {
             record.phase = FinalizationPhase::AbortingPreCommit;
             let _ = persist_record_durable(&transfer_dir, &record)?;
             root.cleanup_owned_staging_with_hooks(
@@ -213,7 +255,10 @@ pub fn finalize_transfer_durable_with_hooks(
             return Ok(FinalizeOutcome::CancelledBeforeCommit);
         }
 
-        match root.finalize_candidate_atomic(&transfer_dir, &cand, staged_evidence.identity) {
+        let renamed = renamed.ok_or_else(|| {
+            TransferError::PreCommitFailure("commit guard authorized without renaming".into())
+        })?;
+        match renamed {
             Ok(RenameOutcome::AlreadyExists) => {
                 attempt += 1;
                 if attempt > MAX_COLLISION_SUFFIXES {

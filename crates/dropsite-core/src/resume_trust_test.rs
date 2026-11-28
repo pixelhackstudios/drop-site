@@ -109,6 +109,14 @@ impl TrustStore for SlowTrust {
     fn list_trusted(&self) -> Result<Vec<TrustedDeviceRecord>, IdentityError> {
         self.inner.list_trusted()
     }
+    fn commit_if_trusted(
+        &self,
+        device_id: &DeviceId,
+        required: Option<TrustGeneration>,
+        commit: &mut dyn FnMut(),
+    ) -> Result<bool, IdentityError> {
+        self.inner.commit_if_trusted(device_id, required, commit)
+    }
 }
 
 #[derive(Debug, Default)]

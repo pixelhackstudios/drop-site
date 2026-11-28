@@ -68,7 +68,9 @@ pub(crate) async fn recover_after_finalize_failure_async(
             ),
         },
         Ok(Ok(
-            RecoveryOutcome::RetainedSingleFileResume | RecoveryOutcome::DiscardedIneligibleResume,
+            RecoveryOutcome::RetainedSingleFileResume
+            | RecoveryOutcome::DiscardedIneligibleResume
+            | RecoveryOutcome::PreservedForeignResume,
         )) => FinalizeFailureRecovery::PreserveAsUncertain {
             final_name: desired_name,
             reason: format!(

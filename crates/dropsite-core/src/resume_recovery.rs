@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use dropsite_identity::{DeviceId, TrustStore};
 use dropsite_transfers::{
     ConfinedReceiveRoot, ResourceBudgetManager, RetainedResumeClaim,
-    claim_retained_single_file_resume,
+    claim_retained_single_file_resume, retained_resume_receiver,
 };
 
 use crate::CoreError;
@@ -14,12 +14,17 @@ const RETENTION_SECS: u64 = 24 * 60 * 60;
 
 pub(crate) enum StartupClaim {
     Retained,
+    /// Owned by another local identity sharing the receive directory. Left
+    /// untouched: no lock is kept, nothing is charged, nothing is deleted.
+    Foreign,
     /// Deleted under lock. A failure stays charged for Core to retry.
     Discarded(Option<dropsite_transfers::DiscardFailure>),
 }
 
 /// Restore the sole Core owner for a durable receiver record before opening
-/// the listener. Invalid, expired, or excess records are deleted under lock.
+/// the listener. Records naming another receiver are never claimed or deleted
+/// (P1-16). This identity's invalid, expired, or excess records are deleted
+/// under lock.
 pub(crate) async fn claim_on_startup(
     root: Arc<ConfinedReceiveRoot>,
     key: String,
@@ -31,7 +36,12 @@ pub(crate) async fn claim_on_startup(
 ) -> Result<StartupClaim, CoreError> {
     let root_for_worker = root.clone();
     let claim = tokio::task::spawn_blocking(move || {
-        claim_retained_single_file_resume(&root_for_worker, &key, &budgets)
+        // Identify the owner before taking the liveness lock, so a profile
+        // starting beside a foreign stage never blocks its owner's claim.
+        if retained_resume_receiver(&root_for_worker, &key, &budgets)? != local {
+            return Ok(None);
+        }
+        claim_retained_single_file_resume(&root_for_worker, &key, &budgets).map(Some)
     })
     .await
     .map_err(|e| {
@@ -39,6 +49,13 @@ pub(crate) async fn claim_on_startup(
             "resume claim worker failed: {e}"
         )))
     })??;
+    let Some(claim) = claim else {
+        return Ok(StartupClaim::Foreign);
+    };
+    if claim.record.commitment.receiver != local {
+        // Ownership is fixed for a stage's lifetime; release without deleting.
+        return Ok(StartupClaim::Foreign);
+    }
     let record = &claim.record;
     let peer = record.commitment.sender;
     let generation = record.peer_trust_generation;
@@ -49,18 +66,21 @@ pub(crate) async fn claim_on_startup(
                 "resume trust worker failed: {e}"
             )))
         })??;
-    let eligible = record.commitment.receiver == local
-        && checked_trust == Some(generation)
+    let eligible = checked_trust == Some(generation)
         && within_expiry(config, record.accepted_at_unix)
         && can_retain(owned, &claim);
     if eligible {
         owned.insert(record.staging_key.clone(), claim);
         Ok(StartupClaim::Retained)
     } else {
-        let failure = crate::resume_lifecycle::discard_blocking(root, claim)
-            .await
-            .err();
-        Ok(StartupClaim::Discarded(failure))
+        use crate::resume_lifecycle::DiscardResult;
+        match crate::resume_lifecycle::discard_blocking(root, claim).await {
+            DiscardResult::Done => Ok(StartupClaim::Discarded(None)),
+            DiscardResult::Failed(failure) => Ok(StartupClaim::Discarded(Some(failure))),
+            DiscardResult::WorkerLost(message) => Err(CoreError::Transfer(
+                dropsite_transfers::TransferError::Io(message),
+            )),
+        }
     }
 }
 
@@ -133,7 +153,8 @@ pub(crate) async fn retain_interrupted(
             return;
         }
     }
-    crate::resume_lifecycle::discard_claim(shared, root, claim).await;
+    // Failures are kept and surfaced by `discard_claim`.
+    let _ = crate::resume_lifecycle::discard_claim(shared, root, claim).await;
 }
 
 /// When a record accepted at `accepted_at_unix` stops being eligible.

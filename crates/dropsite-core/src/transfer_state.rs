@@ -110,6 +110,13 @@ pub struct TransferView {
     /// Sender retry only: encoded Bao bytes (payload and proofs) written to the
     /// data stream. Excludes QUIC and TLS framing.
     pub resume_stream_bytes: Option<u64>,
+    /// Durable resume ID (hex) when this transfer is a retry attempt of a
+    /// retained single-file transfer. Correlates the attempt with
+    /// `CoreSnapshot::resumable_transfers` and `CoreCommand::RetryTransfer`.
+    pub resume_id_hex: Option<String>,
+    /// Why a transfer between resume-capable peers proceeds without resume:
+    /// a peer's retention limit was reached before any commitment (D4).
+    pub resume_fallback: Option<String>,
     /// Source entries audited during post-stream `Folder` tree audit (`P2-4`).
     pub entries_audited: u64,
     /// Directories synced during pre-rename bottom-up `Folder` finalization (`P2-4`).

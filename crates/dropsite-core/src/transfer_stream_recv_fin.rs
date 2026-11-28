@@ -9,7 +9,7 @@ use dropsite_protocol::{
 };
 use dropsite_transfers::{
     ConfinedReceiveRoot, FinalizeOutcome, StagedCleanupHandle, StagedTransfer, TransferError,
-    finalize_transfer_durable_with_hooks,
+    finalize_transfer_durable_guarded,
 };
 use dropsite_transport::IrohSendStream;
 use tokio::sync::watch;
@@ -72,11 +72,15 @@ pub(crate) async fn run_receiver_finalize(
     let desired_name = view.file_name.clone();
     let total_bytes = view.total_bytes;
     let hooks = shared.config.finalize_fault_hooks;
+    let guard =
+        crate::publication_guard::PublicationGuard::new(shared, view.local_id, view.peer_device_id)
+            .await;
+    let denied = guard.denied.clone();
     let mut fin_task = tokio::task::spawn_blocking({
         let rr = recv_root.clone();
         let cf = cancel_flag.clone();
         move || {
-            finalize_transfer_durable_with_hooks(
+            finalize_transfer_durable_guarded(
                 &rr,
                 staged,
                 &desired_name,
@@ -84,6 +88,7 @@ pub(crate) async fn run_receiver_finalize(
                 bao_root,
                 &cf,
                 hooks,
+                &|rename| guard.commit(rename),
             )
         }
     });
@@ -165,6 +170,13 @@ pub(crate) async fn run_receiver_finalize(
         Ok(Ok(FinalizeOutcome::CancelledBeforeCommit)) => {
             if let Some(st) = remote_abort {
                 return st;
+            }
+            if denied.load(Ordering::SeqCst) {
+                send_transfer_cancel(send, tid, TransferCancelReason::TrustRevoked, setup_timeout)
+                    .await;
+                return TransferState::Cancelled {
+                    reason: "TrustRevoked".into(),
+                };
             }
             let reason = cancel_rx
                 .borrow()

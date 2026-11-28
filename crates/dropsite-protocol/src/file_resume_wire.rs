@@ -33,6 +33,14 @@ pub enum FileResumeMessage {
     Commit(FileResumeCommitment),
     /// Sent after the receiver has persisted the independently checked commitment.
     Committed { id: FileResumeId },
+    /// Sent by the sender in place of `Commit` when it cannot retain another
+    /// resumable transfer. No durable state exists; both peers continue the
+    /// ordinary single-file exchange (owner decision D4).
+    Decline,
+    /// Sent by the receiver in place of `Committed` when it cannot retain
+    /// another resumable transfer. It persisted nothing; the sender removes
+    /// its record and both peers continue the ordinary exchange.
+    Declined { id: FileResumeId },
     /// The original sender initiates retry on a fresh authenticated attempt.
     Retry {
         id: FileResumeId,
@@ -121,6 +129,8 @@ pub enum ResumeWirePhase {
     AwaitCommit,
     AwaitCommitted,
     Committed,
+    /// Resume was declined before any bilateral commitment; ordinary transfer.
+    Declined,
     AwaitRetry,
     AwaitMissing,
     AwaitStart,
@@ -211,6 +221,10 @@ impl<'a> FileResumeNegotiation<'a> {
             }
             (Phase::AwaitCommitted, Receiver, Msg::Committed { id }) if id_matches(id) => {
                 Phase::Committed
+            }
+            (Phase::AwaitCommit, Sender, Msg::Decline) => Phase::Declined,
+            (Phase::AwaitCommitted, Receiver, Msg::Declined { id }) if id_matches(id) => {
+                Phase::Declined
             }
             (Phase::AwaitRetry, Sender, Msg::Retry { id, attempt })
                 if attempt_matches(id, attempt) =>

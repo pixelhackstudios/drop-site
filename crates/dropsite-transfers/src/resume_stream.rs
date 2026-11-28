@@ -20,6 +20,10 @@ use crate::{
 use dropsite_protocol::file_resume::{MissingFileRange, validate_file_resume_ranges};
 
 const CHECKPOINT_BATCH_BYTES: usize = 4 * 1024 * 1024;
+/// Owner decision D3: checkpoint at 4 MiB or when the oldest authenticated
+/// unpersisted leaf is this old, whichever comes first. Evaluated as each
+/// leaf is authenticated; a stalled stream checkpoints on its next leaf.
+pub const CHECKPOINT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_PENDING_PARENTS: usize = 4096;
 pub const RESUME_RECEIVE_BUFFER_BYTES: usize =
     CHECKPOINT_BATCH_BYTES + DEFAULT_SLAB_BYTES + MAX_PENDING_PARENTS * 64;
@@ -29,6 +33,8 @@ struct PendingBatch {
     parents: Vec<(u64, [u8; 64])>,
     payload_bytes: usize,
     high_water: u64,
+    /// When the first authenticated leaf of this batch was buffered.
+    first_leaf_at: Option<std::time::Instant>,
 }
 
 impl PendingBatch {
@@ -38,7 +44,17 @@ impl PendingBatch {
             parents: Vec::new(),
             payload_bytes: 0,
             high_water: previous_high_water,
+            first_leaf_at: None,
         }
+    }
+
+    /// Only a batch holding authenticated payload is ever persisted, so a
+    /// checkpoint is never empty and always advances the durable prefix.
+    fn due(&self) -> bool {
+        self.payload_bytes >= CHECKPOINT_BATCH_BYTES
+            || self
+                .first_leaf_at
+                .is_some_and(|first| first.elapsed() >= CHECKPOINT_MAX_AGE)
     }
 
     fn is_empty(&self) -> bool {
@@ -135,7 +151,10 @@ pub async fn stream_recv_resume_verified<S: TransferDataSource>(
                         pending.payload_bytes += leaf.data.len();
                         payload_received.fetch_add(leaf.data.len() as u64, Ordering::Relaxed);
                         pending.leaves.push((leaf.offset, leaf.data));
-                        if pending.payload_bytes >= CHECKPOINT_BATCH_BYTES {
+                        pending
+                            .first_leaf_at
+                            .get_or_insert_with(std::time::Instant::now);
+                        if pending.due() {
                             flush_batch(
                                 staged,
                                 proof,

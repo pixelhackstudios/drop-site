@@ -58,6 +58,20 @@ pub struct CoreConfig {
     /// Seconds added to the wall clock for resume eligibility checks.
     #[cfg(test)]
     pub(crate) resume_clock_offset_secs: Arc<std::sync::atomic::AtomicU64>,
+    /// Runs at the publication boundary, after every earlier authorization
+    /// and cancellation check and immediately before the locked trust check.
+    #[cfg(test)]
+    pub(crate) before_publication: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Make the receiver's resume retention limit appear reached.
+    #[cfg(test)]
+    pub(crate) receiver_resume_capacity_exhausted: bool,
+    /// Delay retry activation after the attempt is registered.
+    #[cfg(test)]
+    pub(crate) retry_activation_delay: Duration,
+    /// Reset the control stream after the sender record is persisted and
+    /// before `Commit` is written.
+    #[cfg(test)]
+    pub(crate) reset_before_resume_commit: bool,
 }
 
 impl CoreConfig {
@@ -126,6 +140,14 @@ impl Default for CoreConfig {
             resume_sweep_interval: crate::resume_lifecycle::RESUME_SWEEP_INTERVAL,
             #[cfg(test)]
             resume_clock_offset_secs: Arc::default(),
+            #[cfg(test)]
+            before_publication: None,
+            #[cfg(test)]
+            receiver_resume_capacity_exhausted: false,
+            #[cfg(test)]
+            retry_activation_delay: Duration::ZERO,
+            #[cfg(test)]
+            reset_before_resume_commit: false,
         }
     }
 }

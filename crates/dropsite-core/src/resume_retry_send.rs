@@ -155,11 +155,15 @@ pub(crate) async fn send_retry(
                 timeout,
             )
             .await?;
-            let TransferMessage::Resume(request) = ctrl.next_frame_with_timeout(timeout).await?
-            else {
-                return Err(
-                    ProtocolError::Violation("expected resume range request".into()).into(),
-                );
+            // A receiver that cancels before answering ends eligibility.
+            let request = match ctrl.next_frame_with_timeout(timeout).await? {
+                TransferMessage::Resume(request) => request,
+                other => {
+                    return Err(crate::resume_attempt::streaming_control_error(
+                        Ok(other),
+                        attempt,
+                    ));
+                }
             };
             negotiation.observe(ResumeWireActor::Receiver, &request)?;
             let FileResumeMessage::Missing {

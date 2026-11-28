@@ -20,8 +20,60 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
+/// The receiver's half of the initial resume negotiation: read `Commit` or
+/// `Decline`, then reserve retention or decline before any durable state
+/// exists (D4). Returns the commitment to persist and the retention slot.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn read_commitment(
+pub(crate) async fn negotiate(
+    shared: &Arc<RuntimeShared>,
+    view: &mut TransferView,
+    bao_root: [u8; 32],
+    wire_key: WireTransferKey,
+    fsm: &mut ReceiverTransferFsm,
+    send: &mut IrohSendStream,
+    ctrl_rx: &mut ControlFrameReader,
+    cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
+) -> Result<
+    (
+        Option<FileResumeCommitment>,
+        Option<crate::resume_capacity::ReceiveSlot>,
+    ),
+    TransferState,
+> {
+    let Some(commitment) = read_commitment(
+        shared, view, bao_root, wire_key, fsm, send, ctrl_rx, cancel_rx,
+    )
+    .await?
+    else {
+        view.resume_fallback = Some("sender resume capacity reached".into());
+        return Ok((None, None));
+    };
+    if let Some(slot) =
+        crate::resume_capacity::try_reserve(shared, view.local_id, view.peer_device_id).await
+    {
+        return Ok((Some(commitment), Some(slot)));
+    }
+    let declined = TransferMessage::Resume(FileResumeFrame {
+        version: FILE_RESUME_VERSION,
+        message: FileResumeMessage::Declined { id: commitment.id },
+    });
+    let setup_timeout = shared.config.stream_setup_timeout;
+    if let Err(abort) = write_control_cancellable(send, &declined, setup_timeout, cancel_rx).await {
+        return Err(match abort {
+            ControlWriteAbort::Cancelled(r) => TransferState::Cancelled {
+                reason: format!("{r:?}"),
+            },
+            ControlWriteAbort::Error(e) => TransferState::Failed {
+                reason: format!("send resume decline failed: {e}"),
+            },
+        });
+    }
+    view.resume_fallback = Some("receiver resume capacity reached".into());
+    Ok((None, None))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_commitment(
     shared: &Arc<RuntimeShared>,
     view: &TransferView,
     bao_root: [u8; 32],
@@ -30,7 +82,7 @@ pub(crate) async fn read_commitment(
     send: &mut IrohSendStream,
     ctrl_rx: &mut ControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
-) -> Result<FileResumeCommitment, TransferState> {
+) -> Result<Option<FileResumeCommitment>, TransferState> {
     let tid: TransferId = wire_key.transfer_id;
     let setup_timeout = shared.config.stream_setup_timeout;
     let idle_timeout = shared.config.transfer_idle_timeout;
@@ -48,6 +100,11 @@ pub(crate) async fn read_commitment(
             version: FILE_RESUME_VERSION,
             message: FileResumeMessage::Commit(commitment),
         })) => commitment,
+        // The sender persisted nothing; continue without resume (D4).
+        Ok(TransferMessage::Resume(FileResumeFrame {
+            version: FILE_RESUME_VERSION,
+            message: FileResumeMessage::Decline,
+        })) => return Ok(None),
         Ok(other) => {
             return Err(handle_terminal_or_bad_recv_msg(
                 fsm,
@@ -109,7 +166,7 @@ pub(crate) async fn read_commitment(
             reason: "invalid resume commitment".into(),
         });
     }
-    Ok(commitment)
+    Ok(Some(commitment))
 }
 
 #[allow(clippy::too_many_arguments)]

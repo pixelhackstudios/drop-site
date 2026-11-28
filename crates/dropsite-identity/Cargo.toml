@@ -22,5 +22,10 @@ zeroize.workspace = true
 # Safe `fcntl(F_FULLFSYNC)` for trust record durability (`INV-FS-03`).
 rustix.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# `FILE_FLAG_WRITE_THROUGH` constant only, passed through the safe
+# `OpenOptionsExt::custom_flags` (`INV-FS-03`, owner decision D2).
+windows-sys.workspace = true
+
 [dev-dependencies]
 tempfile.workspace = true

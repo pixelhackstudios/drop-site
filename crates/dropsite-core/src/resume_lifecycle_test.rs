@@ -237,6 +237,12 @@ async fn failed_discard_stays_charged_until_a_retry_succeeds() {
         )
         .await;
     assert!(discarded.accepted, "{discarded:?}");
+    assert!(
+        discarded
+            .message
+            .starts_with(crate::DISCARD_CLEANUP_PENDING),
+        "{discarded:?}"
+    );
     let shared = receiver.shared_for_test();
     // A concurrent sweep may briefly hold the failure while retrying it.
     for _ in 0..200 {
@@ -342,6 +348,123 @@ async fn receiver_cancel_ends_sender_eligibility() {
     assert_eq!(roles(&sender).await, Vec::<TransferDirection>::new());
     assert_eq!(roles(&receiver).await, Vec::<TransferDirection>::new());
     assert_eq!(receiver.budget_snapshot().reserved_staging_bytes, 0);
+    sender.shutdown().await;
+    receiver.shutdown().await;
+}
+
+/// A user cancels a retry while the receiver is still activating the retained
+/// stage. The explicit cancel ends eligibility: the attempt is cancelled, the
+/// stage and its reservation are released, and nothing is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_cancel_during_retry_activation_ends_eligibility() {
+    let interrupted = interrupt(false).await;
+    let mut receiver_config = crate::resume_integration_test::config(interrupted.bob.path());
+    receiver_config.retry_activation_delay = std::time::Duration::from_millis(500);
+    let trust = FileTrustStore::open(interrupted.bob.path().join("trust.cbor")).unwrap();
+    let (sender, receiver) = interrupted
+        .restart_with(std::sync::Arc::new(trust), receiver_config)
+        .await;
+    let ticket = receiver.snapshot().connection_ticket;
+    let id = interrupted.record.commitment.id;
+    let retry = tokio::spawn({
+        let sender_shared = sender.shared_for_test();
+        async move {
+            let ticket = dropsite_transport::ConnectionTicket::decode_string(&ticket).unwrap();
+            crate::resume_retry_send::send_retry(sender_shared, ticket, id).await
+        }
+    });
+    let shared = receiver.shared_for_test();
+    let local_id = until("registered activation", || {
+        let registry = shared.transfer_registry.try_lock().ok()?;
+        registry
+            .single_file_trust_targets()
+            .first()
+            .map(|(local_id, ..)| *local_id)
+    })
+    .await;
+    assert_eq!(
+        receiver.retained_resume_count().await,
+        0,
+        "claim is activating"
+    );
+    let cancelled = receiver
+        .send(9, CoreCommand::CancelTransfer { local_id })
+        .await;
+    assert!(cancelled.accepted, "{cancelled:?}");
+    let state = retry.await.unwrap();
+    assert!(
+        !matches!(state, Ok(TransferState::Completed { .. })),
+        "{state:?}"
+    );
+    let terminal = until("receiver terminal", || {
+        receiver.snapshot().terminal_transfers.back().cloned()
+    })
+    .await;
+    assert_eq!(
+        terminal.view.state,
+        TransferState::Cancelled {
+            reason: "UserCancelled".into()
+        }
+    );
+    until("receiver released", || {
+        (receiver.budget_snapshot().reserved_staging_bytes == 0).then_some(())
+    })
+    .await;
+    assert_eq!(receiver.retained_resume_count().await, 0);
+    assert!(!stage(&interrupted).exists());
+    assert!(!interrupted.bob.path().join("receive/payload.bin").exists());
+    crate::resume_commands::publish_resumable(&sender.shared_for_test()).await;
+    assert!(
+        sender.snapshot().resumable_transfers.is_empty(),
+        "the sender must learn that eligibility ended: {:?}",
+        sender.snapshot().resumable_transfers
+    );
+    sender.shutdown().await;
+    receiver.shutdown().await;
+}
+
+/// Two sender Cores sharing one profile and identity, as two CLI processes
+/// would, each with its own process-local retry guard, retry the same durable
+/// ID at once. The receiver's exclusive stage claim admits one attempt; the
+/// file is published exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_retries_from_independent_sender_cores_publish_once() {
+    use dropsite_identity::SecretStore;
+    let interrupted = interrupt(false).await;
+    let (sender, receiver) = interrupted.restart().await;
+    let second = crate::start_core_with_config(
+        interrupted.alice_keys.load_identity().unwrap().unwrap(),
+        std::sync::Arc::new(
+            FileTrustStore::open(interrupted.alice.path().join("trust.cbor")).unwrap(),
+        ),
+        crate::resume_integration_test::config(interrupted.alice.path()),
+    )
+    .await
+    .unwrap();
+    let ticket = receiver.snapshot().connection_ticket;
+    let id = interrupted.record.commitment.id;
+    let (first, other) = tokio::join!(
+        sender.retry_file(&ticket, id),
+        second.retry_file(&ticket, id)
+    );
+    let completed = [&first, &other]
+        .iter()
+        .filter(|state| matches!(state, Ok(TransferState::Completed { .. })))
+        .count();
+    assert_eq!(completed, 1, "first: {first:?}; other: {other:?}");
+    let receive = interrupted.bob.path().join("receive");
+    let published = std::fs::read_dir(&receive)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+        .count();
+    assert_eq!(published, 1);
+    assert_eq!(
+        std::fs::read(receive.join("payload.bin")).unwrap(),
+        interrupted.payload
+    );
+    assert_eq!(receiver.retained_resume_count().await, 0);
+    second.shutdown().await;
     sender.shutdown().await;
     receiver.shutdown().await;
 }

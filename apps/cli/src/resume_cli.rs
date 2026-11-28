@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use dropsite_core::{
-    CoreCommand, CoreConfig, CoreEvent, CoreHandle, TransferDirection, start_core_with_config,
+    CoreCommand, CoreConfig, CoreEvent, CoreHandle, DISCARD_CLEANUP_PENDING,
+    TerminalTransferRecord, TransferDirection, start_core_with_config,
 };
 
 use crate::args::{
@@ -81,9 +82,15 @@ pub async fn cmd_discard(args: &[String]) -> Result<()> {
         .await;
     core.shutdown().await;
     if !result.accepted {
-        bail!("discard rejected: {}", result.message);
+        bail!("discard not completed: {}", result.message);
     }
-    println!("DISCARDED={id_hex}");
+    // Eligibility is durably invalidated in both cases; remnants of a pending
+    // cleanup stay charged and are removed by the next recovery.
+    if result.message.starts_with(DISCARD_CLEANUP_PENDING) {
+        println!("DISCARDED={id_hex} CLEANUP_PENDING=1");
+    } else {
+        println!("DISCARDED={id_hex}");
+    }
     Ok(())
 }
 
@@ -102,6 +109,7 @@ pub async fn cmd_retry(args: &[String]) -> Result<()> {
         .get(&id_hex)
         .map(|view| view.role);
     let mut events = core.subscribe();
+    let after_seq = core.snapshot().latest_terminal_seq;
     let result = core
         .send(
             1,
@@ -120,16 +128,19 @@ pub async fn cmd_retry(args: &[String]) -> Result<()> {
         role.map_or("unknown", role_label)
     );
     io::stdout().flush()?;
+    // Accept only the terminal state of an attempt for this durable ID. Other
+    // transfers may end meanwhile; the newest terminal record is not ours.
     let terminal = tokio::time::timeout(Duration::from_secs(max_secs), async {
         loop {
             match events.recv().await {
-                Ok(CoreEvent::TransferTerminal {
-                    local_id,
-                    kind,
-                    state,
-                    ..
-                }) => {
-                    return Ok((local_id, kind, state));
+                Ok(CoreEvent::TransferTerminal { .. })
+                | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let snapshot = core.snapshot();
+                    if let Some(record) =
+                        retry_terminal(snapshot.terminal_transfers.iter(), after_seq, &id_hex)
+                    {
+                        return Ok(record.view.clone());
+                    }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => bail!("core closed"),
                 _ => {}
@@ -138,14 +149,10 @@ pub async fn cmd_retry(args: &[String]) -> Result<()> {
     })
     .await
     .context("retry timed out");
-    let resume_payload = core
-        .snapshot()
-        .terminal_transfers
-        .back()
-        .and_then(|record| record.view.resume_payload_bytes);
     core.shutdown().await;
-    let (local_id, kind, state) = terminal??;
-    if let Some(bytes) = resume_payload {
+    let view = terminal??;
+    let (local_id, kind, state) = (view.local_id, view.kind, view.state);
+    if let Some(bytes) = view.resume_payload_bytes {
         println!("RETRY_PAYLOAD_BYTES={bytes}");
     }
     crate::transfer_cli::print_transfer_terminal(local_id, kind, &state);
@@ -153,5 +160,76 @@ pub async fn cmd_retry(args: &[String]) -> Result<()> {
     match state {
         dropsite_core::TransferState::Completed { .. } => Ok(()),
         other => bail!("retry ended: {other:?}"),
+    }
+}
+
+/// The first attempt for `id_hex` to end after terminal sequence `after_seq`.
+fn retry_terminal<'a>(
+    mut records: impl Iterator<Item = &'a TerminalTransferRecord>,
+    after_seq: u64,
+    id_hex: &str,
+) -> Option<&'a TerminalTransferRecord> {
+    records.find(|record| {
+        record.terminal_seq > after_seq && record.view.resume_id_hex.as_deref() == Some(id_hex)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dropsite_core::{LocalIdentity, TransferKind, TransferState, TransferView};
+
+    fn record(local_id: u64, resume_id_hex: Option<&str>, repaired: u64) -> TerminalTransferRecord {
+        TerminalTransferRecord {
+            terminal_seq: local_id,
+            view: TransferView {
+                local_id,
+                transfer_id_hex: String::new(),
+                kind: TransferKind::SingleFile,
+                direction: TransferDirection::Inbound,
+                peer_device_id: LocalIdentity::generate("peer").unwrap().device_id(),
+                peer_label: "peer".into(),
+                file_name: "file".into(),
+                total_bytes: 0,
+                file_count: None,
+                dir_count: None,
+                manifest_bytes: None,
+                manifest_bytes_transferred: 0,
+                dirs_staged: 0,
+                prep_entry_index: None,
+                bytes_prepared: 0,
+                bytes_transferred: 0,
+                resume_payload_bytes: Some(repaired),
+                resume_stream_bytes: None,
+                resume_id_hex: resume_id_hex.map(Into::into),
+                resume_fallback: None,
+                entries_audited: 0,
+                dirs_synced: 0,
+                state: TransferState::Cancelled {
+                    reason: String::new(),
+                },
+                bao_root_hex: None,
+                durability: None,
+            },
+        }
+    }
+
+    /// An unrelated transfer ending first, or ending after the retry and so
+    /// becoming the newest terminal record, must not be reported (P2-01).
+    #[test]
+    fn retry_completion_is_correlated_with_the_requested_resume_id() {
+        let records = [
+            record(6, Some("aa"), 1),
+            record(7, None, 0),
+            record(8, Some("aa"), 12),
+            record(9, Some("bb"), 99),
+            record(10, None, 0),
+        ];
+        // Seq 6 is an earlier attempt for the same ID, before this command.
+        let ours = retry_terminal(records.iter(), 6, "aa").unwrap();
+        assert_eq!(ours.view.local_id, 8);
+        assert_eq!(ours.view.resume_payload_bytes, Some(12));
+        assert!(retry_terminal(records.iter(), 8, "aa").is_none());
+        assert!(retry_terminal(records.iter(), 6, "cc").is_none());
     }
 }

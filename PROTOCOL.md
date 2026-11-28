@@ -211,6 +211,23 @@ against the authenticated transcript and creates the locked receiver record
 before returning `Committed`. The existing `TransferStart` starts the initial
 stream. Both records bind local authorization to the peer's trust generation.
 
+Either peer may decline resume before the bilateral commitment exists when
+its resume retention limit (8 per profile, 2 per peer, counting dormant and
+live resumable transfers) is reached. A sender that cannot persist its record
+sends `Decline` in place of `Commit`. A receiver that cannot admit the
+commitment persists nothing and replies `Declined { id }` in place of
+`Committed`; the sender then removes its record before `TransferStart`. Both
+peers continue the ordinary single-file exchange and report the fallback.
+`Decline` and `Declined` are invalid after `Committed` and in a retry, so a
+committed transfer or an explicit retry is never downgraded, and no retained
+transfer is evicted to make room. General budget and storage failures still
+reject the transfer.
+
+The receiver checkpoints authenticated progress when 4 MiB is pending or when
+the oldest unpersisted authenticated leaf is two seconds old, whichever comes
+first. A checkpoint always contains authenticated payload; the age is
+evaluated as leaves arrive.
+
 On a fresh authenticated session the original sender opens a control stream
 with `Retry` as its first message. The receiver looks up the durable ID and
 checks the original participants, trust generation, expiry, and ownership

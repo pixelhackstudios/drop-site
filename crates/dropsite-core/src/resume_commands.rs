@@ -11,6 +11,7 @@ use dropsite_transfers::{SenderResumeStore, TransferError};
 use dropsite_transport::ConnectionTicket;
 
 use crate::engine::{RuntimeShared, mutate_snapshot};
+use crate::resume_lifecycle::DiscardOutcome;
 use crate::resume_recovery::expires_at;
 use crate::state::{CommandResult, ResumableTransferView};
 use crate::transfer_state::{TransferDirection, TransferState};
@@ -166,12 +167,34 @@ pub(crate) async fn handle_discard(
     let outcome = discard(&shared, id).await;
     publish_resumable(&shared).await;
     match outcome {
-        Ok(()) => result(command_id, true, "discarded"),
+        Ok(DiscardOutcome::Completed) => result(command_id, true, "discarded"),
+        Ok(DiscardOutcome::CleanupPending(error)) => result(
+            command_id,
+            true,
+            format!("{DISCARD_CLEANUP_PENDING}: {error}"),
+        ),
+        Ok(DiscardOutcome::InvalidationFailed(error)) => result(
+            command_id,
+            false,
+            format!("discard failed: eligibility record not invalidated; Core will retry: {error}"),
+        ),
+        Ok(DiscardOutcome::Uncertain(error)) => result(
+            command_id,
+            false,
+            format!("discard outcome uncertain: {error}"),
+        ),
         Err(error) => result(command_id, false, error.to_string()),
     }
 }
 
-async fn discard(shared: &Arc<RuntimeShared>, id: FileResumeId) -> Result<(), CoreError> {
+/// Prefix of an accepted discard whose eligibility is durably invalidated
+/// but whose remaining bytes are still being removed.
+pub const DISCARD_CLEANUP_PENDING: &str = "discarded; cleanup pending";
+
+async fn discard(
+    shared: &Arc<RuntimeShared>,
+    id: FileResumeId,
+) -> Result<DiscardOutcome, CoreError> {
     let claim = {
         let mut owned = shared.retained_resumes.lock().await;
         let key = owned
@@ -185,8 +208,7 @@ async fn discard(shared: &Arc<RuntimeShared>, id: FileResumeId) -> Result<(), Co
             .get_or_open_receive_root()
             .await?
             .ok_or_else(|| TransferError::Io("receive root unavailable".into()))?;
-        crate::resume_lifecycle::discard_claim(shared, root, claim).await;
-        return Ok(());
+        return Ok(crate::resume_lifecycle::discard_claim(shared, root, claim).await);
     }
     let Some(profile) = shared.config.resume_state_dir.clone() else {
         return Err(TransferError::Io("no retained transfer with that ID".into()).into());
@@ -205,8 +227,10 @@ async fn discard(shared: &Arc<RuntimeShared>, id: FileResumeId) -> Result<(), Co
         }
     })
     .await
-    .map_err(|error| TransferError::Io(format!("discard worker failed: {error}")))??;
-    Ok(())
+    .map_err(|error| {
+        TransferError::Io(format!("discard outcome uncertain: worker failed: {error}"))
+    })??;
+    Ok(DiscardOutcome::Completed)
 }
 
 /// Whether a terminal sender state ends eligibility of its durable record.

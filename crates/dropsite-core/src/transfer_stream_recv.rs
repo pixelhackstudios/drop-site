@@ -96,17 +96,17 @@ pub(crate) async fn run_receiver_streaming(
         }
     };
 
-    let resume_commitment = if resume_enabled {
-        match crate::resume_initial_receive::read_commitment(
+    let (resume_commitment, _resume_slot) = if resume_enabled {
+        match crate::resume_initial_receive::negotiate(
             shared, view, bao_root, wire_key, fsm, send, ctrl_rx, cancel_rx,
         )
         .await
         {
-            Ok(commitment) => Some(commitment),
+            Ok(negotiated) => negotiated,
             Err(state) => return state,
         }
     } else {
-        None
+        (None, None)
     };
 
     if let Some(term) = check_auth_or_cancel(

@@ -117,6 +117,7 @@ async fn run_send_flow(
     .context("transfer timed out")??;
 
     eprintln!();
+    print_resume_fallback(core, local_id);
     match final_state {
         TransferState::Completed {
             final_name,
@@ -163,5 +164,19 @@ fn transfer_phase_label(state: &TransferState) -> &'static str {
         TransferState::Rejected { .. } => "Rejected",
         TransferState::Cancelled { .. } => "Cancelled",
         TransferState::Failed { .. } => "Failed",
+    }
+}
+
+/// Report that resume-capable peers transferred without resume because a
+/// retention limit was reached (D4).
+pub(crate) fn print_resume_fallback(core: &dropsite_core::CoreHandle, local_id: u64) {
+    if let Some(reason) = core
+        .snapshot()
+        .terminal_transfers
+        .iter()
+        .find(|record| record.view.local_id == local_id)
+        .and_then(|record| record.view.resume_fallback.clone())
+    {
+        println!("RESUME_FALLBACK local_id={local_id} reason={reason}");
     }
 }

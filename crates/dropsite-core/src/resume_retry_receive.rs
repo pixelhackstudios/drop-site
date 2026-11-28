@@ -18,7 +18,7 @@ use dropsite_transport::{IrohRecvStream, IrohSendStream};
 use crate::CoreError;
 use crate::engine::RuntimeShared;
 use crate::resume_attempt::{attempt_view, frame};
-use crate::transfer_inbound_active::finalize_transfer_record;
+use crate::transfer_inbound_active::{finalize_transfer_record, send_transfer_cancel};
 use crate::transfer_io::{ControlFrameReader, IrohTransferSource, publish_transfer_state};
 use crate::transfer_registry::IncomingDataStream;
 use crate::transfer_state::{TransferDirection, TransferKind, TransferState};
@@ -91,7 +91,11 @@ pub(crate) async fn receive_retry(
     let mut ctrl = ControlFrameReader::new(recv, MAX_CONTROL_FRAME_BYTES);
 
     let budgets = shared.budgets.clone();
+    #[cfg(test)]
+    let activation_delay = shared.config.retry_activation_delay;
     let prep = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        std::thread::sleep(activation_delay);
         claim.into_active(&budgets).map(|claim| {
             let missing = verify_single_file_resume_checkpoint(
                 &claim.staged.transfer_dir,
@@ -258,9 +262,13 @@ pub(crate) async fn receive_retry(
                 Ok(_)
                 | Err(
                     CoreError::LocalNotTrusted(_) | CoreError::Transfer(TransferError::Cancelled),
-                ) => TransferState::Cancelled {
-                    reason: format!("{reason:?}"),
-                },
+                ) => {
+                    // The cancel ends eligibility on both peers; tell the sender.
+                    send_transfer_cancel(&mut send, attempt, reason, timeout).await;
+                    TransferState::Cancelled {
+                        reason: format!("{reason:?}"),
+                    }
+                }
                 Err(error) => TransferState::Failed {
                     reason: error.to_string(),
                 },
@@ -302,7 +310,8 @@ async fn return_retained(
         drop(owned);
     } else {
         drop(owned);
-        crate::resume_lifecycle::discard_claim(shared, root, claim).await;
+        // Failures are kept and surfaced by `discard_claim`.
+        let _ = crate::resume_lifecycle::discard_claim(shared, root, claim).await;
     }
     crate::resume_commands::publish_resumable(shared).await;
 }

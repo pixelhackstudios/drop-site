@@ -233,3 +233,68 @@ fn failed_journal_write_denies_trust_for_other_instances_in_the_process() {
     std::fs::remove_dir(obstruction).unwrap();
     assert!(reopened.revoke_device(&peer.device_id).unwrap());
 }
+
+/// `commit_if_trusted` holds the profile lock across `commit`, so a revocation
+/// through another store instance (another process) is ordered after it, and
+/// the obsolete grant authorizes nothing afterwards (P1-14).
+#[test]
+fn commit_if_trusted_is_ordered_with_revocation_and_repairing_by_other_instances() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("trust.cbor");
+    let record = trusted_record("peer");
+    let id = record.device_id;
+    let ours = Arc::new(FileTrustStore::open(&path).unwrap());
+    let other_process = FileTrustStore::open(&path).unwrap();
+    ours.trust_device(record.clone()).unwrap();
+    let granted = ours.trust_generation(&id).unwrap().unwrap();
+
+    let committed = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn({
+        let ours = ours.clone();
+        let committed = committed.clone();
+        move || {
+            ours.commit_if_trusted(&id, Some(granted), &mut || {
+                entered_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                committed.store(true, Ordering::SeqCst);
+            })
+            .unwrap()
+        }
+    });
+    entered_rx.recv().unwrap();
+    assert!(other_process.revoke_device(&id).unwrap());
+    assert!(
+        committed.load(Ordering::SeqCst),
+        "revocation completed while a commit it would have denied was running"
+    );
+    assert!(worker.join().unwrap());
+
+    let mut ran = false;
+    assert!(
+        !ours
+            .commit_if_trusted(&id, None, &mut || ran = true)
+            .unwrap()
+    );
+    assert!(
+        !ours
+            .commit_if_trusted(&id, Some(granted), &mut || ran = true)
+            .unwrap()
+    );
+    other_process.trust_device(record).unwrap();
+    assert!(
+        !ours
+            .commit_if_trusted(&id, Some(granted), &mut || ran = true)
+            .unwrap(),
+        "a re-paired device must not satisfy the obsolete generation"
+    );
+    assert!(!ran);
+    assert!(
+        ours.commit_if_trusted(&id, None, &mut || ran = true)
+            .unwrap()
+    );
+    assert!(ran);
+}

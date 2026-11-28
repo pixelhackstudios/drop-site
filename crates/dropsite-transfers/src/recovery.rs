@@ -49,6 +49,9 @@ pub enum RecoveryOutcome {
     RetainedSingleFileResume,
     /// Core discarded an expired, revoked, duplicate, or over-budget record.
     DiscardedIneligibleResume,
+    /// The record belongs to another local identity sharing this receive
+    /// directory. Core leaves it untouched and uncharged.
+    PreservedForeignResume,
     SkippedLiveTransfer,
     NoRecord,
 }

@@ -13,30 +13,69 @@ use dropsite_transfers::{ConfinedReceiveRoot, DiscardFailure, RetainedResumeClai
 use crate::engine::RuntimeShared;
 use crate::transfer_stream_recv_fin::record_staging_cleanup_error;
 
+/// What a discard actually achieved (P1-15). Only `Completed` and
+/// `CleanupPending` mean the stage can no longer be offered for retry.
+#[derive(Debug)]
+pub(crate) enum DiscardOutcome {
+    /// Eligibility invalidated and every byte removed.
+    Completed,
+    /// Eligibility durably invalidated; remnants stay charged for retry.
+    CleanupPending(String),
+    /// The eligibility record could not be invalidated. The claim keeps its
+    /// lock and reservation in Core's retry queue.
+    InvalidationFailed(String),
+    /// The worker ended without reporting. Whether the record was
+    /// invalidated is unknown.
+    Uncertain(String),
+}
+
+pub(crate) enum DiscardResult {
+    Done,
+    Failed(DiscardFailure),
+    /// The worker panicked and dropped the claim with its permits.
+    WorkerLost(String),
+}
+
 /// Discard on the blocking pool. Returns the failure for the caller to keep.
 pub(crate) async fn discard_blocking(
     root: Arc<ConfinedReceiveRoot>,
     claim: RetainedResumeClaim,
-) -> Result<(), DiscardFailure> {
+) -> DiscardResult {
     let key = claim.record.staging_key.clone();
     match tokio::task::spawn_blocking(move || claim.discard(&root)).await {
-        Ok(result) => result,
-        // The worker owned the claim; a panic dropped it with its permits.
+        Ok(Ok(())) => DiscardResult::Done,
+        Ok(Err(failure)) => DiscardResult::Failed(failure),
         Err(error) => {
             tracing::warn!(staging_key = %key, error = %error, "resume discard worker failed");
-            Ok(())
+            DiscardResult::WorkerLost(format!("resume discard worker failed: {error}"))
         }
     }
 }
 
-/// Discard a claim and keep any unfinished part charged to Core.
+/// Discard a claim, keep any unfinished part charged to Core, and report
+/// what was actually achieved.
 pub(crate) async fn discard_claim(
     shared: &Arc<RuntimeShared>,
     root: Arc<ConfinedReceiveRoot>,
     claim: RetainedResumeClaim,
-) {
-    if let Err(failure) = discard_blocking(root, claim).await {
-        keep_failure(shared, failure).await;
+) -> DiscardOutcome {
+    let key = claim.record.staging_key.clone();
+    match discard_blocking(root, claim).await {
+        DiscardResult::Done => DiscardOutcome::Completed,
+        DiscardResult::Failed(failure) => {
+            let message = failure.to_string();
+            let outcome = if failure.record_remains() {
+                DiscardOutcome::InvalidationFailed(message)
+            } else {
+                DiscardOutcome::CleanupPending(message)
+            };
+            keep_failure(shared, failure).await;
+            outcome
+        }
+        DiscardResult::WorkerLost(message) => {
+            record_staging_cleanup_error(shared, &key, message.clone()).await;
+            DiscardOutcome::Uncertain(message)
+        }
     }
 }
 
@@ -65,7 +104,17 @@ pub(crate) async fn retry_failed_discards(shared: &Arc<RuntimeShared>) {
     .await;
     match remaining {
         Ok(remaining) => shared.failed_discards.lock().await.extend(remaining),
-        Err(error) => tracing::warn!(error = %error, "resume discard retry worker failed"),
+        // The panicked worker dropped the pending failures with their
+        // reservations. Surface it rather than report a clean state.
+        Err(error) => {
+            tracing::warn!(error = %error, "resume discard retry worker failed");
+            record_staging_cleanup_error(
+                shared,
+                "resume-discard-retry",
+                format!("resume discard retry worker failed: {error}"),
+            )
+            .await;
+        }
     }
 }
 
@@ -163,7 +212,8 @@ async fn discard_ineligible_claims(shared: &Arc<RuntimeShared>) {
         return;
     };
     for claim in claims {
-        discard_claim(shared, root.clone(), claim).await;
+        // Failures are kept and surfaced by `discard_claim`; the sweep retries.
+        let _ = discard_claim(shared, root.clone(), claim).await;
     }
 }
 

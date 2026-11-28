@@ -172,7 +172,7 @@ impl SenderResumeStore {
     fn check_capacity(&self, peer: dropsite_identity::DeviceId) -> Result<(), TransferError> {
         let records = self.reconcile_locked(|_| true)?;
         if records.len() >= crate::MAX_RESUME_RECORDS_PER_PROFILE {
-            return Err(TransferError::BudgetExceeded(
+            return Err(TransferError::ResumeCapacityExhausted(
                 "sender resume profile limit reached".into(),
             ));
         }
@@ -181,7 +181,7 @@ impl SenderResumeStore {
             .filter(|record| record.commitment.receiver == peer)
             .count();
         if for_peer >= crate::MAX_RESUME_RECORDS_PER_PEER {
-            return Err(TransferError::BudgetExceeded(
+            return Err(TransferError::ResumeCapacityExhausted(
                 "sender resume peer limit reached".into(),
             ));
         }

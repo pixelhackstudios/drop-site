@@ -139,6 +139,7 @@ pub async fn cmd_listen(args: &[String]) -> Result<()> {
                     {
                         println!("RESUME_PAYLOAD_BYTES local_id={local_id} bytes={bytes}");
                     }
+                    crate::send_cli::print_resume_fallback(&core, local_id);
                     print_transfer_terminal(local_id, kind, &state);
                     let _ = io::stdout().flush();
                 }

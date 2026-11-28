@@ -3,9 +3,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use dropsite_protocol::file_resume_wire::{
-    FILE_RESUME_VERSION, FileResumeFrame, FileResumeMessage,
-};
 use dropsite_protocol::{
     ErrorCode, MAX_TRANSFER_DATA_HEADER_BYTES, MIN_PREPARE_PROGRESS_STEP_BYTES,
     PROTOCOL_VERSION_V1, STREAM_KIND_TRANSFER_DATA, SenderTransferFsm, TransferCancelReason,
@@ -156,7 +153,7 @@ pub(crate) async fn run_sender_streaming(
         }
     };
 
-    let resume_commitment = if resume_enabled {
+    let mut resume_commitment = if resume_enabled {
         match crate::resume_initial_send::persist_commitment(
             shared,
             source_path,
@@ -167,7 +164,7 @@ pub(crate) async fn run_sender_streaming(
         )
         .await
         {
-            Ok(commitment) => Some(commitment),
+            Ok(commitment) => commitment,
             Err(state) => return state,
         }
     } else {
@@ -204,49 +201,26 @@ pub(crate) async fn run_sender_streaming(
         };
     }
 
-    if let Some(commitment) = &resume_commitment {
-        let commit = TransferMessage::Resume(FileResumeFrame {
-            version: FILE_RESUME_VERSION,
-            message: FileResumeMessage::Commit(commitment.clone()),
-        });
-        if let Err(abort) = write_control_cancellable(send, &commit, setup_timeout, cancel_rx).await
-        {
-            return match abort {
-                ControlWriteAbort::Cancelled(reason) => TransferState::Cancelled {
-                    reason: format!("{reason:?}"),
-                },
-                ControlWriteAbort::Error(error) => TransferState::Failed {
-                    reason: format!("send resume commitment failed: {error}"),
-                },
-            };
-        }
-        match ctrl_rx.next_frame_with_timeout(idle_timeout).await {
-            Ok(TransferMessage::Resume(FileResumeFrame {
-                version: FILE_RESUME_VERSION,
-                message: FileResumeMessage::Committed { id },
-            })) if id == commitment.id => {}
-            Ok(other) => {
-                return handle_unexpected_or_terminal_sender_msg(
-                    fsm,
-                    &other,
-                    send,
-                    tid,
-                    setup_timeout,
-                    "AwaitingResumeCommitted",
-                )
-                .await;
-            }
-            Err(error) => {
-                return classify_control_read_error(
-                    error,
-                    send,
-                    tid,
-                    setup_timeout,
-                    "AwaitingResumeCommitted",
-                )
-                .await;
-            }
-        }
+    if resume_enabled
+        && let Err(state) = crate::resume_initial_send::exchange_commitment(
+            shared,
+            &mut resume_commitment,
+            view,
+            fsm,
+            send,
+            ctrl_rx,
+            cancel_rx,
+            tid,
+        )
+        .await
+    {
+        return state;
+    }
+    if view.resume_fallback.is_some() {
+        mutate_snapshot(shared, |st| {
+            st.active_transfers.insert(view.local_id, view.clone());
+        })
+        .await;
     }
 
     // Phase 2: Await TransferStart from receiver using preserved ControlFrameReader.

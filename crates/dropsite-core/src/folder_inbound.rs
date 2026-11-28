@@ -242,6 +242,8 @@ pub(crate) async fn handle_inbound_folder_control(
         bytes_transferred: 0,
         resume_payload_bytes: None,
         resume_stream_bytes: None,
+        resume_id_hex: None,
+        resume_fallback: None,
         entries_audited: 0,
         dirs_synced: 0,
         state: TransferState::PendingConsent,

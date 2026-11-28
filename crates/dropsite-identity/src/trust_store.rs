@@ -37,6 +37,27 @@ pub trait TrustStore: Send + Sync {
         Ok(None)
     }
 
+    /// Run `commit` only if `device_id` is trusted (`required: None`) or
+    /// trusted under exactly `required`, and return whether it ran. A store
+    /// that other processes can modify must hold its lock across `commit`, so
+    /// that `commit` is ordered entirely before or after any trust change.
+    /// This default is only ordered against changes made through `self`.
+    fn commit_if_trusted(
+        &self,
+        device_id: &DeviceId,
+        required: Option<TrustGeneration>,
+        commit: &mut dyn FnMut(),
+    ) -> Result<bool, IdentityError> {
+        let trusted = match required {
+            None => self.is_trusted(device_id)?,
+            Some(generation) => self.trust_generation(device_id)? == Some(generation),
+        };
+        if trusted {
+            commit();
+        }
+        Ok(trusted)
+    }
+
     fn trust_device(&self, record: TrustedDeviceRecord) -> Result<(), IdentityError>;
     fn revoke_device(&self, device_id: &DeviceId) -> Result<bool, IdentityError>;
     fn list_trusted(&self) -> Result<Vec<TrustedDeviceRecord>, IdentityError>;
@@ -267,6 +288,35 @@ impl TrustStore for FileTrustStore {
 
     fn list_trusted(&self) -> Result<Vec<TrustedDeviceRecord>, IdentityError> {
         self.read(|entries| entries.devices.values().cloned().collect())
+    }
+
+    /// `commit` runs under the profile lock (or the ephemeral read lock), the
+    /// same lock every trust mutation in any process takes. This is the
+    /// authorization linearization point for publication (P1-14).
+    fn commit_if_trusted(
+        &self,
+        device_id: &DeviceId,
+        required: Option<TrustGeneration>,
+        commit: &mut dyn FnMut(),
+    ) -> Result<bool, IdentityError> {
+        let disk = self.disk.as_ref();
+        self.read(|entries| {
+            let trusted = match required {
+                None => entries.devices.contains_key(device_id),
+                // As in `trust_generation`, only a persistent store authorizes resume.
+                Some(generation) => {
+                    disk.is_some() && entries.generations.get(device_id) == Some(&generation)
+                }
+            };
+            if trusted && required.is_some() {
+                disk.expect("persistent store checked above")
+                    .sync_directory()?;
+            }
+            if trusted {
+                commit();
+            }
+            Ok(trusted)
+        })?
     }
 }
 

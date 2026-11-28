@@ -41,6 +41,8 @@ pub(crate) struct RuntimeShared {
     pub failed_discards: Mutex<Vec<dropsite_transfers::DiscardFailure>>,
     /// Sender resume IDs with an attempt in flight; duplicate requests coalesce.
     pub sender_retries: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>,
+    /// Live resumable receives counted against retention limits (D4).
+    pub resume_receive_slots: std::sync::Mutex<Vec<(u64, dropsite_identity::DeviceId)>>,
     pub next_transfer_local_id: AtomicU64,
     pub state_lock: Mutex<CoreSnapshot>,
 }
@@ -227,6 +229,9 @@ pub async fn start_core_with_config(
                     .await
                     {
                         Ok(crate::resume_recovery::StartupClaim::Retained) => {}
+                        Ok(crate::resume_recovery::StartupClaim::Foreign) => {
+                            outcome = RecoveryOutcome::PreservedForeignResume;
+                        }
                         Ok(crate::resume_recovery::StartupClaim::Discarded(failure)) => {
                             outcome = RecoveryOutcome::DiscardedIneligibleResume;
                             if let Some(failure) = failure {
@@ -311,6 +316,7 @@ pub async fn start_core_with_config(
         retained_resumes: Mutex::new(retained_resumes),
         failed_discards: Mutex::new(failed_discards),
         sender_retries: Default::default(),
+        resume_receive_slots: Default::default(),
         next_transfer_local_id: AtomicU64::new(1),
         state_lock: Mutex::new(initial),
     });
@@ -340,10 +346,22 @@ pub async fn start_core_with_config(
         }
     });
 
+    // Discovery runs until Core shuts down. Closing the endpoint does not end
+    // the discovery subscription, so the task needs its own stop signal or it
+    // keeps the runtime alive after shutdown.
+    let (stop_discovery, mut discovery_shutdown) = oneshot::channel::<()>();
     if let Some(mut disc_rx) = shared.endpoint.subscribe_discovery().await {
         let disc_shared = shared.clone();
         tokio::spawn(async move {
-            while let Some(ev) = disc_rx.recv().await {
+            loop {
+                let ev = tokio::select! {
+                    biased;
+                    _ = &mut discovery_shutdown => break,
+                    ev = disc_rx.recv() => match ev {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                };
                 match ev {
                     DiscoveryEvent::Discovered(ann) => {
                         let p = ann.principal;
@@ -407,6 +425,7 @@ pub async fn start_core_with_config(
         }
         let _ = stop_trust_observer.send(());
         let _ = stop_resume_sweeper.send(());
+        let _ = stop_discovery.send(());
     });
 
     Ok(CoreHandle { shared, cmd_tx })

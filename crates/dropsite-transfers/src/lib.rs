@@ -36,6 +36,7 @@ pub mod recovery;
 mod resume_checkpoint;
 mod resume_discard;
 mod resume_fault;
+mod resume_ownership;
 mod resume_sender;
 mod resume_stream;
 mod source_dir_audit;
@@ -70,9 +71,10 @@ pub use confinement::{
     STAGING_DIR_NAME, STAGING_LOCK_NAME, StagedTransfer, candidate_name,
 };
 pub use durability::{
-    FinalizationPhase, FinalizationRecord, FinalizeFaultHooks, FinalizeOutcome,
+    CommitGuard, FinalizationPhase, FinalizationRecord, FinalizeFaultHooks, FinalizeOutcome,
     FolderFinalizationRecord, MAX_FINALIZE_RECORD_BYTES, StoredFinalizationRecord,
-    finalize_transfer_durable, finalize_transfer_durable_with_hooks, stream_blake3_file,
+    finalize_transfer_durable, finalize_transfer_durable_guarded,
+    finalize_transfer_durable_with_hooks, stream_blake3_file,
 };
 pub use folder_confinement::{
     STAGED_FOLDER_TREE_NAME, STAGED_MANIFEST_NAME, STAGED_MANIFEST_TMP_NAME, StagedFolderTransfer,
@@ -114,8 +116,11 @@ pub use resume_checkpoint::{
     resume_staging_charge, verify_single_file_resume_checkpoint,
 };
 pub use resume_discard::{DiscardFailure, ResidualResumeStage};
+pub use resume_ownership::retained_resume_receiver;
 pub use resume_sender::{SenderResumeRecord, SenderResumeStore};
-pub use resume_stream::{RESUME_RECEIVE_BUFFER_BYTES, stream_recv_resume_verified};
+pub use resume_stream::{
+    CHECKPOINT_MAX_AGE, RESUME_RECEIVE_BUFFER_BYTES, stream_recv_resume_verified,
+};
 pub use source_dir_pin::{DirHandleCache, ScannedDirMeta, ScannedFolderPlan};
 pub use source_pin::PinnedSourceFile;
 #[doc(hidden)]
@@ -132,6 +137,10 @@ pub enum TransferError {
     Protocol(#[from] dropsite_protocol::ProtocolError),
     #[error("resource budget exceeded: {0}")]
     BudgetExceeded(String),
+    /// The resume-specific retention limit is reached. Unlike a general
+    /// budget failure, a new transfer may continue without resume (D4).
+    #[error("resume capacity exhausted: {0}")]
+    ResumeCapacityExhausted(String),
     #[error("insufficient storage: required {required} + floor {floor} > available {available}")]
     InsufficientStorage {
         required: u64,

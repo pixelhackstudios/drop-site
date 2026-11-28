@@ -349,9 +349,11 @@ fn sender_resume_record_is_confined_durable_and_rejects_duplicate_id() {
     let independently_opened = SenderResumeStore::open(profile.path()).unwrap();
     let mut third = record.clone();
     third.commitment.id = FileResumeId([0x44; 16]);
+    // Retention exhaustion is distinct from a general budget failure so a
+    // new transfer can fall back to an ordinary one (D4).
     assert!(matches!(
         independently_opened.create(&third),
-        Err(TransferError::BudgetExceeded(_))
+        Err(TransferError::ResumeCapacityExhausted(_))
     ));
     assert!(reopened.read(third.commitment.id).unwrap().is_none());
     reopened.remove(second.commitment.id).unwrap();
@@ -368,6 +370,6 @@ fn sender_resume_record_is_confined_durable_and_rejects_duplicate_id() {
     }
     assert!(matches!(
         independently_opened.create(&record),
-        Err(TransferError::BudgetExceeded(_))
+        Err(TransferError::ResumeCapacityExhausted(_))
     ));
 }

@@ -52,6 +52,8 @@ pub(crate) fn attempt_view(
         bytes_transferred: 0,
         resume_payload_bytes: None,
         resume_stream_bytes: None,
+        resume_id_hex: Some(crate::resume_commands::id_hex(record.id)),
+        resume_fallback: None,
         entries_audited: 0,
         dirs_synced: 0,
         state: TransferState::Preparing,

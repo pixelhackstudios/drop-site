@@ -23,12 +23,22 @@ pub(crate) async fn until<T>(label: &str, mut check: impl FnMut() -> Option<T>) 
     .unwrap_or_else(|_| panic!("timed out waiting for {label}"))
 }
 
+/// Set only by `resume_offline_lan_test`, which runs alone inside an offline
+/// network namespace: peers then bind LAN-class interfaces, not loopback.
+pub(crate) static LAN_ONLY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub(crate) fn config(profile: &Path) -> CoreConfig {
     std::fs::create_dir_all(profile.join("receive")).unwrap();
+    let lan = LAN_ONLY.load(std::sync::atomic::Ordering::SeqCst);
     let mut config = CoreConfig {
         transport: LanTransportConfig {
-            enable_mdns: false,
-            interface_policy: InterfacePolicy::LoopbackOnly,
+            enable_mdns: lan,
+            interface_policy: if lan {
+                InterfacePolicy::LanOnly
+            } else {
+                InterfacePolicy::LoopbackOnly
+            },
             ..Default::default()
         },
         receive_dir: Some(profile.join("receive")),
@@ -178,6 +188,15 @@ async fn interrupted_receive_and_retry(lose_ack: bool) {
         terminal.view.resume_payload_bytes,
         Some(payload.len() as u64 - record.checkpointed_prefix),
     );
+    let id_hex = Some(hex::encode(id.0));
+    assert_eq!(terminal.view.resume_id_hex, id_hex);
+    let sent = sender
+        .snapshot()
+        .terminal_transfers
+        .back()
+        .cloned()
+        .unwrap();
+    assert_eq!(sent.view.resume_id_hex, id_hex);
     assert_eq!(receiver.retained_resume_count().await, 0);
     assert_eq!(receiver.budget_snapshot().reserved_staging_bytes, 0);
     sender.shutdown().await;

@@ -50,15 +50,42 @@ Use established, audited cryptographic primitives only:
   provides (`INV-FS-03`). Linux synchronizes the record and its parent
   directory with `fsync`. macOS uses `F_FULLFSYNC` for both and falls back to
   `fsync`, without the drive cache barrier, on file systems that reject it.
-  Windows flushes the record with `FlushFileBuffers` before and after the
-  rename. Unprivileged NTFS has no parent-directory flush, so on Windows a
-  sudden power loss can roll back a completed trust replacement, including a
-  revocation. Hardware power-loss testing remains outstanding on all platforms.
+  Windows (owner decision D2) writes the temporary record through a
+  `FILE_FLAG_WRITE_THROUGH` handle, flushes it with `FlushFileBuffers` before
+  the rename, and reopens the replaced record with `FILE_FLAG_WRITE_THROUGH`
+  and flushes it again. The rename itself is issued by `std::fs::rename`
+  without write-through: a handle-based write-through rename needs `unsafe`,
+  which `dropsite-identity` forbids. Unprivileged NTFS has no parent-directory
+  flush and a volume flush requires administrator rights, which DropSite never
+  requests. On Windows a sudden power loss can therefore roll back a completed
+  trust replacement, including a revocation. Hardware power-loss testing
+  remains outstanding on all platforms; native CI establishes process-crash
+  behavior only.
+- Durability classes for a rollback after power loss:
+  - Lost payload checkpoint: previously received content is retransmitted.
+    Bao verification is unaffected.
+  - Lost completion metadata: recovery reports an uncertain outcome; it never
+    claims completion it cannot prove.
+  - Lost trust revocation (security-relevant): the device reappears as
+    trusted under its earlier generation, so its ordinary authorization and
+    any resume record bound to that generation become valid again. A lost
+    re-pairing instead restores the earlier state and denies. There is no
+    unprivileged Windows mechanism to make the revocation durable against
+    power loss before the call returns, and an anti-rollback marker kept in
+    the same storage would roll back with it. The exposure is bounded: the
+    revived device is visible in the trusted list and can be revoked again,
+    and retained resume eligibility still expires 24 hours after acceptance.
+    Enabling persistent resume authorization on Windows at this level remains
+    part of the owner-controlled release decision.
 - Resume authorization requires the peer's current trust generation from a
   persistent store. An ephemeral store never authorizes resume. Every resume
   admission, activation and publication check compares the exact generation
   bound at the original admission, so a revoked and re-paired device cannot
-  resume an earlier transfer. Trust reads run off the async runtime under a
+  resume an earlier transfer. Publication is authorized at the rename itself:
+  the receiver evaluates the transfer's trust requirement under the trust
+  store's cross-process lock and performs the atomic rename while holding it,
+  so every revocation or re-pairing in any process is ordered entirely before
+  or after publication (review finding P1-14). Trust reads run off the async runtime under a
   shared gate. Local revocation holds that gate exclusively across the store
   update and the transfer sweep, so admission cannot race it.
 - A receiver retry intent authorizes nothing. The original sender checks its
