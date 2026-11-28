@@ -5,9 +5,10 @@ use cap_std::fs::OpenOptions;
 
 use crate::confinement::{ConfinedReceiveRoot, STAGED_PAYLOAD_NAME, STAGING_LOCK_NAME};
 use crate::durability::{
-    FINALIZE_RECORD_NAME, FinalizationPhase, load_record_bounded, persist_record_durable,
-    stream_blake3_file,
+    FINALIZE_RECORD_NAME, FinalizationPhase, StoredFinalizationRecord, load_stored_record_bounded,
+    persist_record_durable, stream_blake3_file,
 };
+use crate::folder_recovery::recover_folder_record;
 use crate::platform::{StagedFileEvidence, file_evidence_from_handle};
 use crate::TransferError;
 
@@ -25,16 +26,25 @@ pub enum IdentityMatchQuality {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RecoveryOutcome {
     RecoveredCompleted { final_name: String },
-    /// Candidate file matched identity/content, but filesystem lacked birth-time evidence to
-    /// distinguish an original file from a recycled-inode replacement (`P1-08`).
-    /// The finalized file is preserved untouched and surfaced honestly through `CoreSnapshot`.
+    /// Candidate file or folder matched identity/content, but filesystem lacked birth-time evidence
+    /// to distinguish an original entry from a recycled-inode replacement (`P1-08`, `P1-10`).
+    /// Preserved untouched and surfaced honestly through `CoreSnapshot`.
     RecoveredIdentityUncertain { final_name: String, reason: String },
-    /// Pre-commit abandoned staging directory (unlocked, no rename occurred; M1.4 resume not yet
-    /// active) was verified reclaimed (`P1-11`, `P1-17`).
+    /// Published folder root identity matched after atomic rename, but tree contents or membership
+    /// diverged (`P1-10`). Destination is preserved untouched and persisted so a second crash never
+    /// upgrades this state to `RecoveredCompleted`.
+    RecoveredContentUncertain { final_name: String, reason: String },
+    /// Pre-commit abandoned staging directory (unlocked, no rename occurred) was verified reclaimed.
     CleanedAbandonedStaging,
     /// Staging directory is actively locked by another live DropSite process (`P1-17`); skipped untouched.
     SkippedLiveTransfer,
     NoRecord,
+}
+
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RecoveryFaultHooks {
+    pub simulate_crash_after_phase_persist: bool,
 }
 
 /// Per-record isolated startup crash recovery report (`P1-11`): one failing entry never aborts
@@ -84,14 +94,20 @@ pub fn verify_recovery_evidence(
 }
 
 /// Recover or safely clean up a single `.dropsite-staging/<staging_key>/` entry (`INV-FS-04`,
-/// `P1-08`, `P1-11`, `P1-17`). Acquires the per-transfer OS kernel lock (`staging.lock`) before
-/// inspecting or cleaning staging so live transfers in sibling DropSite processes are never touched.
+/// `P1-08`, `P1-10`, `P1-11`, `P1-17`). Handles both M1.2 single-file and M1.3 folder records.
 pub fn recover_post_finalization_crash(
     root: &ConfinedReceiveRoot,
     staging_key: &str,
 ) -> Result<RecoveryOutcome, TransferError> {
-    // P1-17: Hold `.staging.lock` while inspecting & claiming `<staging_key>/staging.lock` so
-    // recovery never observes an initializing or mid-cleanup directory without its kernel lock.
+    recover_post_finalization_crash_with_hooks(root, staging_key, RecoveryFaultHooks::default())
+}
+
+#[doc(hidden)]
+pub fn recover_post_finalization_crash_with_hooks(
+    root: &ConfinedReceiveRoot,
+    staging_key: &str,
+    hooks: RecoveryFaultHooks,
+) -> Result<RecoveryOutcome, TransferError> {
     let coord_lock = root.acquire_coord_lock()?;
     let transfer_dir = match root.staging_dir().open_dir(staging_key) {
         Ok(d) => d,
@@ -103,7 +119,6 @@ pub fn recover_post_finalization_crash(
         }
     };
 
-    // P1-17: Check OS kernel liveness lock before classifying anything as abandoned!
     let mut lock_opts = OpenOptions::new();
     lock_opts.read(true).write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -124,15 +139,12 @@ pub fn recover_post_finalization_crash(
             )));
         }
     }
-    // Release coordination lock immediately once per-transfer `staging.lock` is exclusively owned,
-    // so slow recovery verification hashes never block sibling transfers.
     drop(coord_lock);
 
-    // Case 1: Distinguish `NotFound` from permission/I/O errors on `finalize.cbor` (`P1-17`).
     match transfer_dir.symlink_metadata(FINALIZE_RECORD_NAME) {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
+            root.cleanup_owned_folder_staging(staging_key, transfer_dir, lock_file)?;
             return Ok(RecoveryOutcome::CleanedAbandonedStaging);
         }
         Err(e) => {
@@ -142,14 +154,39 @@ pub fn recover_post_finalization_crash(
         }
     }
 
-    let record = load_record_bounded(&transfer_dir)?;
+    let stored = load_stored_record_bounded(&transfer_dir)?;
+    let record = match stored {
+        StoredFinalizationRecord::Folder(folder_rec) => {
+            return recover_folder_record(root, staging_key, transfer_dir, lock_file, folder_rec, hooks);
+        }
+        StoredFinalizationRecord::SingleFile(single_rec) => single_rec,
+    };
 
-    if let FinalizationPhase::Completed { final_name } = record.phase {
-        root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
-        return Ok(RecoveryOutcome::RecoveredCompleted { final_name });
+    match &record.phase {
+        FinalizationPhase::Completed { final_name } => {
+            let name = final_name.clone();
+            root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
+            return Ok(RecoveryOutcome::RecoveredCompleted { final_name: name });
+        }
+        FinalizationPhase::CompletedIdentityUncertain { final_name, reason } => {
+            let (n, r) = (final_name.clone(), reason.clone());
+            root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
+            return Ok(RecoveryOutcome::RecoveredIdentityUncertain {
+                final_name: n,
+                reason: r,
+            });
+        }
+        FinalizationPhase::PublishedContentUncertain { final_name, reason } => {
+            let (n, r) = (final_name.clone(), reason.clone());
+            root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
+            return Ok(RecoveryOutcome::RecoveredContentUncertain {
+                final_name: n,
+                reason: r,
+            });
+        }
+        FinalizationPhase::Finalizing => {}
     }
 
-    // Case 2: `Finalizing` record exists AND `payload.part` is STILL present -> rename never ran.
     match transfer_dir.symlink_metadata(STAGED_PAYLOAD_NAME) {
         Ok(_) => {
             root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
@@ -163,8 +200,6 @@ pub fn recover_post_finalization_crash(
         }
     }
 
-    // Case 3: `payload.part` is gone -> rename may have committed! Verify exact candidate inside
-    // pinned `root_dir` via `StagedFileEvidence` + incremental 64 KiB BLAKE3 hash.
     let mut candidate = root.open_finalized_file_readonly(&record.attempted_name)?;
     let actual_evidence = file_evidence_from_handle(&candidate)?;
     let quality = verify_recovery_evidence(&record.staged_evidence, &actual_evidence)?;
@@ -178,21 +213,37 @@ pub fn recover_post_finalization_crash(
 
     let _ = root.sync_root_dir()?;
     let mut completed = record.clone();
-    completed.phase = FinalizationPhase::Completed {
-        final_name: record.attempted_name.clone(),
+    let outcome = match quality {
+        IdentityMatchQuality::Strong => {
+            completed.phase = FinalizationPhase::Completed {
+                final_name: record.attempted_name.clone(),
+            };
+            RecoveryOutcome::RecoveredCompleted {
+                final_name: record.attempted_name,
+            }
+        }
+        IdentityMatchQuality::UncertainNoBirthTime => {
+            let reason =
+                "filesystem lacks birth-time metadata to rule out inode recycling; file preserved"
+                    .to_owned();
+            completed.phase = FinalizationPhase::CompletedIdentityUncertain {
+                final_name: record.attempted_name.clone(),
+                reason: reason.clone(),
+            };
+            RecoveryOutcome::RecoveredIdentityUncertain {
+                final_name: record.attempted_name,
+                reason,
+            }
+        }
     };
     persist_record_durable(&transfer_dir, &completed)?;
-    root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
-
-    match quality {
-        IdentityMatchQuality::Strong => Ok(RecoveryOutcome::RecoveredCompleted {
-            final_name: record.attempted_name,
-        }),
-        IdentityMatchQuality::UncertainNoBirthTime => Ok(RecoveryOutcome::RecoveredIdentityUncertain {
-            final_name: record.attempted_name,
-            reason: "filesystem lacks birth-time metadata to rule out inode recycling; file preserved".into(),
-        }),
+    if hooks.simulate_crash_after_phase_persist {
+        return Err(TransferError::Io(
+            "simulated second crash after persisting recovery phase".into(),
+        ));
     }
+    root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
+    Ok(outcome)
 }
 
 /// Scan `.dropsite-staging/` on startup, isolating per-record errors so one corrupt entry never

@@ -76,9 +76,10 @@ pub(crate) fn sync_dir_handle(dir: &Dir) -> Result<DurabilityLevel, TransferErro
     Ok(DurabilityLevel::FullDirectoryAndFileSync)
 }
 
-pub(crate) fn sync_file_durable(file: &File) -> Result<(), TransferError> {
+pub(crate) fn sync_file_durable_level(file: &File) -> Result<DurabilityLevel, TransferError> {
     file.sync_all()
-        .map_err(|e| TransferError::Io(format!("file sync_all failed: {e}")))
+        .map_err(|e| TransferError::Io(format!("file sync_all failed: {e}")))?;
+    Ok(DurabilityLevel::FullDirectoryAndFileSync)
 }
 
 pub(crate) fn file_evidence_from_handle(file: &File) -> Result<StagedFileEvidence, TransferError> {
@@ -127,6 +128,61 @@ pub(crate) fn atomic_rename_noreplace(
         ),
         Err(e) => Err(TransferError::Io(format!(
             "renameat2(RENAME_NOREPLACE) failed: {e}"
+        ))),
+    }
+}
+
+fn verify_dir_entry_identity(
+    dir: &Dir,
+    name: &str,
+    expected_id: FileIdentity,
+) -> Result<(), TransferError> {
+    let fd = openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| TransferError::Io(format!("verify confined dir `{name}` failed: {e}")))?;
+    let st = fstat(&fd).map_err(|e| TransferError::Io(format!("fstat dir `{name}` failed: {e}")))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return Err(TransferError::Io(format!("confined entry `{name}` is not a directory")));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let actual = FileIdentity::Unix { dev: st.st_dev as u64, ino: st.st_ino as u64 };
+    if actual != expected_id {
+        return Err(TransferError::Io(format!(
+            "staged directory identity mismatch on `{name}`"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn atomic_rename_dir_noreplace(
+    transfer_dir: &Dir,
+    root_dir: &Dir,
+    src_name: &str,
+    dst_name: &str,
+    expected_id: FileIdentity,
+) -> Result<RenameOutcome, TransferError> {
+    verify_dir_entry_identity(transfer_dir, src_name, expected_id)?;
+    match renameat_with(transfer_dir, src_name, root_dir, dst_name, RenameFlags::NOREPLACE) {
+        Ok(()) => {
+            verify_dir_entry_identity(root_dir, dst_name, expected_id).map_err(|e| {
+                TransferError::PostCommitFailure(format!(
+                    "post-rename directory identity verification failed: {e}"
+                ))
+            })?;
+            Ok(RenameOutcome::Renamed)
+        }
+        Err(Errno::EXIST) => Ok(RenameOutcome::AlreadyExists),
+        Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => Err(
+            TransferError::UnsupportedPlatform(
+                "filesystem does not support atomic renameat2(RENAME_NOREPLACE) for directories".into(),
+            ),
+        ),
+        Err(e) => Err(TransferError::Io(format!(
+            "renameat2(RENAME_NOREPLACE) dir failed: {e}"
         ))),
     }
 }

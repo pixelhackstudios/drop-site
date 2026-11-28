@@ -18,7 +18,10 @@ mod transfer_sender_fsm;
 
 use thiserror::Error;
 
-pub use cbor::{decode_bounded, decode_canonical_bounded, encode_cde_bounded, validate_cbor_depth};
+pub use cbor::{
+    decode_bounded, decode_canonical_bounded, decode_canonical_bounded_with_limits,
+    encode_cde_bounded, validate_cbor_depth,
+};
 pub use crypto::{
     SasCode, derive_unbiased_sas_6digit, identity_transcript_hash, pair_commit_hash,
     pair_confirm_mac, pair_transcript_hash, sign_identity_proof, v2_session_transcript_hash,

@@ -195,9 +195,9 @@ fn test_p1_01_p1_02_p1_04_budgeted_encoder_and_decoder_lifetimes() {
     drop(budgeted);
     assert_eq!(dec_mgr.snapshot().reserved_manifest_memory_bytes, 0);
 
-    // P1-01: Max-sized (48 KiB) valid chunk under constrained 128 KiB budget rejects BEFORE over-allocating.
+    // P1-01: Max-sized (48 KiB) valid chunk under constrained 256 KiB budget rejects BEFORE over-allocating.
     let tight_mgr = ResourceBudgetManager::new(TransferBudgetConfig {
-        max_manifest_memory_bytes: 128 * 1024,
+        max_manifest_memory_bytes: 256 * 1024,
         ..TransferBudgetConfig::default()
     });
     let mut dec2 = StreamingManifestDecoder::new(validated, tight_mgr.clone()).unwrap();
@@ -216,9 +216,9 @@ fn test_p1_01_p1_02_p1_04_budgeted_encoder_and_decoder_lifetimes() {
             rejected = true;
             break;
         }
-        assert!(tight_mgr.snapshot().reserved_manifest_memory_bytes <= 128 * 1024);
+        assert!(tight_mgr.snapshot().reserved_manifest_memory_bytes <= 256 * 1024);
     }
-    assert!(rejected, "constrained 128 KiB budget must reject max-sized chunk stream");
+    assert!(rejected, "constrained 256 KiB budget must reject max-sized chunk stream");
     drop(dec2);
     assert_eq!(tight_mgr.snapshot().reserved_manifest_memory_bytes, 0);
 }

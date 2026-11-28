@@ -42,7 +42,7 @@ pub(crate) fn sync_dir_handle(_dir: &Dir) -> Result<DurabilityLevel, TransferErr
 }
 
 #[allow(unsafe_code)]
-pub(crate) fn sync_file_durable(file: &File) -> Result<(), TransferError> {
+pub(crate) fn sync_file_durable_level(file: &File) -> Result<DurabilityLevel, TransferError> {
     // SAFETY: `file.as_raw_handle()` is a live Win32 file handle opened with write access.
     let ok = unsafe { FlushFileBuffers(file.as_raw_handle() as HANDLE) };
     if ok == 0 {
@@ -51,7 +51,7 @@ pub(crate) fn sync_file_durable(file: &File) -> Result<(), TransferError> {
             std::io::Error::last_os_error()
         )));
     }
-    Ok(())
+    Ok(DurabilityLevel::FileFlushedDirectorySyncUnavailable)
 }
 
 #[allow(unsafe_code)]
@@ -82,8 +82,17 @@ pub(crate) fn file_evidence_from_handle(file: &File) -> Result<StagedFileEvidenc
 }
 
 #[allow(unsafe_code)]
-fn final_path_for_dir(dir: &Dir) -> Result<PathBuf, TransferError> {
-    let handle = dir.as_raw_handle() as HANDLE;
+pub(crate) fn final_path_for_dir(dir: &Dir) -> Result<PathBuf, TransferError> {
+    final_path_for_raw_handle(dir.as_raw_handle() as HANDLE)
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn final_path_for_file(file: &File) -> Result<PathBuf, TransferError> {
+    final_path_for_raw_handle(file.as_raw_handle() as HANDLE)
+}
+
+#[allow(unsafe_code)]
+fn final_path_for_raw_handle(handle: HANDLE) -> Result<PathBuf, TransferError> {
     // SAFETY: Querying required buffer length with null pointer / 0 length is documented Win32 API.
     let needed = unsafe {
         GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, FILE_NAME_NORMALIZED)
@@ -193,7 +202,7 @@ pub(crate) fn atomic_rename_noreplace(
     if ok != 0 {
         // Post-rename file flush on the live renamed handle (strongest unprivileged Win32 flush).
         // P1-14: Commit boundary crossed; flush failure MUST be classified as PostCommitFailure.
-        sync_file_durable(&src_file).map_err(|e| {
+        sync_file_durable_level(&src_file).map_err(|e| {
             TransferError::PostCommitFailure(format!("post-rename FlushFileBuffers failed: {e}"))
         })?;
         return Ok(RenameOutcome::Renamed);
@@ -210,6 +219,22 @@ pub(crate) fn atomic_rename_noreplace(
             "SetFileInformationByHandle(FileRenameInfoEx) failed: {err}"
         ))),
     }
+}
+
+pub(crate) fn atomic_rename_dir_noreplace(
+    transfer_dir: &Dir,
+    root_dir: &Dir,
+    src_name: &str,
+    dst_name: &str,
+    expected_id: FileIdentity,
+) -> Result<RenameOutcome, TransferError> {
+    crate::platform::windows_dir::atomic_rename_dir_noreplace(
+        transfer_dir,
+        root_dir,
+        src_name,
+        dst_name,
+        expected_id,
+    )
 }
 
 pub(crate) fn available_bytes_for_dir(_dir: &Dir, path: &Path) -> Result<u64, TransferError> {

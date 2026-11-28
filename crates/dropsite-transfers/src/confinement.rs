@@ -198,12 +198,17 @@ impl ConfinedReceiveRoot {
                 _lock_permit: lock_permit,
             }),
             Err(e) => {
-                // Roll back partial staging directory while still holding `_coord_lock`.
-                let _ = crate::staging_lock::cleanup_transfer_staging_locked(
+                // Roll back partial staging directory while still holding `_coord_lock` and chain
+                // any secondary rollback failure onto the primary error (`Sec 4` carry-forward).
+                match crate::staging_lock::cleanup_transfer_staging_locked(
                     &self.staging_dir,
                     staging_key,
-                );
-                Err(e)
+                ) {
+                    Ok(()) => Err(e),
+                    Err(cleanup_err) => Err(TransferError::Io(format!(
+                        "{e}; staging rollback failed: {cleanup_err}"
+                    ))),
+                }
             }
         }
     }
@@ -262,7 +267,7 @@ impl ConfinedReceiveRoot {
 
 pub use crate::path_guard::candidate_name;
 
-fn create_dir_restricted_raw(parent: &Dir, name: &str) -> std::io::Result<()> {
+pub(crate) fn create_dir_restricted_raw(parent: &Dir, name: &str) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use cap_std::fs::{DirBuilder, DirBuilderExt};
@@ -276,7 +281,7 @@ fn create_dir_restricted_raw(parent: &Dir, name: &str) -> std::io::Result<()> {
     }
 }
 
-fn create_dir_restricted(parent: &Dir, name: &str) -> Result<(), TransferError> {
+pub(crate) fn create_dir_restricted(parent: &Dir, name: &str) -> Result<(), TransferError> {
     create_dir_restricted_raw(parent, name)
         .map_err(|e| TransferError::Io(format!("create restricted dir {name} failed: {e}")))
 }

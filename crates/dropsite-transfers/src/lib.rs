@@ -8,21 +8,30 @@
 
 mod bao_slab;
 pub mod bao_stream;
+mod bao_stream_shared;
 pub mod budget;
 mod budget_config;
 mod budget_permits;
 mod budget_storage;
 pub mod confinement;
 pub mod durability;
+pub mod folder_confinement;
+pub mod folder_durability;
 pub mod folder_manifest;
 mod folder_manifest_accounting;
 mod folder_manifest_decode;
 mod folder_manifest_encode;
+mod folder_recovery;
+mod folder_recovery_manifest;
+pub mod folder_stream;
+mod folder_stream_send;
 pub mod fs;
 pub mod metadata;
 pub mod path_guard;
 mod platform;
 pub mod recovery;
+mod source_dir_audit;
+pub mod source_dir_pin;
 pub mod source_pin;
 mod staging_lock;
 
@@ -53,14 +62,23 @@ pub use confinement::{
 pub use staging_lock::StagedCleanupHandle;
 pub use durability::{
     FinalizationPhase, FinalizationRecord, FinalizeFaultHooks, FinalizeOutcome,
-    MAX_FINALIZE_RECORD_BYTES, finalize_transfer_durable, finalize_transfer_durable_with_hooks,
-    stream_blake3_file,
+    FolderFinalizationRecord, MAX_FINALIZE_RECORD_BYTES, StoredFinalizationRecord,
+    finalize_transfer_durable, finalize_transfer_durable_with_hooks, stream_blake3_file,
 };
+pub use folder_confinement::{
+    FolderRecoveryFileEntry, FolderRecoveryManifest, STAGED_FOLDER_TREE_NAME, STAGED_MANIFEST_NAME,
+    STAGED_MANIFEST_TMP_NAME, StagedFolderTransfer,
+};
+pub use folder_durability::{finalize_folder_durable, finalize_folder_durable_with_hooks};
 pub use folder_manifest::{
     BudgetedFolderManifest, BudgetedManifestChunk, CanonicalFolderManifest,
     CanonicalManifestEncoder, ENCODER_SCRATCH_BYTES, FIXED_DECODE_SCRATCH_BYTES, ManifestFileEntry,
     StreamingManifestDecoder, UNICODE_CASEFOLD_POLICY_VERSION, ValidatedFolderOffer,
     canonical_caseless_key, compute_manifest_digest, normalized_collision_path,
+};
+pub use folder_stream::{
+    FolderReceiveResult, FolderSendProgress, stream_recv_folder_verified,
+    stream_send_folder_verified,
 };
 pub use fs::{
     FileIdentity, FreeSpaceProvider, MockFreeSpaceProvider, OsFreeSpaceProvider, TransferDataSink,
@@ -73,9 +91,11 @@ pub use path_guard::{
 };
 pub use platform::{DurabilityLevel, RenameOutcome, StagedFileEvidence, file_evidence_from_handle};
 pub use recovery::{
-    IdentityMatchQuality, RecoveryOutcome, RecoveryReport, recover_all_finalizing,
-    recover_post_finalization_crash, verify_recovery_evidence,
+    IdentityMatchQuality, RecoveryFaultHooks, RecoveryOutcome, RecoveryReport,
+    recover_all_finalizing, recover_post_finalization_crash,
+    recover_post_finalization_crash_with_hooks, verify_recovery_evidence,
 };
+pub use source_dir_pin::{DirHandleCache, ScannedDirMeta, ScannedFolderPlan};
 pub use source_pin::PinnedSourceFile;
 
 #[derive(Debug, Error)]

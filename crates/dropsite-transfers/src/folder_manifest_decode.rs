@@ -3,8 +3,15 @@ use std::mem::size_of;
 
 use dropsite_protocol::{
     MAX_MANIFEST_CHUNK_BYTES, MAX_MANIFEST_RECORD_BYTES, ManifestDirRecord, ManifestFileRecord,
-    ManifestHeader, PROTOCOL_VERSION_V2, decode_canonical_bounded,
+    ManifestHeader, PROTOCOL_VERSION_V2, decode_canonical_bounded_with_limits,
 };
+
+const MANIFEST_RECORD_MAX_CBOR_DEPTH: usize = 2;
+const MANIFEST_RECORD_MAX_CBOR_ITEMS: usize = 16;
+
+fn decode_manifest_rec<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(body: &[u8]) -> Result<T, TransferError> {
+    Ok(decode_canonical_bounded_with_limits(body, MAX_MANIFEST_RECORD_BYTES, MANIFEST_RECORD_MAX_CBOR_DEPTH, MANIFEST_RECORD_MAX_CBOR_ITEMS)?)
+}
 
 use crate::folder_manifest::{
     BudgetedFolderManifest, CanonicalFolderManifest, ManifestFileEntry, ValidatedFolderOffer,
@@ -175,7 +182,7 @@ impl StreamingManifestDecoder {
 
     fn process_record(&mut self, body: &[u8]) -> Result<(), TransferError> {
         if !self.header_seen {
-            let hdr: ManifestHeader = decode_canonical_bounded(body, MAX_MANIFEST_RECORD_BYTES)?;
+            let hdr: ManifestHeader = decode_manifest_rec(body)?;
             if hdr.version != PROTOCOL_VERSION_V2
                 || hdr.root_name != self.offer.root_name.as_str()
                 || hdr.dir_count != self.offer.dir_count
@@ -193,19 +200,14 @@ impl StreamingManifestDecoder {
         if (self.files.len() as u64) < self.offer.file_count {
             return self.process_file_record(body);
         }
-        Err(TransferError::IntegrityMismatch(
-            "unexpected extra manifest record beyond declared counts".into(),
-        ))
+        Err(TransferError::IntegrityMismatch("unexpected extra manifest record".into()))
     }
 
     fn process_dir_record(&mut self, body: &[u8]) -> Result<(), TransferError> {
-        let rec: ManifestDirRecord = decode_canonical_bounded(body, MAX_MANIFEST_RECORD_BYTES)?;
+        let rec: ManifestDirRecord = decode_manifest_rec(body)?;
         let rel = ValidatedRelPath::parse(&rec.path, self.max_depth)?;
         check_order_and_parent(
-            self.dirs.last().map(ValidatedRelPath::as_str),
-            &rel,
-            &self.dir_exact_set,
-            "directory",
+            self.dirs.last().map(ValidatedRelPath::as_str), &rel, &self.dir_exact_set, "directory",
         )?;
         let ckey = normalized_collision_path(&rel);
         let exact_key = rel.as_str().to_owned();
@@ -237,13 +239,10 @@ impl StreamingManifestDecoder {
     }
 
     fn process_file_record(&mut self, body: &[u8]) -> Result<(), TransferError> {
-        let rec: ManifestFileRecord = decode_canonical_bounded(body, MAX_MANIFEST_RECORD_BYTES)?;
+        let rec: ManifestFileRecord = decode_manifest_rec(body)?;
         let rel = ValidatedRelPath::parse(&rec.path, self.max_depth)?;
         check_order_and_parent(
-            self.files.last().map(|f| f.path.as_str()),
-            &rel,
-            &self.dir_exact_set,
-            "file",
+            self.files.last().map(|f| f.path.as_str()), &rel, &self.dir_exact_set, "file",
         )?;
         let ckey = normalized_collision_path(&rel);
         let (c_perm, c_overlap) = hashset_insert_budget(&self.collision_set, ckey.capacity());

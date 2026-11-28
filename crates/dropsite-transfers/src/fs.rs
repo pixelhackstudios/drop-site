@@ -8,7 +8,7 @@ use crate::TransferError;
 
 /// Kernel file identity preserved across atomic rename and used to detect path replacement
 /// (`INV-FS-05`) and verify finalized target identity on crash recovery (`INV-FS-04`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum FileIdentity {
     Unix {
         dev: u64,

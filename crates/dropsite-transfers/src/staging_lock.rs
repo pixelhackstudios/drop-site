@@ -117,28 +117,81 @@ pub(crate) fn cleanup_transfer_staging_locked(
             )));
         }
     };
-    for name in [STAGED_PAYLOAD_NAME, "finalize.cbor", "finalize.tmp", STAGING_LOCK_NAME] {
-        match tdir.remove_file(name) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => {
-                return Err(TransferError::Io(format!(
-                    "remove staged artifact `{name}` failed: {e}"
-                )));
-            }
-        }
+    remove_dir_tree_confined(&tdir, crate::folder_confinement::STAGED_FOLDER_TREE_NAME)?;
+    for name in [
+        STAGED_PAYLOAD_NAME,
+        crate::folder_confinement::STAGED_MANIFEST_NAME,
+        crate::folder_confinement::STAGED_MANIFEST_TMP_NAME,
+        "finalize.cbor",
+        "finalize.tmp",
+        STAGING_LOCK_NAME,
+    ] {
+        remove_file_if_present(&tdir, name)?;
     }
     drop(tdir);
-    match staging_dir.remove_dir(staging_key) {
-        Ok(()) => {}
+    remove_dir_if_present(staging_dir, staging_key)?;
+    let _ = sync_dir_handle(staging_dir)?;
+    Ok(())
+}
+
+fn remove_file_if_present(dir: &Dir, name: &str) -> Result<(), TransferError> {
+    match dir.remove_file(name) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(TransferError::Io(format!("remove staged artifact `{name}` failed: {e}"))),
+    }
+}
+
+fn remove_dir_if_present(dir: &Dir, name: &str) -> Result<(), TransferError> {
+    match dir.remove_dir(name) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(TransferError::Io(format!("remove staging dir `{name}` failed: {e}"))),
+    }
+}
+
+/// Recursively remove a confined directory tree without following symlinks (`Sec 4`).
+pub(crate) fn remove_dir_tree_confined(parent: &Dir, name: &str) -> Result<(), TransferError> {
+    let meta = match parent.symlink_metadata(name) {
+        Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(TransferError::Io(format!(
-                "remove staging dir `{staging_key}` failed: {e}"
-            )));
+        Err(e) => return Err(TransferError::Io(format!("inspect staged tree `{name}` failed: {e}"))),
+    };
+    if meta.is_symlink() || !meta.is_dir() {
+        return remove_file_if_present(parent, name);
+    }
+    let sub = parent
+        .open_dir(name)
+        .map_err(|e| TransferError::Io(format!("open staged tree `{name}` failed: {e}")))?;
+    remove_dir_contents_confined(&sub)?;
+    drop(sub);
+    remove_dir_if_present(parent, name)
+}
+
+fn remove_dir_contents_confined(dir: &Dir) -> Result<(), TransferError> {
+    let entries = dir.entries().map_err(|e| TransferError::Io(format!("list staged dir failed: {e}")))?;
+    let mut subdirs = Vec::new();
+    for entry_res in entries {
+        let fname = entry_res.map_err(|e| TransferError::Io(format!("read staged entry failed: {e}")))?.file_name();
+        let meta = dir.symlink_metadata(&fname).map_err(|e| TransferError::Io(format!("stat staged entry failed: {e}")))?;
+        if !meta.is_symlink() && meta.is_dir() {
+            subdirs.push(fname);
+        } else if let Err(e) = dir.remove_file(&fname)
+            && e.kind() != ErrorKind::NotFound
+        {
+            return Err(TransferError::Io(format!("unlink staged file failed: {e}")));
         }
     }
-    let _ = sync_dir_handle(staging_dir)?;
+    for sub_name in subdirs {
+        let sub = dir.open_dir(&sub_name).map_err(|e| TransferError::Io(format!("open staged subdir failed: {e}")))?;
+        remove_dir_contents_confined(&sub)?;
+        drop(sub);
+        if let Err(e) = dir.remove_dir(&sub_name)
+            && e.kind() != ErrorKind::NotFound
+        {
+            return Err(TransferError::Io(format!("rmdir staged subdir failed: {e}")));
+        }
+    }
     Ok(())
 }
 
@@ -194,6 +247,34 @@ impl ConfinedReceiveRoot {
         lock_file: File,
     ) -> Result<(), TransferError> {
         validate_staging_key(staging_key)?;
+        let _coord_lock = self.acquire_coord_lock()?;
+        drop(lock_file);
+        drop(transfer_dir);
+        cleanup_transfer_staging_locked(self.staging_dir(), staging_key)
+    }
+
+    /// Two-phase non-blocking folder cleanup (`Rev 2 Plan §6.1`):
+    /// - Phase 1 (holding ONLY per-transfer `staging.lock`, NOT `.staging.lock`): recursively delete
+    ///   `payload-tree/` and unlink `manifest.cbor`/`manifest.tmp` so sibling transfers and startup
+    ///   recovery are never blocked during large-tree cleanup.
+    /// - Phase 2 (acquiring `.staging.lock` briefly): drop `lock_file` & `transfer_dir`, unlink
+    ///   remaining metadata files, remove `<staging_key>/`, and sync `.dropsite-staging/`.
+    pub fn cleanup_owned_folder_staging(
+        &self,
+        staging_key: &str,
+        transfer_dir: Dir,
+        lock_file: File,
+    ) -> Result<(), TransferError> {
+        validate_staging_key(staging_key)?;
+        // Phase 1: outside `.staging.lock`, protected by exclusive `lock_file`.
+        remove_dir_tree_confined(&transfer_dir, crate::folder_confinement::STAGED_FOLDER_TREE_NAME)?;
+        for name in [
+            crate::folder_confinement::STAGED_MANIFEST_NAME,
+            crate::folder_confinement::STAGED_MANIFEST_TMP_NAME,
+        ] {
+            remove_file_if_present(&transfer_dir, name)?;
+        }
+        // Phase 2: brief `.staging.lock` window for final lock release + rmdir.
         let _coord_lock = self.acquire_coord_lock()?;
         drop(lock_file);
         drop(transfer_dir);

@@ -38,38 +38,26 @@ pub struct BlockingIoTracker {
 }
 
 impl BlockingIoTracker {
-    pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
-    }
-
+    pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
     pub fn begin(self: &Arc<Self>) -> BlockingIoToken {
         self.active.fetch_add(1, Ordering::SeqCst);
         BlockingIoToken(self.clone())
     }
-
-    pub fn active_count(&self) -> usize {
-        self.active.load(Ordering::SeqCst)
-    }
-
+    pub fn active_count(&self) -> usize { self.active.load(Ordering::SeqCst) }
     /// Race-free asynchronous wait until every spawned blocking worker has actually exited.
     pub async fn wait_idle(&self) {
         loop {
             let notified = self.idle.notified();
-            if self.active.load(Ordering::SeqCst) == 0 {
-                return;
-            }
+            if self.active.load(Ordering::SeqCst) == 0 { return; }
             notified.await;
         }
     }
 }
 
 pub struct BlockingIoToken(Arc<BlockingIoTracker>);
-
 impl Drop for BlockingIoToken {
     fn drop(&mut self) {
-        if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 {
-            self.0.idle.notify_waiters();
-        }
+        if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 { self.0.idle.notify_waiters(); }
     }
 }
 
@@ -91,24 +79,12 @@ pub(crate) struct SlabFileSliceReader<P: Send + Sync + 'static> {
 impl<P: Send + Sync + 'static> SlabFileSliceReader<P> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        file: File,
-        total_len: u64,
-        window_cap: usize,
-        cancel: Arc<AtomicBool>,
-        permits: Arc<P>,
-        tracker: Arc<BlockingIoTracker>,
-        read_delay_ms: u64,
+        file: File, total_len: u64, window_cap: usize, cancel: Arc<AtomicBool>,
+        permits: Arc<P>, tracker: Arc<BlockingIoTracker>, read_delay_ms: u64,
     ) -> Self {
         Self {
-            file: Arc::new(Mutex::new(file)),
-            permits,
-            tracker,
-            read_delay_ms,
-            total_len,
-            window_cap: window_cap.max(4096),
-            win_offset: 0,
-            win_buf: Vec::new(),
-            cancel,
+            file: Arc::new(Mutex::new(file)), permits, tracker, read_delay_ms, total_len,
+            window_cap: window_cap.max(4096), win_offset: 0, win_buf: Vec::new(), cancel,
         }
     }
 
@@ -200,6 +176,10 @@ impl<'a, S: TransferDataSink> SlabStreamWriter<'a, S> {
         Ok(())
     }
 
+    pub async fn write_all_buffered(&mut self, data: &[u8]) -> Result<(), TransferError> {
+        self.push_bytes(data).await.map_err(|e| map_slab_io(e, &self.cancel, "buffered stream write"))
+    }
+
     async fn push_bytes(&mut self, data: &[u8]) -> io::Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "transfer cancelled"));
@@ -263,6 +243,14 @@ impl<'a, S: TransferDataSource> SlabStreamReader<'a, S> {
         Ok(())
     }
 
+    pub async fn read_exact_bytes(&mut self, dst: &mut [u8]) -> Result<(), TransferError> {
+        self.read_exact_into(dst).await.map_err(|e| match map_slab_io(e, &self.cancel, "stream header read") {
+            TransferError::Cancelled => TransferError::Cancelled,
+            TransferError::Io(msg) => TransferError::IntegrityMismatch(msg),
+            other => other,
+        })
+    }
+
     pub async fn verify_clean_eof(self) -> Result<(), TransferError> {
         if self.pos < self.filled {
             return Err(TransferError::IntegrityMismatch("unexpected trailing bytes after Bao stream".into()));
@@ -292,5 +280,12 @@ fn to_io_err(err: TransferError) -> io::Error {
     match err {
         TransferError::Cancelled => io::Error::new(io::ErrorKind::ConnectionAborted, "transfer cancelled"),
         other => io::Error::other(other.to_string()),
+    }
+}
+fn map_slab_io(e: io::Error, cancel: &AtomicBool, label: &str) -> TransferError {
+    if e.kind() == io::ErrorKind::ConnectionAborted || cancel.load(Ordering::Relaxed) {
+        TransferError::Cancelled
+    } else {
+        TransferError::Io(format!("{label} failed: {e}"))
     }
 }

@@ -9,15 +9,19 @@ enum Frame {
     MapIndef { expecting_value: bool },
 }
 
-/// Zero-allocation CBOR structural preflight using `ciborium-ll` (`P1-05`).
+/// Zero-allocation CBOR structural preflight using `ciborium-ll` (`P1-05`, `P2-01`).
 ///
-/// Enforces nesting depth (`<= MAX_CBOR_NESTING_DEPTH`), total collection item count
-/// (`<= MAX_CBOR_COLLECTION_ITEMS`), declared length vs remaining bytes, canonical definite-length
-/// rules, and exact input consumption BEFORE `ciborium::Value` allocates anything on the heap.
-pub(crate) fn preflight_cbor_bounds(
+/// Enforces nesting depth (`<= max_depth`), total collection item count (`<= max_items`),
+/// declared length vs remaining bytes, canonical definite-length rules, and exact input
+/// consumption BEFORE `ciborium::Value` allocates anything on the heap.
+pub(crate) fn preflight_cbor_bounds_with_limits(
     bytes: &[u8],
     strict_canonical: bool,
+    max_depth: usize,
+    max_items: usize,
 ) -> Result<(), ProtocolError> {
+    let depth_limit = max_depth.min(MAX_CBOR_NESTING_DEPTH);
+    let item_limit = max_items.min(MAX_CBOR_COLLECTION_ITEMS);
     let mut dec = Decoder::from(bytes);
     let mut stack = [Frame::Def(0); MAX_CBOR_NESTING_DEPTH + 1];
     let mut depth = 0usize;
@@ -26,10 +30,8 @@ pub(crate) fn preflight_cbor_bounds(
     let mut scratch = [0u8; 256];
 
     loop {
-        if depth > MAX_CBOR_NESTING_DEPTH {
-            return Err(ProtocolError::DepthLimitExceeded {
-                limit: MAX_CBOR_NESTING_DEPTH,
-            });
+        if depth > depth_limit {
+            return Err(ProtocolError::DepthLimitExceeded { limit: depth_limit });
         }
         let header = dec
             .pull()
@@ -59,10 +61,10 @@ pub(crate) fn preflight_cbor_bounds(
         // Count elements inside indefinite containers before descending.
         if depth > 0 {
             match &mut stack[depth - 1] {
-                Frame::ArrayIndef => add_items(&mut total_items, 1)?,
+                Frame::ArrayIndef => add_items(&mut total_items, 1, item_limit)?,
                 Frame::MapIndef { expecting_value } => {
                     if !*expecting_value {
-                        add_items(&mut total_items, 1)?;
+                        add_items(&mut total_items, 1, item_limit)?;
                     }
                     *expecting_value = !*expecting_value;
                 }
@@ -78,18 +80,18 @@ pub(crate) fn preflight_cbor_bounds(
                 finish_item(&mut stack, &mut depth);
             }
             Header::Bytes(len) => {
-                skip_bytes(&mut dec, len, remaining, strict_canonical, &mut total_items, &mut scratch)?;
+                skip_bytes(&mut dec, len, remaining, strict_canonical, &mut total_items, item_limit, &mut scratch)?;
                 finish_item(&mut stack, &mut depth);
             }
             Header::Text(len) => {
-                skip_text(&mut dec, len, remaining, strict_canonical, &mut total_items, &mut scratch)?;
+                skip_text(&mut dec, len, remaining, strict_canonical, &mut total_items, item_limit, &mut scratch)?;
                 finish_item(&mut stack, &mut depth);
             }
             Header::Tag(_) => {
-                push_frame(&mut stack, &mut depth, Frame::Def(1))?;
+                push_frame(&mut stack, &mut depth, Frame::Def(1), depth_limit)?;
             }
             Header::Array(Some(len)) => {
-                add_items(&mut total_items, len)?;
+                add_items(&mut total_items, len, item_limit)?;
                 if len > remaining {
                     return Err(ProtocolError::Decode(
                         "CBOR array length exceeds remaining frame bytes".into(),
@@ -98,7 +100,7 @@ pub(crate) fn preflight_cbor_bounds(
                 if len == 0 {
                     finish_item(&mut stack, &mut depth);
                 } else {
-                    push_frame(&mut stack, &mut depth, Frame::Def(len))?;
+                    push_frame(&mut stack, &mut depth, Frame::Def(len), depth_limit)?;
                 }
             }
             Header::Array(None) => {
@@ -107,10 +109,10 @@ pub(crate) fn preflight_cbor_bounds(
                         "indefinite-length CBOR array forbidden in canonical mode".into(),
                     ));
                 }
-                push_frame(&mut stack, &mut depth, Frame::ArrayIndef)?;
+                push_frame(&mut stack, &mut depth, Frame::ArrayIndef, depth_limit)?;
             }
             Header::Map(Some(pairs)) => {
-                add_items(&mut total_items, pairs)?;
+                add_items(&mut total_items, pairs, item_limit)?;
                 let elems = pairs.checked_mul(2).ok_or_else(|| {
                     ProtocolError::Decode("CBOR map element count overflow".into())
                 })?;
@@ -122,7 +124,7 @@ pub(crate) fn preflight_cbor_bounds(
                 if elems == 0 {
                     finish_item(&mut stack, &mut depth);
                 } else {
-                    push_frame(&mut stack, &mut depth, Frame::Def(elems))?;
+                    push_frame(&mut stack, &mut depth, Frame::Def(elems), depth_limit)?;
                 }
             }
             Header::Map(None) => {
@@ -131,7 +133,12 @@ pub(crate) fn preflight_cbor_bounds(
                         "indefinite-length CBOR map forbidden in canonical mode".into(),
                     ));
                 }
-                push_frame(&mut stack, &mut depth, Frame::MapIndef { expecting_value: false })?;
+                push_frame(
+                    &mut stack,
+                    &mut depth,
+                    Frame::MapIndef { expecting_value: false },
+                    depth_limit,
+                )?;
             }
             Header::Break => unreachable!(),
         }
@@ -154,11 +161,10 @@ fn push_frame(
     stack: &mut [Frame; MAX_CBOR_NESTING_DEPTH + 1],
     depth: &mut usize,
     frame: Frame,
+    depth_limit: usize,
 ) -> Result<(), ProtocolError> {
-    if *depth >= stack.len() {
-        return Err(ProtocolError::DepthLimitExceeded {
-            limit: MAX_CBOR_NESTING_DEPTH,
-        });
+    if *depth > depth_limit || *depth >= stack.len() {
+        return Err(ProtocolError::DepthLimitExceeded { limit: depth_limit });
     }
     stack[*depth] = frame;
     *depth += 1;
@@ -181,11 +187,11 @@ fn finish_item(stack: &mut [Frame; MAX_CBOR_NESTING_DEPTH + 1], depth: &mut usiz
     }
 }
 
-fn add_items(total: &mut usize, add: usize) -> Result<(), ProtocolError> {
+fn add_items(total: &mut usize, add: usize, item_limit: usize) -> Result<(), ProtocolError> {
     let next = total.saturating_add(add);
-    if next > MAX_CBOR_COLLECTION_ITEMS {
+    if next > item_limit {
         return Err(ProtocolError::Decode(format!(
-            "CBOR collection item count exceeds limit ({MAX_CBOR_COLLECTION_ITEMS})"
+            "CBOR collection item count exceeds limit ({item_limit})"
         )));
     }
     *total = next;
@@ -198,6 +204,7 @@ fn skip_bytes(
     remaining: usize,
     strict_canonical: bool,
     total_items: &mut usize,
+    item_limit: usize,
     scratch: &mut [u8; 256],
 ) -> Result<(), ProtocolError> {
     match len {
@@ -217,7 +224,7 @@ fn skip_bytes(
         .map_err(|e| ProtocolError::Decode(format!("CBOR bytes error: {e:?}")))?
     {
         if len.is_none() {
-            add_items(total_items, 1)?;
+            add_items(total_items, 1, item_limit)?;
         }
         while seg
             .pull(scratch)
@@ -234,6 +241,7 @@ fn skip_text(
     remaining: usize,
     strict_canonical: bool,
     total_items: &mut usize,
+    item_limit: usize,
     scratch: &mut [u8; 256],
 ) -> Result<(), ProtocolError> {
     match len {
@@ -253,7 +261,7 @@ fn skip_text(
         .map_err(|e| ProtocolError::Decode(format!("CBOR text error: {e:?}")))?
     {
         if len.is_none() {
-            add_items(total_items, 1)?;
+            add_items(total_items, 1, item_limit)?;
         }
         while seg
             .pull(scratch)

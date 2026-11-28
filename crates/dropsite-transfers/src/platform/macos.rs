@@ -58,18 +58,19 @@ pub(crate) fn verify_staging_dir_security(dir: &Dir) -> Result<(), TransferError
 }
 
 #[allow(unsafe_code)]
-fn fullfsync_fd(fd: std::os::fd::RawFd) -> Result<(), TransferError> {
+fn fullfsync_fd(fd: std::os::fd::RawFd) -> Result<bool, TransferError> {
     // SAFETY: `fd` is an open, borrowed file descriptor owned by the live `Dir`/`File` handle;
     // `F_FULLFSYNC` takes no pointer arguments and flushes disk write caches on macOS APFS/HFS+.
     let rc = unsafe { libc::fcntl(fd, libc::F_FULLFSYNC) };
     if rc == 0 {
-        return Ok(());
+        return Ok(true);
     }
     let err = std::io::Error::last_os_error();
     if matches!(err.raw_os_error(), Some(libc::ENOTSUP | libc::EINVAL)) {
         // SAFETY: `fd` is a valid live file descriptor.
         if unsafe { libc::fsync(fd) } == 0 {
-            return Ok(());
+            // Honest durability reporting (`Rev 2 Plan §6.2`): fallback fsync lacks APFS barrier.
+            return Ok(false);
         }
         return Err(TransferError::Io(format!(
             "macOS fsync fallback failed: {}",
@@ -80,12 +81,19 @@ fn fullfsync_fd(fd: std::os::fd::RawFd) -> Result<(), TransferError> {
 }
 
 pub(crate) fn sync_dir_handle(dir: &Dir) -> Result<DurabilityLevel, TransferError> {
-    fullfsync_fd(dir.as_raw_fd())?;
-    Ok(DurabilityLevel::FullDirectoryAndFileSync)
+    if fullfsync_fd(dir.as_raw_fd())? {
+        Ok(DurabilityLevel::FullDirectoryAndFileSync)
+    } else {
+        Ok(DurabilityLevel::FileFlushedDirectorySyncUnavailable)
+    }
 }
 
-pub(crate) fn sync_file_durable(file: &File) -> Result<(), TransferError> {
-    fullfsync_fd(file.as_raw_fd())
+pub(crate) fn sync_file_durable_level(file: &File) -> Result<DurabilityLevel, TransferError> {
+    if fullfsync_fd(file.as_raw_fd())? {
+        Ok(DurabilityLevel::FullDirectoryAndFileSync)
+    } else {
+        Ok(DurabilityLevel::FileFlushedDirectorySyncUnavailable)
+    }
 }
 
 pub(crate) fn file_evidence_from_handle(file: &File) -> Result<StagedFileEvidence, TransferError> {
@@ -145,6 +153,75 @@ pub(crate) fn atomic_rename_noreplace(
             ),
         ),
         _ => Err(TransferError::Io(format!("renameatx_np(RENAME_EXCL) failed: {err}"))),
+    }
+}
+
+fn verify_dir_entry_identity(
+    dir: &Dir,
+    name: &str,
+    expected_id: FileIdentity,
+) -> Result<(), TransferError> {
+    let fd = openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| TransferError::Io(format!("verify confined dir `{name}` failed: {e}")))?;
+    let st = fstat(&fd).map_err(|e| TransferError::Io(format!("fstat dir `{name}` failed: {e}")))?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
+        return Err(TransferError::Io(format!("confined entry `{name}` is not a directory")));
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let actual = FileIdentity::Unix { dev: st.st_dev as u64, ino: st.st_ino as u64 };
+    if actual != expected_id {
+        return Err(TransferError::Io(format!(
+            "staged directory identity mismatch on `{name}`"
+        )));
+    }
+    Ok(())
+}
+
+#[allow(unsafe_code)]
+pub(crate) fn atomic_rename_dir_noreplace(
+    transfer_dir: &Dir,
+    root_dir: &Dir,
+    src_name: &str,
+    dst_name: &str,
+    expected_id: FileIdentity,
+) -> Result<RenameOutcome, TransferError> {
+    verify_dir_entry_identity(transfer_dir, src_name, expected_id)?;
+    let src_c = CString::new(src_name)
+        .map_err(|_| TransferError::InvalidFileName("NUL in staged dir path".into()))?;
+    let dst_c = CString::new(dst_name)
+        .map_err(|_| TransferError::InvalidFileName("NUL in destination dir path".into()))?;
+    // SAFETY: `transfer_dir`/`root_dir` are live directory FDs; `RENAME_EXCL` enforces atomic no-clobber.
+    let rc = unsafe {
+        libc::renameatx_np(
+            transfer_dir.as_raw_fd(),
+            src_c.as_ptr(),
+            root_dir.as_raw_fd(),
+            dst_c.as_ptr(),
+            libc::RENAME_EXCL,
+        )
+    };
+    if rc == 0 {
+        verify_dir_entry_identity(root_dir, dst_name, expected_id).map_err(|e| {
+            TransferError::PostCommitFailure(format!(
+                "post-rename directory identity verification failed: {e}"
+            ))
+        })?;
+        return Ok(RenameOutcome::Renamed);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EEXIST) => Ok(RenameOutcome::AlreadyExists),
+        Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL) => Err(
+            TransferError::UnsupportedPlatform(
+                "filesystem does not support macOS renameatx_np(RENAME_EXCL) for directories".into(),
+            ),
+        ),
+        _ => Err(TransferError::Io(format!("renameatx_np(RENAME_EXCL) dir failed: {err}"))),
     }
 }
 

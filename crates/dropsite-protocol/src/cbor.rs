@@ -4,7 +4,7 @@ use std::io::Cursor;
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
-use crate::cbor_preflight::preflight_cbor_bounds;
+use crate::cbor_preflight::preflight_cbor_bounds_with_limits;
 use crate::{MAX_CBOR_COLLECTION_ITEMS, MAX_CBOR_NESTING_DEPTH, ProtocolError};
 
 /// Encode a value using deterministic CBOR (RFC 8949 §4.2.3 length-first map key ordering,
@@ -34,7 +34,13 @@ pub fn decode_bounded<T: for<'de> Deserialize<'de>>(
     bytes: &[u8],
     max_bytes: usize,
 ) -> Result<T, ProtocolError> {
-    let val = decode_value_bounded(bytes, max_bytes, false)?;
+    let val = decode_value_bounded(
+        bytes,
+        max_bytes,
+        false,
+        MAX_CBOR_NESTING_DEPTH,
+        MAX_CBOR_COLLECTION_ITEMS,
+    )?;
     val.deserialized()
         .map_err(|e| ProtocolError::Decode(e.to_string()))
 }
@@ -46,7 +52,23 @@ pub fn decode_canonical_bounded<T: Serialize + for<'de> Deserialize<'de>>(
     bytes: &[u8],
     max_bytes: usize,
 ) -> Result<T, ProtocolError> {
-    let val = decode_value_bounded(bytes, max_bytes, true)?;
+    decode_canonical_bounded_with_limits(
+        bytes,
+        max_bytes,
+        MAX_CBOR_NESTING_DEPTH,
+        MAX_CBOR_COLLECTION_ITEMS,
+    )
+}
+
+/// Strictly decode canonical deterministic CBOR with tighter per-schema depth and collection item
+/// limits enforced in zero-allocation preflight (`P2-01`).
+pub fn decode_canonical_bounded_with_limits<T: Serialize + for<'de> Deserialize<'de>>(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_depth: usize,
+    max_items: usize,
+) -> Result<T, ProtocolError> {
+    let val = decode_value_bounded(bytes, max_bytes, true, max_depth, max_items)?;
     validate_no_duplicate_keys(&val)?;
     let decoded: T = val
         .deserialized()
@@ -64,6 +86,8 @@ fn decode_value_bounded(
     bytes: &[u8],
     max_bytes: usize,
     strict_canonical: bool,
+    max_depth: usize,
+    max_items: usize,
 ) -> Result<Value, ProtocolError> {
     if bytes.len() > max_bytes {
         return Err(ProtocolError::FrameTooLarge {
@@ -71,16 +95,18 @@ fn decode_value_bounded(
             limit: max_bytes,
         });
     }
-    // P1-05: Enforce depth, collection item counts, definite lengths, and exact consumption
+    let depth_limit = max_depth.min(MAX_CBOR_NESTING_DEPTH);
+    let item_limit = max_items.min(MAX_CBOR_COLLECTION_ITEMS);
+    // P1-05 / P2-01: Enforce depth, collection item counts, definite lengths, and exact consumption
     // BEFORE `ciborium::Value` allocates any heap memory.
-    preflight_cbor_bounds(bytes, strict_canonical)?;
+    preflight_cbor_bounds_with_limits(bytes, strict_canonical, depth_limit, item_limit)?;
     let mut cursor = Cursor::new(bytes);
     let val: Value =
-        ciborium::de::from_reader_with_recursion_limit(&mut cursor, MAX_CBOR_NESTING_DEPTH)
+        ciborium::de::from_reader_with_recursion_limit(&mut cursor, depth_limit)
             .map_err(|e| match e {
-                ciborium::de::Error::RecursionLimitExceeded => ProtocolError::DepthLimitExceeded {
-                    limit: MAX_CBOR_NESTING_DEPTH,
-                },
+                ciborium::de::Error::RecursionLimitExceeded => {
+                    ProtocolError::DepthLimitExceeded { limit: depth_limit }
+                }
                 other => ProtocolError::Decode(other.to_string()),
             })?;
     if cursor.position() as usize != bytes.len() {
@@ -90,51 +116,59 @@ fn decode_value_bounded(
         )));
     }
     let mut total_items = 0usize;
-    validate_cbor_structure(&val, 0, &mut total_items)?;
+    validate_cbor_structure(&val, 0, &mut total_items, depth_limit, item_limit)?;
     Ok(val)
 }
 
 /// Recursively validate CBOR nesting depth against `MAX_CBOR_NESTING_DEPTH`.
 pub fn validate_cbor_depth(val: &Value, depth: usize) -> Result<(), ProtocolError> {
     let mut total_items = 0usize;
-    validate_cbor_structure(val, depth, &mut total_items)
+    validate_cbor_structure(
+        val,
+        depth,
+        &mut total_items,
+        MAX_CBOR_NESTING_DEPTH,
+        MAX_CBOR_COLLECTION_ITEMS,
+    )
 }
 
 fn validate_cbor_structure(
     val: &Value,
     depth: usize,
     total_items: &mut usize,
+    depth_limit: usize,
+    item_limit: usize,
 ) -> Result<(), ProtocolError> {
-    if depth > MAX_CBOR_NESTING_DEPTH {
-        return Err(ProtocolError::DepthLimitExceeded {
-            limit: MAX_CBOR_NESTING_DEPTH,
-        });
+    if depth > depth_limit {
+        return Err(ProtocolError::DepthLimitExceeded { limit: depth_limit });
     }
     match val {
         Value::Array(items) => {
             *total_items = total_items.saturating_add(items.len());
-            if *total_items > MAX_CBOR_COLLECTION_ITEMS {
+            if *total_items > item_limit {
                 return Err(ProtocolError::Decode(format!(
-                    "CBOR collection item count exceeds limit ({MAX_CBOR_COLLECTION_ITEMS})"
+                    "CBOR collection item count exceeds limit ({item_limit})"
                 )));
             }
             for item in items {
-                validate_cbor_structure(item, depth + 1, total_items)?;
+                validate_cbor_structure(item, depth + 1, total_items, depth_limit, item_limit)?;
             }
         }
         Value::Map(entries) => {
             *total_items = total_items.saturating_add(entries.len());
-            if *total_items > MAX_CBOR_COLLECTION_ITEMS {
+            if *total_items > item_limit {
                 return Err(ProtocolError::Decode(format!(
-                    "CBOR collection item count exceeds limit ({MAX_CBOR_COLLECTION_ITEMS})"
+                    "CBOR collection item count exceeds limit ({item_limit})"
                 )));
             }
             for (k, v) in entries {
-                validate_cbor_structure(k, depth + 1, total_items)?;
-                validate_cbor_structure(v, depth + 1, total_items)?;
+                validate_cbor_structure(k, depth + 1, total_items, depth_limit, item_limit)?;
+                validate_cbor_structure(v, depth + 1, total_items, depth_limit, item_limit)?;
             }
         }
-        Value::Tag(_, inner) => validate_cbor_structure(inner, depth + 1, total_items)?,
+        Value::Tag(_, inner) => {
+            validate_cbor_structure(inner, depth + 1, total_items, depth_limit, item_limit)?
+        }
         _ => {}
     }
     Ok(())

@@ -21,10 +21,23 @@ const STREAM_HASH_BUF_BYTES: usize = 64 * 1024;
 /// Hard upper bound for `finalize.cbor` journal decoding (`P1-11`).
 pub const MAX_FINALIZE_RECORD_BYTES: usize = 8 * 1024;
 
+pub use crate::folder_durability::FolderFinalizationRecord;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum FinalizationPhase {
     Finalizing,
     Completed { final_name: String },
+    /// Persisted recovery classification when identity/content matched without birth-time (`P1-10`).
+    CompletedIdentityUncertain { final_name: String, reason: String },
+    /// Persisted recovery classification when published root identity matched but tree diverged (`P1-10`).
+    PublishedContentUncertain { final_name: String, reason: String },
+}
+
+/// Backward-compatible journal enum decoding both M1.2 single-file and M1.3 folder `finalize.cbor`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoredFinalizationRecord {
+    Folder(FolderFinalizationRecord),
+    SingleFile(FinalizationRecord),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -88,32 +101,18 @@ pub fn stream_blake3_file(file: &mut File) -> Result<(u64, [u8; 32]), TransferEr
 /// Durably finalize a verified staged file with collision-safe `FinalizationRecord` persistence,
 /// pre-commit cancellation check, pinned atomic no-clobber rename, and honest OS durability reporting.
 pub fn finalize_transfer_durable(
-    root: &ConfinedReceiveRoot,
-    staged: StagedTransfer,
-    desired_name: &str,
-    total_bytes: u64,
-    expected_bao_root: [u8; 32],
-    cancel_flag: &AtomicBool,
+    root: &ConfinedReceiveRoot, staged: StagedTransfer, desired_name: &str, total_bytes: u64,
+    expected_bao_root: [u8; 32], cancel_flag: &AtomicBool,
 ) -> Result<FinalizeOutcome, TransferError> {
     finalize_transfer_durable_with_hooks(
-        root,
-        staged,
-        desired_name,
-        total_bytes,
-        expected_bao_root,
-        cancel_flag,
+        root, staged, desired_name, total_bytes, expected_bao_root, cancel_flag,
         FinalizeFaultHooks::default(),
     )
 }
 
 pub fn finalize_transfer_durable_with_hooks(
-    root: &ConfinedReceiveRoot,
-    staged: StagedTransfer,
-    desired_name: &str,
-    total_bytes: u64,
-    expected_bao_root: [u8; 32],
-    cancel_flag: &AtomicBool,
-    hooks: FinalizeFaultHooks,
+    root: &ConfinedReceiveRoot, staged: StagedTransfer, desired_name: &str, total_bytes: u64,
+    expected_bao_root: [u8; 32], cancel_flag: &AtomicBool, hooks: FinalizeFaultHooks,
 ) -> Result<FinalizeOutcome, TransferError> {
     let StagedTransfer {
         staging_key,
@@ -242,9 +241,9 @@ fn sync_all_post_rename(
     }
 }
 
-pub(crate) fn persist_record_durable(
+pub(crate) fn persist_record_durable<T: Serialize>(
     dir: &Dir,
-    record: &FinalizationRecord,
+    record: &T,
 ) -> Result<(), TransferError> {
     let mut encoded = Vec::new();
     ciborium::into_writer(record, &mut encoded)
@@ -272,7 +271,7 @@ pub(crate) fn persist_record_durable(
 }
 
 /// Bounded journal loader refusing records exceeding `MAX_FINALIZE_RECORD_BYTES` (`P1-11`).
-pub(crate) fn load_record_bounded(dir: &Dir) -> Result<FinalizationRecord, TransferError> {
+pub(crate) fn load_stored_record_bounded(dir: &Dir) -> Result<StoredFinalizationRecord, TransferError> {
     let f = dir
         .open(FINALIZE_RECORD_NAME)
         .map_err(|e| TransferError::Io(format!("open finalize.cbor failed: {e}")))?
@@ -286,6 +285,10 @@ pub(crate) fn load_record_bounded(dir: &Dir) -> Result<FinalizationRecord, Trans
             "finalize.cbor exceeds maximum bounded size ({MAX_FINALIZE_RECORD_BYTES} bytes)"
         )));
     }
-    ciborium::from_reader(bytes.as_slice())
-        .map_err(|e| TransferError::Io(format!("decode finalize.cbor failed: {e}")))
+    if let Ok(folder) = ciborium::from_reader::<FolderFinalizationRecord, _>(bytes.as_slice()) {
+        return Ok(StoredFinalizationRecord::Folder(folder));
+    }
+    let single = ciborium::from_reader::<FinalizationRecord, _>(bytes.as_slice())
+        .map_err(|e| TransferError::Io(format!("decode finalize.cbor failed: {e}")))?;
+    Ok(StoredFinalizationRecord::SingleFile(single))
 }
