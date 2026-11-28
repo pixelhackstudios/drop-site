@@ -8,11 +8,10 @@ use dropsite_protocol::{
 use dropsite_transfers::{
     BlockingIoTracker, CanonicalManifestEncoder, ConfinedReceiveRoot, FinalizeOutcome,
     FolderSendProgress, MockFreeSpaceProvider, RECEIVER_STREAM_BUFFER_BYTES,
-    ResourceBudgetManager, SENDER_STREAM_BUFFER_BYTES, STAGED_FOLDER_TREE_NAME,
-    STAGING_COORD_LOCK_NAME, STAGING_DIR_NAME, ScannedFolderPlan, StreamIoFaultHooks,
-    StreamingManifestDecoder, TransferBudgetConfig, TransferDataSink, TransferDataSource,
-    TransferError, ValidatedFolderOffer, finalize_folder_durable, recover_post_finalization_crash,
-    stream_recv_folder_verified, stream_send_folder_verified,
+    ResourceBudgetManager, SENDER_STREAM_BUFFER_BYTES, STAGED_FOLDER_TREE_NAME, STAGING_DIR_NAME,
+    ScannedFolderPlan, StreamIoFaultHooks, StreamingManifestDecoder, TransferBudgetConfig,
+    TransferDataSink, TransferDataSource, TransferError, ValidatedFolderOffer,
+    finalize_folder_durable, stream_recv_folder_verified, stream_send_folder_verified,
 };
 
 struct VecSink(Vec<u8>);
@@ -156,6 +155,8 @@ async fn test_p1_06_deep_nesting_handle_accounting_and_no_cleanup_deadlock() {
 #[test]
 fn test_p1_05_unix_hostile_destination_symlinks_locks_and_cleanup_confinement() {
     use std::os::unix::fs::symlink;
+
+    use dropsite_transfers::{STAGING_COORD_LOCK_NAME, recover_post_finalization_crash};
 
     let tmp = tempfile::tempdir().unwrap();
     let victim = tmp.path().join("victim");

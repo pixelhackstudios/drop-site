@@ -28,11 +28,11 @@ fn count_open_fds() -> Option<usize> {
 
 fn populate_deep_tree(root: &std::path::Path, depth: usize, files_per_level: usize) {
     let mut cur = root.to_path_buf();
-    for lvl in 0..depth {
-        cur = cur.join(format!("lvl_{lvl:02}"));
+    for _ in 0..depth {
+        cur = cur.join("d");
         fs::create_dir_all(&cur).unwrap();
         for f in 0..files_per_level {
-            fs::write(cur.join(format!("f_{f}.bin")), b"deep").unwrap();
+            fs::write(cur.join(format!("f{f}")), b"deep").unwrap();
         }
     }
 }

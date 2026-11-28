@@ -116,8 +116,17 @@ async fn test_p1_01_durability_wire_downgrade_on_v1_and_exact_on_v2() {
     let (mut ev_rx, mut ev_v1, mut ev_v2) =
         (core_rx.subscribe(), core_v1.subscribe(), core_v2.subscribe());
 
-    // 1. Legacy v1 session: sender receives wire-safe FileFlushedDirectorySyncUnavailable;
-    //    receiver locally records exact DirectoryAndFileSyncedWithoutFullBarrier.
+    // On Linux/macOS, combining native directory sync with the override yields
+    // `DirectoryAndFileSyncedWithoutFullBarrier`. On Windows, directory sync is natively
+    // `FileFlushedDirectorySyncUnavailable`, and the override must never promote a weaker level.
+    let expected_local = if cfg!(windows) {
+        DurabilityLevel::FileFlushedDirectorySyncUnavailable
+    } else {
+        DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier
+    };
+
+    // 1. Legacy v1 session: sender always receives wire-safe FileFlushedDirectorySyncUnavailable;
+    //    receiver locally records its exact achieved durability (`expected_local`).
     assert!(
         core_v1
             .send(1, CoreCommand::SendFile { ticket: ticket_rx.clone(), source_path: src_path.clone() })
@@ -141,14 +150,11 @@ async fn test_p1_01_durability_wire_downgrade_on_v1_and_exact_on_v2() {
         "v1 sender must receive conservative M1.2 wire durability, got {term_v1:?}"
     );
     assert!(
-        matches!(
-            term_rx_1,
-            TransferState::Completed { durability: DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier, .. }
-        ),
-        "receiver must preserve exact local durability, got {term_rx_1:?}"
+        matches!(term_rx_1, TransferState::Completed { durability, .. } if durability == expected_local),
+        "receiver must preserve exact local durability ({expected_local:?}), got {term_rx_1:?}"
     );
 
-    // 2. Modern v2 session: both sender and receiver see DirectoryAndFileSyncedWithoutFullBarrier.
+    // 2. Modern v2 session: both sender and receiver see exact achieved durability (`expected_local`).
     assert!(
         core_v2
             .send(3, CoreCommand::SendFile { ticket: ticket_rx, source_path: src_path })
@@ -165,18 +171,12 @@ async fn test_p1_01_durability_wire_downgrade_on_v1_and_exact_on_v2() {
     let term_v2 = wait_terminal(&mut ev_v2).await;
     let term_rx_2 = wait_terminal(&mut ev_rx).await;
     assert!(
-        matches!(
-            term_v2,
-            TransferState::Completed { durability: DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier, .. }
-        ),
-        "v2 sender must receive exact new durability variant, got {term_v2:?}"
+        matches!(term_v2, TransferState::Completed { durability, .. } if durability == expected_local),
+        "v2 sender must receive exact achieved durability ({expected_local:?}), got {term_v2:?}"
     );
     assert!(
-        matches!(
-            term_rx_2,
-            TransferState::Completed { durability: DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier, .. }
-        ),
-        "receiver must preserve exact local durability on v2, got {term_rx_2:?}"
+        matches!(term_rx_2, TransferState::Completed { durability, .. } if durability == expected_local),
+        "receiver must preserve exact local durability on v2 ({expected_local:?}), got {term_rx_2:?}"
     );
 
     core_v1.shutdown().await;
