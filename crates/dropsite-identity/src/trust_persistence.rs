@@ -194,4 +194,43 @@ mod tests {
         assert!(reopened.revoke_device(&id).unwrap());
         assert!(!disk.read_pending().unwrap().contains(&id));
     }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn ambiguous_grant_reports_failure_and_requires_sync_for_resume() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("trust.cbor");
+        let store = FileTrustStore::open(&path).unwrap();
+        let identity = LocalIdentity::generate("peer").unwrap();
+        let id = identity.device_id();
+        let record = TrustedDeviceRecord {
+            device_id: id,
+            user_id: identity.user_id(),
+            device_label: "peer".into(),
+            trusted_at_unix: 1,
+        };
+        FAIL_TRUST_SYNC.set(true);
+        assert!(
+            store
+                .trust_device(record.clone())
+                .unwrap_err()
+                .to_string()
+                .contains("sync trust directory")
+        );
+        assert!(
+            store.is_trusted(&id).unwrap(),
+            "ordinary trust sees the renamed file"
+        );
+        FAIL_TRUST_SYNC.set(true);
+        assert!(store.trust_generation(&id).is_err());
+        store.trust_device(record).unwrap();
+        let generation = store.trust_generation(&id).unwrap().unwrap();
+        assert_eq!(
+            FileTrustStore::open(&path)
+                .unwrap()
+                .trust_generation(&id)
+                .unwrap(),
+            Some(generation)
+        );
+    }
 }

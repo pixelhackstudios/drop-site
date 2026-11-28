@@ -191,8 +191,39 @@ fn test_two_process_cli_init_pair_ping_and_revoke() {
         String::from_utf8_lossy(&ping_out.stderr)
     );
 
+    // Revoke A from a separate CLI process while B's Core is still running.
+    let external_revoke = Command::new(bin)
+        .args([
+            "trust-revoke",
+            "--data-dir",
+            dir_b.path().to_str().unwrap(),
+            "--device-id",
+            &dev_a,
+        ])
+        .output()
+        .unwrap();
+    let denied_ping = Command::new(bin)
+        .env("DROPSITE_PASSPHRASE", "m1-test-pass")
+        .args([
+            "ping",
+            "--data-dir",
+            dir_a.path().to_str().unwrap(),
+            "--ticket",
+            &ticket_b,
+            "--loopback",
+        ])
+        .output()
+        .unwrap();
+    let listener_was_running = child_b.try_wait().unwrap().is_none();
     let _ = child_b.kill();
     let _ = child_b.wait();
+
+    assert!(listener_was_running);
+    assert!(external_revoke.status.success());
+    assert!(String::from_utf8_lossy(&external_revoke.stdout).contains("REVOKED=true"));
+    assert!(!denied_ping.status.success());
+    let denial = String::from_utf8_lossy(&denied_ping.stderr);
+    assert!(denial.contains("does not trust this device"), "{denial}");
 
     // 5. Verify trust persisted on disk and can be listed + revoked.
     let list_out = Command::new(bin)
