@@ -18,11 +18,15 @@ pub fn main() -> iced::Result {
         .with_env_filter(std::env::var("RUST_LOG").unwrap_or_else(|_| "info".into()))
         .init();
 
-    iced::application(DropSiteSpike::new, DropSiteSpike::update, DropSiteSpike::view)
-        .title("DropSite — Phase 0 Iced 0.14 Evaluation Spike")
-        .theme(DropSiteSpike::theme)
-        .subscription(DropSiteSpike::subscription)
-        .run()
+    iced::application(
+        DropSiteSpike::new,
+        DropSiteSpike::update,
+        DropSiteSpike::view,
+    )
+    .title("DropSite — Phase 0 Iced 0.14 Evaluation Spike")
+    .theme(DropSiteSpike::theme)
+    .subscription(DropSiteSpike::subscription)
+    .run()
 }
 
 struct DropSiteSpike {
@@ -110,7 +114,12 @@ impl DropSiteSpike {
                     rfd::AsyncFileDialog::new()
                         .pick_files()
                         .await
-                        .map(|handles| handles.into_iter().map(|h| h.path().to_path_buf()).collect())
+                        .map(|handles| {
+                            handles
+                                .into_iter()
+                                .map(|h| h.path().to_path_buf())
+                                .collect()
+                        })
                         .unwrap_or_default()
                 },
                 Message::FilesPicked,
@@ -134,7 +143,8 @@ impl DropSiteSpike {
                 Task::none()
             }
             Message::CommandAck(res) => {
-                self.last_command_result = format!("#{} ({}): {}", res.command_id, res.accepted, res.message);
+                self.last_command_result =
+                    format!("#{} ({}): {}", res.command_id, res.accepted, res.message);
                 Task::none()
             }
             Message::CoreEventReceived(ev) => {
@@ -161,7 +171,9 @@ impl DropSiteSpike {
 
     fn subscription(&self) -> Subscription<Message> {
         let drop_sub = iced::event::listen_with(|event, _status, _id| match event {
-            iced::Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+            iced::Event::Window(window::Event::FileDropped(path)) => {
+                Some(Message::FileDropped(path))
+            }
             _ => None,
         });
 
@@ -204,12 +216,21 @@ impl DropSiteSpike {
             progress_bar(0.0..=1.0, ratio),
             controls,
             text(format!("Last CommandResult: {}", self.last_command_result)),
-            text(format!("Dropped/Picked files: {}", self.dropped_files.len())),
-            text_editor(&self.notes).on_action(Message::EditorAction).height(140),
+            text(format!(
+                "Dropped/Picked files: {}",
+                self.dropped_files.len()
+            )),
+            text_editor(&self.notes)
+                .on_action(Message::EditorAction)
+                .height(140),
         ]
         .spacing(12);
 
-        container(content).padding(20).width(Fill).height(Fill).into()
+        container(content)
+            .padding(20)
+            .width(Fill)
+            .height(Fill)
+            .into()
     }
 
     fn take_cmd_id(&mut self) -> u64 {

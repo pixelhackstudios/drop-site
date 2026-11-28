@@ -5,7 +5,7 @@ use dropsite_transfers::{
     BudgetedFolderManifest, CanonicalManifestEncoder, ENCODER_SCRATCH_BYTES, MAX_FILENAME_BYTES,
     ManifestFileEntry, ResourceBudgetManager, StreamingManifestDecoder, TransferBudgetConfig,
     UNICODE_CASEFOLD_POLICY_VERSION, ValidatedFileName, ValidatedFolderOffer, ValidatedRelPath,
-    canonical_caseless_key, candidate_dir_name, candidate_name, compute_manifest_digest,
+    candidate_dir_name, candidate_name, canonical_caseless_key, compute_manifest_digest,
 };
 
 fn decode_manifest_via_chunks(
@@ -51,8 +51,13 @@ fn decode_manifest_via_chunks(
     let validated = ValidatedFolderOffer::validate(&h_session, &offer, &cfg)?;
     let dec_budgets = ResourceBudgetManager::new(cfg);
     let mut dec = StreamingManifestDecoder::new(validated, dec_budgets.clone())?;
-    let mut enc =
-        CanonicalManifestEncoder::new(&root_name, &v_dirs, &v_files, enc_budgets.clone(), chunk_size)?;
+    let mut enc = CanonicalManifestEncoder::new(
+        &root_name,
+        &v_dirs,
+        &v_files,
+        enc_budgets.clone(),
+        chunk_size,
+    )?;
     assert_eq!(
         enc_budgets.snapshot().reserved_manifest_memory_bytes,
         ENCODER_SCRATCH_BYTES
@@ -93,14 +98,38 @@ fn decode_manifest_via_chunks(
 
 #[test]
 fn test_unicode_d145_canonical_caseless_matching_vectors() {
-    assert_eq!(UNICODE_CASEFOLD_POLICY_VERSION, "Unicode-18.0.0-D145-ICU4X-2.4.0");
-    assert_eq!(canonical_caseless_key("σ.txt"), canonical_caseless_key("ς.txt"));
-    assert_eq!(canonical_caseless_key("σ.txt"), canonical_caseless_key("Σ.txt"));
-    assert_eq!(canonical_caseless_key("S.txt"), canonical_caseless_key("ſ.txt"));
-    assert_eq!(canonical_caseless_key("Straße.txt"), canonical_caseless_key("STRASSE.txt"));
-    assert_eq!(canonical_caseless_key("STRAẞE.txt"), canonical_caseless_key("strasse.txt"));
-    assert_eq!(canonical_caseless_key("caf\u{00E9}.txt"), canonical_caseless_key("cafe\u{0301}.txt"));
-    assert_eq!(canonical_caseless_key("CAF\u{00C9}.txt"), canonical_caseless_key("cafe\u{0301}.txt"));
+    assert_eq!(
+        UNICODE_CASEFOLD_POLICY_VERSION,
+        "Unicode-18.0.0-D145-ICU4X-2.4.0"
+    );
+    assert_eq!(
+        canonical_caseless_key("σ.txt"),
+        canonical_caseless_key("ς.txt")
+    );
+    assert_eq!(
+        canonical_caseless_key("σ.txt"),
+        canonical_caseless_key("Σ.txt")
+    );
+    assert_eq!(
+        canonical_caseless_key("S.txt"),
+        canonical_caseless_key("ſ.txt")
+    );
+    assert_eq!(
+        canonical_caseless_key("Straße.txt"),
+        canonical_caseless_key("STRASSE.txt")
+    );
+    assert_eq!(
+        canonical_caseless_key("STRAẞE.txt"),
+        canonical_caseless_key("strasse.txt")
+    );
+    assert_eq!(
+        canonical_caseless_key("caf\u{00E9}.txt"),
+        canonical_caseless_key("cafe\u{0301}.txt")
+    );
+    assert_eq!(
+        canonical_caseless_key("CAF\u{00C9}.txt"),
+        canonical_caseless_key("cafe\u{0301}.txt")
+    );
     assert_eq!(
         canonical_caseless_key("\u{0390}.txt"),
         canonical_caseless_key("\u{03B9}\u{0308}\u{0301}.txt")
@@ -164,17 +193,40 @@ fn test_manifest_rejects_unicode_case_prefix_ordering_parent_and_hostile_paths()
         "photos/trail ",
         "photos/trail.",
     ] {
-        assert!(ValidatedRelPath::parse(bad, 64).is_err(), "expected rejection for `{bad}`");
+        assert!(
+            ValidatedRelPath::parse(bad, 64).is_err(),
+            "expected rejection for `{bad}`"
+        );
     }
-    let deep = (0..65).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/");
+    let deep = (0..65)
+        .map(|i| format!("d{i}"))
+        .collect::<Vec<_>>()
+        .join("/");
     assert!(ValidatedRelPath::parse(&deep, 64).is_err());
 
-    assert!(decode_manifest_via_chunks("root", &[], &[("README.txt", 1), ("Readme.txt", 1)], 64).is_err());
+    assert!(
+        decode_manifest_via_chunks("root", &[], &[("README.txt", 1), ("Readme.txt", 1)], 64)
+            .is_err()
+    );
     assert!(decode_manifest_via_chunks("root", &[], &[("ς.txt", 1), ("σ.txt", 1)], 64).is_err());
     assert!(decode_manifest_via_chunks("root", &[], &[("S.txt", 1), ("ſ.txt", 1)], 64).is_err());
-    assert!(decode_manifest_via_chunks("root", &[], &[("STRASSE.txt", 1), ("Straße.txt", 1)], 64).is_err());
-    assert!(decode_manifest_via_chunks("root", &[], &[("cafe\u{0301}.txt", 1), ("caf\u{00E9}.txt", 1)], 64).is_err());
-    assert!(decode_manifest_via_chunks("root", &["photos", "photos/2026"], &[("photos", 10)], 64).is_err());
+    assert!(
+        decode_manifest_via_chunks("root", &[], &[("STRASSE.txt", 1), ("Straße.txt", 1)], 64)
+            .is_err()
+    );
+    assert!(
+        decode_manifest_via_chunks(
+            "root",
+            &[],
+            &[("cafe\u{0301}.txt", 1), ("caf\u{00E9}.txt", 1)],
+            64
+        )
+        .is_err()
+    );
+    assert!(
+        decode_manifest_via_chunks("root", &["photos", "photos/2026"], &[("photos", 10)], 64)
+            .is_err()
+    );
     assert!(decode_manifest_via_chunks("root", &["photos"], &[("Photos", 10)], 64).is_err());
     assert!(decode_manifest_via_chunks("root", &[], &[("photos/holiday.jpg", 10)], 64).is_err());
     assert!(decode_manifest_via_chunks("root", &[], &[("b.txt", 1), ("a.txt", 1)], 64).is_err());

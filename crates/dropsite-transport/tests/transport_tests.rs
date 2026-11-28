@@ -136,7 +136,10 @@ async fn test_iroh_lan_connect_key_export_and_egress() {
             external_remotes,
         } => {
             assert!(*samples_taken >= 1);
-            assert!(external_remotes.is_empty(), "external remotes: {external_remotes:?}");
+            assert!(
+                external_remotes.is_empty(),
+                "external remotes: {external_remotes:?}"
+            );
         }
         EgressObservation::Unsupported { .. } => {
             assert!(!obs.is_verified_clean());

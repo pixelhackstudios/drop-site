@@ -96,7 +96,8 @@ pub async fn stream_recv_folder_verified<S: TransferDataSource>(
         let open_tok = io_tracker.begin();
         let (next_cache, staged_file, file_permit) = tokio::task::spawn_blocking(move || {
             let _tok = open_tok;
-            let (f, p) = staged_c.create_staged_file_exclusive(&rel_path, &mut dir_cache, &budgets_c)?;
+            let (f, p) =
+                staged_c.create_staged_file_exclusive(&rel_path, &mut dir_cache, &budgets_c)?;
             Ok::<_, TransferError>((dir_cache, f, p))
         })
         .await

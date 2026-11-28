@@ -171,7 +171,9 @@ impl TransferRegistry {
         let mut count = 0;
         for ctrl in self.controls.values_mut() {
             if ctrl.peer_device_id.as_ref() == Some(peer_id) {
-                let _ = ctrl.cancel_tx.send(Some(TransferCancelReason::TrustRevoked));
+                let _ = ctrl
+                    .cancel_tx
+                    .send(Some(TransferCancelReason::TrustRevoked));
                 if let Some(tx) = ctrl.consent_tx.take() {
                     let _ = tx.send(false);
                 }

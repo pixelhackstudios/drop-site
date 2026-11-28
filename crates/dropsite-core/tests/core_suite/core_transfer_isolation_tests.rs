@@ -50,33 +50,61 @@ async fn test_capability_advertisement_default_enabled_and_opt_out_disabled() {
     let core_default = start_core_with_config(
         id_b1,
         Arc::new(FileTrustStore::ephemeral()),
-        CoreConfig { transport: loopback_cfg(), ..CoreConfig::default() },
+        CoreConfig {
+            transport: loopback_cfg(),
+            ..CoreConfig::default()
+        },
     )
     .await
     .unwrap();
-    let t_def = ConnectionTicket::decode_string(&core_default.snapshot().connection_ticket).unwrap();
+    let t_def =
+        ConnectionTicket::decode_string(&core_default.snapshot().connection_ticket).unwrap();
     let ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn = ep.connect_ticket(&t_def).await.unwrap();
-    let v_def = run_identity_handshake_with_caps(&conn, ep.local_principal(), &id_a, HandshakeRole::Initiator, true)
-        .await
-        .unwrap();
-    assert!(v_def.remote_caps.contains(&Capability::SingleFileTransferV1));
+    let v_def = run_identity_handshake_with_caps(
+        &conn,
+        ep.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        v_def
+            .remote_caps
+            .contains(&Capability::SingleFileTransferV1)
+    );
     core_default.shutdown().await;
 
     // Explicit opt-out: advertise_single_file_transfer = false suppresses capability.
     let core_off = start_core_with_config(
         id_b2,
         Arc::new(FileTrustStore::ephemeral()),
-        CoreConfig { transport: loopback_cfg(), advertise_single_file_transfer: false, ..CoreConfig::default() },
+        CoreConfig {
+            transport: loopback_cfg(),
+            advertise_single_file_transfer: false,
+            ..CoreConfig::default()
+        },
     )
     .await
     .unwrap();
     let t_off = ConnectionTicket::decode_string(&core_off.snapshot().connection_ticket).unwrap();
     let conn_off = ep.connect_ticket(&t_off).await.unwrap();
-    let v_off = run_identity_handshake_with_caps(&conn_off, ep.local_principal(), &id_a, HandshakeRole::Initiator, false)
-        .await
-        .unwrap();
-    assert!(!v_off.remote_caps.contains(&Capability::SingleFileTransferV1));
+    let v_off = run_identity_handshake_with_caps(
+        &conn_off,
+        ep.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !v_off
+            .remote_caps
+            .contains(&Capability::SingleFileTransferV1)
+    );
     ep.close().await;
     core_off.shutdown().await;
 }
@@ -86,7 +114,10 @@ async fn test_same_trusted_peer_same_transfer_id_across_two_connections_isolated
     let recv_dir = tempfile::tempdir().unwrap();
     let id_a = LocalIdentity::generate("sender").unwrap();
     let id_b = LocalIdentity::generate("receiver").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
 
     let core_b = start_core_with_config(
@@ -96,7 +127,10 @@ async fn test_same_trusted_peer_same_transfer_id_across_two_connections_isolated
             transport: loopback_cfg(),
             receive_dir: Some(recv_dir.path().to_path_buf()),
             advertise_single_file_transfer: true,
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
@@ -109,11 +143,27 @@ async fn test_same_trusted_peer_same_transfer_id_across_two_connections_isolated
     // Two distinct authenticated connections from the SAME trusted device id_a.
     let ep1 = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn1 = ep1.connect_ticket(&ticket).await.unwrap();
-    run_identity_handshake_with_caps(&conn1, ep1.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
+    run_identity_handshake_with_caps(
+        &conn1,
+        ep1.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
 
     let ep2 = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn2 = ep2.connect_ticket(&ticket).await.unwrap();
-    run_identity_handshake_with_caps(&conn2, ep2.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
+    run_identity_handshake_with_caps(
+        &conn2,
+        ep2.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
 
     let offer = TransferOffer {
         version: PROTOCOL_VERSION_V1,
@@ -124,38 +174,92 @@ async fn test_same_trusted_peer_same_transfer_id_across_two_connections_isolated
     };
 
     let (mut s1, mut r1) = conn1.open_bi().await.unwrap();
-    write_stream_kind(&mut s1, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
-    write_cbor_frame(&mut s1, &TransferMessage::Offer(offer.clone()), MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    write_stream_kind(&mut s1, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
+    write_cbor_frame(
+        &mut s1,
+        &TransferMessage::Offer(offer.clone()),
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
     let lid1 = wait_offer_id(&mut ev_b).await;
 
     // Duplicate on SAME connection -> rejected with DuplicateTransferId without overwriting lid1.
     let (mut s1_dup, mut r1_dup) = conn1.open_bi().await.unwrap();
-    write_stream_kind(&mut s1_dup, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
-    write_cbor_frame(&mut s1_dup, &TransferMessage::Offer(offer.clone()), MAX_CONTROL_FRAME_BYTES).await.unwrap();
-    let dup: TransferMessage = read_cbor_frame(&mut r1_dup, MAX_CONTROL_FRAME_BYTES).await.unwrap();
-    assert!(matches!(dup, TransferMessage::Reject(r) if r.reason == TransferRejectReason::DuplicateTransferId));
+    write_stream_kind(&mut s1_dup, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
+    write_cbor_frame(
+        &mut s1_dup,
+        &TransferMessage::Offer(offer.clone()),
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
+    let dup: TransferMessage = read_cbor_frame(&mut r1_dup, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
+    assert!(
+        matches!(dup, TransferMessage::Reject(r) if r.reason == TransferRejectReason::DuplicateTransferId)
+    );
 
     // Same transfer_id on Connection 2 (distinct h_id) -> distinct local_id_2!
     let (mut s2, _r2) = conn2.open_bi().await.unwrap();
-    write_stream_kind(&mut s2, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
-    write_cbor_frame(&mut s2, &TransferMessage::Offer(offer), MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    write_stream_kind(&mut s2, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
+    write_cbor_frame(
+        &mut s2,
+        &TransferMessage::Offer(offer),
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
     let lid2 = wait_offer_id(&mut ev_b).await;
     assert_ne!(lid1, lid2);
 
     // Cancelling Connection 2 MUST NOT affect Connection 1's pending offer!
     write_cbor_frame(
         &mut s2,
-        &TransferMessage::Cancel(TransferCancel { transfer_id: shared_tid, reason: TransferCancelReason::UserCancelled }),
+        &TransferMessage::Cancel(TransferCancel {
+            transfer_id: shared_tid,
+            reason: TransferCancelReason::UserCancelled,
+        }),
         MAX_CONTROL_FRAME_BYTES,
     )
     .await
     .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
-    assert!(core_b.snapshot().pending_transfer_offers.contains_key(&lid1));
-    assert!(!core_b.snapshot().pending_transfer_offers.contains_key(&lid2));
+    assert!(
+        core_b
+            .snapshot()
+            .pending_transfer_offers
+            .contains_key(&lid1)
+    );
+    assert!(
+        !core_b
+            .snapshot()
+            .pending_transfer_offers
+            .contains_key(&lid2)
+    );
 
-    assert!(core_b.send(1, CoreCommand::RespondToTransferOffer { local_id: lid1, accept: false }).await.accepted);
-    let rej: TransferMessage = read_cbor_frame(&mut r1, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    assert!(
+        core_b
+            .send(
+                1,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid1,
+                    accept: false
+                }
+            )
+            .await
+            .accepted
+    );
+    let rej: TransferMessage = read_cbor_frame(&mut r1, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     assert!(matches!(rej, TransferMessage::Reject(_)));
 
     ep1.close().await;
@@ -171,14 +275,20 @@ async fn test_trust_revocation_terminates_pending_and_active_transfers() {
     let id_a = LocalIdentity::generate("alice").unwrap();
     let dev_a = id_a.device_id();
     let id_b = LocalIdentity::generate("bob").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
 
     let cfg_b = CoreConfig {
         transport: loopback_cfg(),
         receive_dir: Some(recv_dir.path().to_path_buf()),
         advertise_single_file_transfer: true,
-        transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+        transfer_budgets: TransferBudgetConfig {
+            min_free_space_bytes: 1024,
+            ..Default::default()
+        },
         ..CoreConfig::default()
     };
     let core_b = start_core_with_config(id_b, trust_b, cfg_b).await.unwrap();
@@ -188,9 +298,19 @@ async fn test_trust_revocation_terminates_pending_and_active_transfers() {
     // Use a controlled peer holding transfer 2 in Preparing while transfer 1 stays PendingConsent.
     let ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn = ep.connect_ticket(&ticket_b).await.unwrap();
-    run_identity_handshake_with_caps(&conn, ep.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
+    run_identity_handshake_with_caps(
+        &conn,
+        ep.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
     let (mut s1, _r1) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut s1, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
+    write_stream_kind(&mut s1, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
     write_cbor_frame(
         &mut s1,
         &TransferMessage::Offer(TransferOffer {
@@ -201,11 +321,15 @@ async fn test_trust_revocation_terminates_pending_and_active_transfers() {
             chunk_group_log: BAO_CHUNK_GROUP_LOG,
         }),
         MAX_CONTROL_FRAME_BYTES,
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     let _lid1 = wait_offer_id(&mut ev_b).await;
 
     let (mut s2, mut r2) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut s2, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
+    write_stream_kind(&mut s2, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
     write_cbor_frame(
         &mut s2,
         &TransferMessage::Offer(TransferOffer {
@@ -216,16 +340,36 @@ async fn test_trust_revocation_terminates_pending_and_active_transfers() {
             chunk_group_log: BAO_CHUNK_GROUP_LOG,
         }),
         MAX_CONTROL_FRAME_BYTES,
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     let lid2 = wait_offer_id(&mut ev_b).await;
-    assert!(core_b.send(3, CoreCommand::RespondToTransferOffer { local_id: lid2, accept: true }).await.accepted);
-    let acc: TransferMessage = read_cbor_frame(&mut r2, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    assert!(
+        core_b
+            .send(
+                3,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid2,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
+    let acc: TransferMessage = read_cbor_frame(&mut r2, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     assert!(matches!(acc, TransferMessage::Accept(_)));
     tokio::time::sleep(Duration::from_millis(40)).await;
     assert_eq!(core_b.budget_snapshot().active_transfers, 1);
     assert_eq!(core_b.budget_snapshot().active_pending_offers, 1);
 
-    assert!(core_b.send(4, CoreCommand::RevokeTrust { device_id: dev_a }).await.accepted);
+    assert!(
+        core_b
+            .send(4, CoreCommand::RevokeTrust { device_id: dev_a })
+            .await
+            .accepted
+    );
     tokio::time::sleep(Duration::from_millis(120)).await;
     let snap_b = core_b.snapshot();
     assert!(snap_b.pending_transfer_offers.is_empty() && snap_b.active_transfers.is_empty());

@@ -101,14 +101,13 @@ fn decode_value_bounded(
     // BEFORE `ciborium::Value` allocates any heap memory.
     preflight_cbor_bounds_with_limits(bytes, strict_canonical, depth_limit, item_limit)?;
     let mut cursor = Cursor::new(bytes);
-    let val: Value =
-        ciborium::de::from_reader_with_recursion_limit(&mut cursor, depth_limit)
-            .map_err(|e| match e {
-                ciborium::de::Error::RecursionLimitExceeded => {
-                    ProtocolError::DepthLimitExceeded { limit: depth_limit }
-                }
-                other => ProtocolError::Decode(other.to_string()),
-            })?;
+    let val: Value = ciborium::de::from_reader_with_recursion_limit(&mut cursor, depth_limit)
+        .map_err(|e| match e {
+            ciborium::de::Error::RecursionLimitExceeded => {
+                ProtocolError::DepthLimitExceeded { limit: depth_limit }
+            }
+            other => ProtocolError::Decode(other.to_string()),
+        })?;
     if cursor.position() as usize != bytes.len() {
         return Err(ProtocolError::Decode(format!(
             "trailing bytes after CBOR value ({} unread)",

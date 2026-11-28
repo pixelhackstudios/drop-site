@@ -39,10 +39,15 @@ pub(crate) fn preflight_cbor_bounds_with_limits(
 
         if matches!(header, Header::Break) {
             if depth == 0 {
-                return Err(ProtocolError::Decode("unexpected CBOR break at root".into()));
+                return Err(ProtocolError::Decode(
+                    "unexpected CBOR break at root".into(),
+                ));
             }
             match stack[depth - 1] {
-                Frame::ArrayIndef | Frame::MapIndef { expecting_value: false } => {
+                Frame::ArrayIndef
+                | Frame::MapIndef {
+                    expecting_value: false,
+                } => {
                     depth -= 1;
                     finish_item(&mut stack, &mut depth);
                     if depth == 0 {
@@ -80,11 +85,27 @@ pub(crate) fn preflight_cbor_bounds_with_limits(
                 finish_item(&mut stack, &mut depth);
             }
             Header::Bytes(len) => {
-                skip_bytes(&mut dec, len, remaining, strict_canonical, &mut total_items, item_limit, &mut scratch)?;
+                skip_bytes(
+                    &mut dec,
+                    len,
+                    remaining,
+                    strict_canonical,
+                    &mut total_items,
+                    item_limit,
+                    &mut scratch,
+                )?;
                 finish_item(&mut stack, &mut depth);
             }
             Header::Text(len) => {
-                skip_text(&mut dec, len, remaining, strict_canonical, &mut total_items, item_limit, &mut scratch)?;
+                skip_text(
+                    &mut dec,
+                    len,
+                    remaining,
+                    strict_canonical,
+                    &mut total_items,
+                    item_limit,
+                    &mut scratch,
+                )?;
                 finish_item(&mut stack, &mut depth);
             }
             Header::Tag(_) => {
@@ -136,7 +157,9 @@ pub(crate) fn preflight_cbor_bounds_with_limits(
                 push_frame(
                     &mut stack,
                     &mut depth,
-                    Frame::MapIndef { expecting_value: false },
+                    Frame::MapIndef {
+                        expecting_value: false,
+                    },
                     depth_limit,
                 )?;
             }
@@ -209,7 +232,9 @@ fn skip_bytes(
 ) -> Result<(), ProtocolError> {
     match len {
         Some(n) if n > remaining => {
-            return Err(ProtocolError::Decode("CBOR bytes length exceeds frame".into()));
+            return Err(ProtocolError::Decode(
+                "CBOR bytes length exceeds frame".into(),
+            ));
         }
         None if strict_canonical => {
             return Err(ProtocolError::Decode(
@@ -246,7 +271,9 @@ fn skip_text(
 ) -> Result<(), ProtocolError> {
     match len {
         Some(n) if n > remaining => {
-            return Err(ProtocolError::Decode("CBOR text length exceeds frame".into()));
+            return Err(ProtocolError::Decode(
+                "CBOR text length exceeds frame".into(),
+            ));
         }
         None if strict_canonical => {
             return Err(ProtocolError::Decode(

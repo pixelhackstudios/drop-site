@@ -46,7 +46,14 @@ pub(crate) async fn run_outbound_folder_transfer(
     let initial_cancel = *cancel_rx.borrow();
     if let Some(reason) = initial_cancel {
         drop(prep_permit);
-        finalize_transfer_record(&shared, view, TransferState::Cancelled { reason: format!("{reason:?}") }).await;
+        finalize_transfer_record(
+            &shared,
+            view,
+            TransferState::Cancelled {
+                reason: format!("{reason:?}"),
+            },
+        )
+        .await;
         return;
     }
 
@@ -98,7 +105,14 @@ pub(crate) async fn run_outbound_folder_transfer(
 
     let Ok(_conn_permit) = shared.budgets.try_acquire_connection() else {
         drop(prep_permit);
-        finalize_transfer_record(&shared, view, TransferState::Failed { reason: "max_connections reached".into() }).await;
+        finalize_transfer_record(
+            &shared,
+            view,
+            TransferState::Failed {
+                reason: "max_connections reached".into(),
+            },
+        )
+        .await;
         return;
     };
     let conn = tokio::select! {
@@ -144,7 +158,11 @@ pub(crate) async fn run_outbound_folder_transfer(
     let peer_id = verified.remote_cert.device_id;
     view.peer_device_id = peer_id;
     view.peer_label = verified.remote_cert.device_label.clone();
-    let wire_key = WireTransferKey { peer_device_id: peer_id, session_h_id: verified.h_id, transfer_id };
+    let wire_key = WireTransferKey {
+        peer_device_id: peer_id,
+        session_h_id: verified.h_id,
+        transfer_id,
+    };
     let attach_res = {
         let mut reg = shared.transfer_registry.lock().await;
         reg.attach_outbound_wire_if_trusted(view.local_id, wire_key, || {
@@ -156,26 +174,57 @@ pub(crate) async fn run_outbound_folder_transfer(
         Err(RegisterError::NotTrusted) => {
             conn.close(6, b"local-not-trusted");
             drop(prep_permit);
-            finalize_transfer_record(&shared, view, TransferState::Failed { reason: "remote peer is not locally trusted".into() }).await;
+            finalize_transfer_record(
+                &shared,
+                view,
+                TransferState::Failed {
+                    reason: "remote peer is not locally trusted".into(),
+                },
+            )
+            .await;
             return;
         }
         Err(RegisterError::Cancelled(r)) => {
             conn.close(5, b"transfer-cancelled");
             drop(prep_permit);
-            finalize_transfer_record(&shared, view, TransferState::Cancelled { reason: format!("{r:?}") }).await;
+            finalize_transfer_record(
+                &shared,
+                view,
+                TransferState::Cancelled {
+                    reason: format!("{r:?}"),
+                },
+            )
+            .await;
             return;
         }
         Err(_) => {
             drop(prep_permit);
-            finalize_transfer_record(&shared, view, TransferState::Failed { reason: "failed to bind outbound folder transfer".into() }).await;
+            finalize_transfer_record(
+                &shared,
+                view,
+                TransferState::Failed {
+                    reason: "failed to bind outbound folder transfer".into(),
+                },
+            )
+            .await;
             return;
         }
     }
-    mutate_snapshot(&shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
+    mutate_snapshot(&shared, |st| {
+        st.active_transfers.insert(view.local_id, view.clone());
+    })
+    .await;
 
     if !verified.supports_folder_transfer() {
         drop(prep_permit);
-        finalize_transfer_record(&shared, view, TransferState::Rejected { reason: "UnsupportedCapability".into() }).await;
+        finalize_transfer_record(
+            &shared,
+            view,
+            TransferState::Rejected {
+                reason: "UnsupportedCapability".into(),
+            },
+        )
+        .await;
         return;
     }
 
@@ -198,9 +247,19 @@ pub(crate) async fn run_outbound_folder_transfer(
             }
         }
     };
-    if let Err(e) = write_stream_kind_with_timeout(&mut raw_send, STREAM_KIND_FOLDER_CONTROL, setup_timeout).await {
+    if let Err(e) =
+        write_stream_kind_with_timeout(&mut raw_send, STREAM_KIND_FOLDER_CONTROL, setup_timeout)
+            .await
+    {
         drop(prep_permit);
-        finalize_transfer_record(&shared, view, TransferState::Failed { reason: e.to_string() }).await;
+        finalize_transfer_record(
+            &shared,
+            view,
+            TransferState::Failed {
+                reason: e.to_string(),
+            },
+        )
+        .await;
         return;
     }
     let mut send = FolderControlFrameWriter::new(raw_send, MAX_CONTROL_FRAME_BYTES);
@@ -217,16 +276,34 @@ pub(crate) async fn run_outbound_folder_transfer(
     };
     let Ok(mut fsm) = SenderFolderFsm::new(verified.h_id, offer.clone()) else {
         drop(prep_permit);
-        finalize_transfer_record(&shared, view, TransferState::Failed { reason: "failed to construct folder offer FSM".into() }).await;
+        finalize_transfer_record(
+            &shared,
+            view,
+            TransferState::Failed {
+                reason: "failed to construct folder offer FSM".into(),
+            },
+        )
+        .await;
         return;
     };
-    if let Err(e) = send.write_cbor(&FolderMessage::Offer(offer), setup_timeout).await {
+    if let Err(e) = send
+        .write_cbor(&FolderMessage::Offer(offer), setup_timeout)
+        .await
+    {
         drop(prep_permit);
-        finalize_transfer_record(&shared, view, TransferState::Failed { reason: e.to_string() }).await;
+        finalize_transfer_record(
+            &shared,
+            view,
+            TransferState::Failed {
+                reason: e.to_string(),
+            },
+        )
+        .await;
         return;
     }
 
-    let mut ctrl_rx = FolderControlFrameReader::new(recv, MAX_CONTROL_FRAME_BYTES, shared.budgets.clone());
+    let mut ctrl_rx =
+        FolderControlFrameReader::new(recv, MAX_CONTROL_FRAME_BYTES, shared.budgets.clone());
     let final_state = tokio::select! {
         biased;
         Ok(()) = cancel_rx.changed() => {

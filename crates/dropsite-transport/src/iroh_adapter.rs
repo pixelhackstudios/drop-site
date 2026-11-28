@@ -123,7 +123,9 @@ impl IrohEndpoint {
                 if sa.ip().is_unspecified() {
                     let lo = match sa {
                         SocketAddr::V4(v4) => SocketAddr::from(([127, 0, 0, 1], v4.port())),
-                        SocketAddr::V6(v6) => SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], v6.port())),
+                        SocketAddr::V6(v6) => {
+                            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], v6.port()))
+                        }
                     };
                     direct_addrs.push(lo);
                 } else if self.policy.permits_addr(sa.ip()) {
@@ -225,7 +227,9 @@ impl IrohEndpoint {
                             continue;
                         }
                         if !seen.contains_key(&principal) && seen.len() >= MAX_DISCOVERED_PEERS {
-                            warn!("discovery peer cap ({MAX_DISCOVERED_PEERS}) reached; dropping announcement");
+                            warn!(
+                                "discovery peer cap ({MAX_DISCOVERED_PEERS}) reached; dropping announcement"
+                            );
                             continue;
                         }
                         let direct_addrs: Vec<SocketAddr> = endpoint_info

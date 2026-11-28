@@ -40,8 +40,16 @@ pub(crate) async fn run_post_consent_receiver(
 
     // P1-02: Query live free space off async workers and atomically reserve staging space.
     let Some(receive_dir) = shared.config.receive_dir.clone() else {
-        send_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
-        return TransferState::Rejected { reason: "InsufficientStorage".into() };
+        send_reject(
+            send,
+            tid,
+            TransferRejectReason::InsufficientStorage,
+            setup_timeout,
+        )
+        .await;
+        return TransferState::Rejected {
+            reason: "InsufficientStorage".into(),
+        };
     };
     let fs = shared.free_space.clone();
     let dir_for_space = receive_dir.clone();
@@ -57,13 +65,29 @@ pub(crate) async fn run_post_consent_receiver(
     })
     .await;
     let Ok(Ok((avail, avail_inodes, share_fs))) = avail_and_shared else {
-        send_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
-        return TransferState::Rejected { reason: "InsufficientStorage".into() };
+        send_reject(
+            send,
+            tid,
+            TransferRejectReason::InsufficientStorage,
+            setup_timeout,
+        )
+        .await;
+        return TransferState::Rejected {
+            reason: "InsufficientStorage".into(),
+        };
     };
 
     let Ok(_active_permit) = shared.budgets.try_acquire_active_transfer() else {
-        send_reject(send, tid, TransferRejectReason::ResourceLimit, setup_timeout).await;
-        return TransferState::Rejected { reason: "ResourceLimit".into() };
+        send_reject(
+            send,
+            tid,
+            TransferRejectReason::ResourceLimit,
+            setup_timeout,
+        )
+        .await;
+        return TransferState::Rejected {
+            reason: "ResourceLimit".into(),
+        };
     };
     let Ok(_staging_permit) = shared.budgets.try_reserve_staging_and_inodes(
         view.total_bytes,
@@ -72,8 +96,16 @@ pub(crate) async fn run_post_consent_receiver(
         avail_inodes,
         share_fs,
     ) else {
-        send_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
-        return TransferState::Rejected { reason: "InsufficientStorage".into() };
+        send_reject(
+            send,
+            tid,
+            TransferRejectReason::InsufficientStorage,
+            setup_timeout,
+        )
+        .await;
+        return TransferState::Rejected {
+            reason: "InsufficientStorage".into(),
+        };
     };
 
     // P1-01 & P1-07: Serialized activation boundary AFTER async free-space I/O and resource
@@ -88,25 +120,38 @@ pub(crate) async fn run_post_consent_receiver(
         Ok(()) => {}
         Err(RegisterError::NotTrusted) => {
             send_reject(send, tid, TransferRejectReason::NotTrusted, setup_timeout).await;
-            return TransferState::Cancelled { reason: "TrustRevoked".into() };
+            return TransferState::Cancelled {
+                reason: "TrustRevoked".into(),
+            };
         }
         Err(RegisterError::Cancelled(reason)) => {
             send_transfer_cancel(send, tid, reason, setup_timeout).await;
-            return TransferState::Cancelled { reason: format!("{reason:?}") };
+            return TransferState::Cancelled {
+                reason: format!("{reason:?}"),
+            };
         }
-        Err(_) => return TransferState::Cancelled { reason: "transfer no longer active".into() },
+        Err(_) => {
+            return TransferState::Cancelled {
+                reason: "transfer no longer active".into(),
+            };
+        }
     }
 
     let Ok(accept) = fsm.on_local_accept() else {
-        return TransferState::Failed { reason: "invalid accept state".into() };
+        return TransferState::Failed {
+            reason: "invalid accept state".into(),
+        };
     };
     let accept_msg = TransferMessage::Accept(accept);
-    if let Err(abort) = write_control_cancellable(send, &accept_msg, setup_timeout, cancel_rx).await {
+    if let Err(abort) = write_control_cancellable(send, &accept_msg, setup_timeout, cancel_rx).await
+    {
         return match abort {
-            ControlWriteAbort::Cancelled(r) => TransferState::Cancelled { reason: format!("{r:?}") },
-            ControlWriteAbort::Error(e) => {
-                TransferState::Failed { reason: format!("send TransferAccept failed: {e}") }
-            }
+            ControlWriteAbort::Cancelled(r) => TransferState::Cancelled {
+                reason: format!("{r:?}"),
+            },
+            ControlWriteAbort::Error(e) => TransferState::Failed {
+                reason: format!("send TransferAccept failed: {e}"),
+            },
         };
     }
     drop(pending_permit);
@@ -147,7 +192,9 @@ pub(crate) async fn handle_inbound_transfer_data(
     mut recv: IrohRecvStream,
     _admission_permit: StreamAdmissionPermit,
 ) {
-    if !shared.config.advertise_single_file_transfer || !shared.trust.is_trusted(&peer_id).unwrap_or(false) {
+    if !shared.config.advertise_single_file_transfer
+        || !shared.trust.is_trusted(&peer_id).unwrap_or(false)
+    {
         let _ = recv.stop(1);
         return;
     }
@@ -196,7 +243,10 @@ pub(crate) async fn send_reject(
     reason: TransferRejectReason,
     timeout: Duration,
 ) {
-    let msg = TransferMessage::Reject(TransferReject { transfer_id, reason });
+    let msg = TransferMessage::Reject(TransferReject {
+        transfer_id,
+        reason,
+    });
     let _ = write_cbor_frame_with_timeout(send, &msg, MAX_CONTROL_FRAME_BYTES, timeout).await;
     let _ = send.finish();
     let _ = tokio::time::timeout(Duration::from_millis(250), send.wait_acknowledged()).await;
@@ -210,7 +260,10 @@ pub(crate) async fn send_transfer_cancel(
 ) {
     let _ = write_cbor_frame_with_timeout(
         send,
-        &TransferMessage::Cancel(TransferCancel { transfer_id, reason }),
+        &TransferMessage::Cancel(TransferCancel {
+            transfer_id,
+            reason,
+        }),
         MAX_CONTROL_FRAME_BYTES,
         timeout,
     )

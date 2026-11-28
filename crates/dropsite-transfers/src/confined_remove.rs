@@ -4,7 +4,9 @@ use std::sync::{Condvar, Mutex};
 
 use cap_std::fs::Dir;
 
-use crate::budget_config::{DEFAULT_EMERGENCY_CLEANUP_HANDLE_ALLOWANCE, MAX_CLEANUP_HANDLES_PER_OP};
+use crate::budget_config::{
+    DEFAULT_EMERGENCY_CLEANUP_HANDLE_ALLOWANCE, MAX_CLEANUP_HANDLES_PER_OP,
+};
 use crate::platform::{
     OpenChildDirOutcome, open_child_dir_nofollow_classified, remove_non_dir_or_reparse_entry,
 };
@@ -48,14 +50,22 @@ impl EmergencyCleanupAllowance {
         }
     }
 
-    pub(crate) fn max_handles(&self) -> usize { self.max_handles }
+    pub(crate) fn max_handles(&self) -> usize {
+        self.max_handles
+    }
 
     pub(crate) fn active_handles(&self) -> usize {
-        self.state.lock().expect("cleanup allowance lock poisoned").active_handles
+        self.state
+            .lock()
+            .expect("cleanup allowance lock poisoned")
+            .active_handles
     }
 
     pub(crate) fn peak_handles(&self) -> usize {
-        self.state.lock().expect("cleanup allowance lock poisoned").peak_handles
+        self.state
+            .lock()
+            .expect("cleanup allowance lock poisoned")
+            .peak_handles
     }
 
     pub(crate) fn enter_op(&self) -> CleanupOpGuard<'_> {
@@ -64,7 +74,10 @@ impl EmergencyCleanupAllowance {
             st = self.cv.wait(st).expect("cleanup allowance lock poisoned");
         }
         st.active_ops += 1;
-        CleanupOpGuard { allowance: self, op_handles: Cell::new(0) }
+        CleanupOpGuard {
+            allowance: self,
+            op_handles: Cell::new(0),
+        }
     }
 }
 
@@ -81,7 +94,11 @@ impl<'a> CleanupOpGuard<'a> {
             "cleanup op exceeded MAX_CLEANUP_HANDLES_PER_OP ({next} > {MAX_CLEANUP_HANDLES_PER_OP})"
         );
         self.op_handles.set(next);
-        let mut st = self.allowance.state.lock().expect("cleanup allowance lock poisoned");
+        let mut st = self
+            .allowance
+            .state
+            .lock()
+            .expect("cleanup allowance lock poisoned");
         st.active_handles += 1;
         st.peak_handles = st.peak_handles.max(st.active_handles);
         CleanupHandlePermit { op: self }
@@ -90,7 +107,11 @@ impl<'a> CleanupOpGuard<'a> {
 
 impl Drop for CleanupOpGuard<'_> {
     fn drop(&mut self) {
-        let mut st = self.allowance.state.lock().expect("cleanup allowance lock poisoned");
+        let mut st = self
+            .allowance
+            .state
+            .lock()
+            .expect("cleanup allowance lock poisoned");
         st.active_ops = st.active_ops.saturating_sub(1);
         self.allowance.cv.notify_one();
     }
@@ -102,8 +123,15 @@ pub(crate) struct CleanupHandlePermit<'a> {
 
 impl Drop for CleanupHandlePermit<'_> {
     fn drop(&mut self) {
-        self.op.op_handles.set(self.op.op_handles.get().saturating_sub(1));
-        let mut st = self.op.allowance.state.lock().expect("cleanup allowance lock poisoned");
+        self.op
+            .op_handles
+            .set(self.op.op_handles.get().saturating_sub(1));
+        let mut st = self
+            .op
+            .allowance
+            .state
+            .lock()
+            .expect("cleanup allowance lock poisoned");
         st.active_handles = st.active_handles.saturating_sub(1);
     }
 }
@@ -118,7 +146,8 @@ pub(crate) fn remove_dir_tree_confined(
     op: &CleanupOpGuard<'_>,
 ) -> Result<(), TransferError> {
     let root_permit = op.acquire_handle();
-    let (root_dir, root_ev) = match open_child_dir_nofollow_classified(parent, name, expected_dev)? {
+    let (root_dir, root_ev) = match open_child_dir_nofollow_classified(parent, name, expected_dev)?
+    {
         OpenChildDirOutcome::NotFound => return Ok(()),
         OpenChildDirOutcome::NotDirectoryOrLink(_) => {
             drop(root_permit);

@@ -85,7 +85,12 @@ fn build_corpus(
     dir_count: u32,
     files_per_dir: u32,
     cfg: &TransferBudgetConfig,
-) -> (ValidatedFileName, Vec<ValidatedRelPath>, Vec<ManifestFileEntry>, ValidatedFolderOffer) {
+) -> (
+    ValidatedFileName,
+    Vec<ValidatedRelPath>,
+    Vec<ManifestFileEntry>,
+    ValidatedFolderOffer,
+) {
     let root_name = ValidatedFileName::parse("CoreManifestAllocAudit").unwrap();
     let mut dirs = Vec::with_capacity(dir_count as usize);
     let mut files = Vec::with_capacity((dir_count * files_per_dir) as usize);
@@ -180,7 +185,10 @@ fn test_p1_01_core_manifest_encode_and_decode_working_set_fully_budgeted() {
         sender_mgr.peak_manifest_memory_bytes(),
         recv_mgr.peak_manifest_memory_bytes(),
     );
-    assert!(chunks_count >= 10, "expected multi-chunk manifest, got {chunks_count}");
+    assert!(
+        chunks_count >= 10,
+        "expected multi-chunk manifest, got {chunks_count}"
+    );
     assert!(
         combined_budget_peak >= alloc_peak,
         "combined budget peak ({combined_budget_peak}) must cover actual allocator peak ({alloc_peak})"
@@ -200,7 +208,11 @@ fn test_p1_01_core_manifest_encode_and_decode_working_set_fully_budgeted() {
 #[test]
 fn test_p1_01_core_quic_manifest_exchange_accounting_and_tight_budget_rejection() {
     let _guard = TEST_SERIAL.lock().unwrap();
-    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
     rt.block_on(run_quic_manifest_exchange_audit());
 }
 
@@ -208,11 +220,18 @@ async fn run_quic_manifest_exchange_audit() {
     let cfg = TransferBudgetConfig::default();
     let (root_name, dirs, files, validated) = build_corpus(50, 100, &cfg);
     let tid = validated.transfer_id;
-    let loop_cfg = LanTransportConfig { enable_mdns: false, interface_policy: InterfacePolicy::LoopbackOnly, ..Default::default() };
+    let loop_cfg = LanTransportConfig {
+        enable_mdns: false,
+        interface_policy: InterfacePolicy::LoopbackOnly,
+        ..Default::default()
+    };
     let ep_a = IrohEndpoint::bind(loop_cfg.clone()).await.unwrap();
     let ep_b = IrohEndpoint::bind(loop_cfg).await.unwrap();
     let ticket_b = ep_b.connection_ticket().unwrap();
-    let accept_task = tokio::spawn({ let ep = ep_b.clone(); async move { ep.accept_incoming().await.unwrap().accept().await.unwrap() } });
+    let accept_task = tokio::spawn({
+        let ep = ep_b.clone();
+        async move { ep.accept_incoming().await.unwrap().accept().await.unwrap() }
+    });
     let conn_a = ep_a.connect_ticket(&ticket_b).await.unwrap();
     let conn_b = accept_task.await.unwrap();
 
@@ -229,13 +248,20 @@ async fn run_quic_manifest_exchange_audit() {
         async move {
             let mut writer = FolderControlFrameWriter::new(raw_send_a, MAX_CONTROL_FRAME_BYTES);
             let mut enc = CanonicalManifestEncoder::new(
-                &rn, &ds, &fs, s_mgr.clone(), MAX_MANIFEST_CHUNK_BYTES,
+                &rn,
+                &ds,
+                &fs,
+                s_mgr.clone(),
+                MAX_MANIFEST_CHUNK_BYTES,
             )
             .unwrap();
             while let Some(chunk) = enc.next_chunk().unwrap() {
                 let (frame, _, permit) =
                     encode_budgeted_manifest_chunk_frame(tid, chunk, &s_mgr).unwrap();
-                writer.write_raw_frame(&frame, Duration::from_secs(10)).await.unwrap();
+                writer
+                    .write_raw_frame(&frame, Duration::from_secs(10))
+                    .await
+                    .unwrap();
                 drop((frame, permit));
             }
         }
@@ -246,7 +272,10 @@ async fn run_quic_manifest_exchange_audit() {
         FolderControlFrameReader::new(raw_recv_b, MAX_CONTROL_FRAME_BYTES, recv_mgr.clone());
     let mut dec = StreamingManifestDecoder::new(validated.clone(), recv_mgr.clone()).unwrap();
     loop {
-        let frame = reader.next_frame_with_timeout(Duration::from_secs(10)).await.unwrap();
+        let frame = reader
+            .next_frame_with_timeout(Duration::from_secs(10))
+            .await
+            .unwrap();
         let FolderMessage::ManifestChunk(chunk) = frame.msg else {
             panic!("expected ManifestChunk");
         };
@@ -274,20 +303,34 @@ async fn run_quic_manifest_exchange_audit() {
     let (raw_send_a2, _) = conn_a.open_bi().await.unwrap();
     let mut writer2 = FolderControlFrameWriter::new(raw_send_a2, MAX_CONTROL_FRAME_BYTES);
     let mut enc2 = CanonicalManifestEncoder::new(
-        &root_name, &dirs, &files, sender_mgr.clone(), MAX_MANIFEST_CHUNK_BYTES,
+        &root_name,
+        &dirs,
+        &files,
+        sender_mgr.clone(),
+        MAX_MANIFEST_CHUNK_BYTES,
     )
     .unwrap();
     let first_chunk = enc2.next_chunk().unwrap().unwrap();
     let (frame2, _, permit2) =
         encode_budgeted_manifest_chunk_frame(tid, first_chunk, &sender_mgr).unwrap();
-    writer2.write_raw_frame(&frame2, Duration::from_secs(5)).await.unwrap();
+    writer2
+        .write_raw_frame(&frame2, Duration::from_secs(5))
+        .await
+        .unwrap();
     drop((frame2, permit2, enc2));
     let (_, raw_recv_b2) = conn_b.accept_bi().await.unwrap();
 
     let mut reader2 =
         FolderControlFrameReader::new(raw_recv_b2, MAX_CONTROL_FRAME_BYTES, tiny_mgr.clone());
-    let err = reader2.next_frame_with_timeout(Duration::from_secs(5)).await.err().unwrap();
-    assert!(err.to_string().contains("budget") || err.to_string().contains("max_manifest_memory_bytes"), "got {err}");
+    let err = reader2
+        .next_frame_with_timeout(Duration::from_secs(5))
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string().contains("budget") || err.to_string().contains("max_manifest_memory_bytes"),
+        "got {err}"
+    );
     drop(reader2);
     assert_eq!(tiny_mgr.snapshot().reserved_manifest_memory_bytes, 0);
 

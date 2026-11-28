@@ -135,7 +135,9 @@ fn sample_linux_external_remotes() -> Result<Vec<String>, TransportError> {
     }
     let v4_refs: Vec<(&str, &str)> = v4_owned.iter().map(|(p, c)| (*p, c.as_str())).collect();
     let v6_refs: Vec<(&str, &str)> = v6_owned.iter().map(|(p, c)| (*p, c.as_str())).collect();
-    Ok(filter_external_remotes_for_inodes(&v4_refs, &v6_refs, &owned))
+    Ok(filter_external_remotes_for_inodes(
+        &v4_refs, &v6_refs, &owned,
+    ))
 }
 
 pub fn filter_external_remotes_for_inodes(

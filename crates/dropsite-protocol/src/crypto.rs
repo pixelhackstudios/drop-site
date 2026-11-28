@@ -110,7 +110,9 @@ pub fn verify_identity_proof(
     h_id: &[u8; 32],
 ) -> Result<(), ProtocolError> {
     if remote_hello.role != expected_role || remote_proof.role != expected_role {
-        return Err(ProtocolError::Violation("role mismatch in identity proof".into()));
+        return Err(ProtocolError::Violation(
+            "role mismatch in identity proof".into(),
+        ));
     }
     let device_vk = verify_certificate(&remote_hello.cert)?;
     let sig_arr: [u8; 64] = remote_proof

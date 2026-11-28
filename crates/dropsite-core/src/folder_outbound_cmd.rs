@@ -39,9 +39,19 @@ pub(crate) async fn handle_send_folder_command(
     }
     let parsed_ticket = match ConnectionTicket::decode_string(&ticket) {
         Ok(t) => t,
-        Err(e) => return CommandResult { command_id: id, accepted: false, message: e.to_string() },
+        Err(e) => {
+            return CommandResult {
+                command_id: id,
+                accepted: false,
+                message: e.to_string(),
+            };
+        }
     };
-    let Some(raw_name) = source_path.file_name().and_then(|s| s.to_str()).map(str::to_owned) else {
+    let Some(raw_name) = source_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned)
+    else {
         return CommandResult {
             command_id: id,
             accepted: false,
@@ -50,17 +60,31 @@ pub(crate) async fn handle_send_folder_command(
     };
     let root_name = match ValidatedFileName::parse(&raw_name) {
         Ok(v) => v,
-        Err(e) => return CommandResult { command_id: id, accepted: false, message: e.to_string() },
+        Err(e) => {
+            return CommandResult {
+                command_id: id,
+                accepted: false,
+                message: e.to_string(),
+            };
+        }
     };
     // P1-04: Enforce bounded outbound preparation admission BEFORE spawning any probe or scan!
     let prep_permit = match shared.budgets.try_acquire_outbound_preparation() {
         Ok(p) => p,
-        Err(e) => return CommandResult { command_id: id, accepted: false, message: e.to_string() },
+        Err(e) => {
+            return CommandResult {
+                command_id: id,
+                accepted: false,
+                message: e.to_string(),
+            };
+        }
     };
 
     let probe_path = source_path.clone();
     let probe = tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&probe_path) {
-        Ok(m) if m.file_type().is_symlink() => Err("source folder root must not be a symlink".to_owned()),
+        Ok(m) if m.file_type().is_symlink() => {
+            Err("source folder root must not be a symlink".to_owned())
+        }
         Ok(m) if !m.is_dir() => Err("source path is not a directory".to_owned()),
         Ok(_) => Ok(()),
         Err(e) => Err(format!("inspect source folder failed: {e}")),
@@ -68,7 +92,13 @@ pub(crate) async fn handle_send_folder_command(
     .await;
     match probe {
         Ok(Ok(())) => {}
-        Ok(Err(msg)) => return CommandResult { command_id: id, accepted: false, message: msg },
+        Ok(Err(msg)) => {
+            return CommandResult {
+                command_id: id,
+                accepted: false,
+                message: msg,
+            };
+        }
         Err(e) => {
             return CommandResult {
                 command_id: id,

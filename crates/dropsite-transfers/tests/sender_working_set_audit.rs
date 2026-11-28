@@ -105,8 +105,9 @@ fn test_p2_01_malformed_schema_invalid_cbor_near_collection_ceiling_peak() {
     }
     assert!(big_map.len() <= MAX_MANIFEST_RECORD_BYTES);
 
-    let (res_a, alloc_a) =
-        measure_alloc(|| decode_canonical_bounded::<ManifestFileRecord>(&big_map, MAX_MANIFEST_RECORD_BYTES));
+    let (res_a, alloc_a) = measure_alloc(|| {
+        decode_canonical_bounded::<ManifestFileRecord>(&big_map, MAX_MANIFEST_RECORD_BYTES)
+    });
     assert!(res_a.is_err());
 
     // Case B: Array of 512 single-entry maps `[{0: 1}, ...]` (`total_items = 512 + 512 = 1024`,
@@ -118,17 +119,28 @@ fn test_p2_01_malformed_schema_invalid_cbor_near_collection_ceiling_peak() {
     }
     assert!(nested_maps.len() <= MAX_MANIFEST_RECORD_BYTES);
 
-    let (res_b, alloc_b) =
-        measure_alloc(|| decode_canonical_bounded::<ManifestFileRecord>(&nested_maps, MAX_MANIFEST_RECORD_BYTES));
+    let (res_b, alloc_b) = measure_alloc(|| {
+        decode_canonical_bounded::<ManifestFileRecord>(&nested_maps, MAX_MANIFEST_RECORD_BYTES)
+    });
     assert!(res_b.is_err());
 
     // Defense-in-depth manifest record limits (depth <= 2, items <= 16): rejected in zero-alloc preflight!
     let (res_a_tight, alloc_a_tight) = measure_alloc(|| {
-        decode_canonical_bounded_with_limits::<ManifestFileRecord>(&big_map, MAX_MANIFEST_RECORD_BYTES, 2, 16)
+        decode_canonical_bounded_with_limits::<ManifestFileRecord>(
+            &big_map,
+            MAX_MANIFEST_RECORD_BYTES,
+            2,
+            16,
+        )
     });
     assert!(res_a_tight.is_err());
     let (res_b_tight, alloc_b_tight) = measure_alloc(|| {
-        decode_canonical_bounded_with_limits::<ManifestFileRecord>(&nested_maps, MAX_MANIFEST_RECORD_BYTES, 2, 16)
+        decode_canonical_bounded_with_limits::<ManifestFileRecord>(
+            &nested_maps,
+            MAX_MANIFEST_RECORD_BYTES,
+            2,
+            16,
+        )
     });
     assert!(res_b_tight.is_err());
 
@@ -143,8 +155,14 @@ fn test_p2_01_malformed_schema_invalid_cbor_near_collection_ceiling_peak() {
         alloc_b_tight.peak_delta,
         FIXED_DECODE_SCRATCH_BYTES,
     );
-    assert!(alloc_a_tight.peak_delta <= 256, "preflight should reject without Value allocation");
-    assert!(alloc_b_tight.peak_delta <= 256, "preflight should reject without Value allocation");
+    assert!(
+        alloc_a_tight.peak_delta <= 256,
+        "preflight should reject without Value allocation"
+    );
+    assert!(
+        alloc_b_tight.peak_delta <= 256,
+        "preflight should reject without Value allocation"
+    );
     // Verify BOTH adversarial malformed inputs fit cleanly inside FIXED_DECODE_SCRATCH_BYTES!
     assert!(
         alloc_a.peak_delta + MAX_MANIFEST_RECORD_BYTES <= FIXED_DECODE_SCRATCH_BYTES,

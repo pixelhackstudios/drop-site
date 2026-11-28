@@ -7,8 +7,7 @@ use dropsite_protocol::{
     ErrorCode, ReceiverTransferFsm, TransferCancelReason, TransferId, TransferMessage,
 };
 use dropsite_transfers::{
-    BlockingIoTracker, RECEIVER_STREAM_BUFFER_BYTES, TransferError,
-    stream_recv_verified_with_hooks,
+    BlockingIoTracker, RECEIVER_STREAM_BUFFER_BYTES, TransferError, stream_recv_verified_with_hooks,
 };
 use dropsite_transport::IrohSendStream;
 use rand::RngCore;
@@ -96,7 +95,16 @@ pub(crate) async fn run_receiver_streaming(
         }
     };
 
-    if let Some(term) = check_auth_or_cancel(shared, view.local_id, view.peer_device_id, send, tid, setup_timeout).await {
+    if let Some(term) = check_auth_or_cancel(
+        shared,
+        view.local_id,
+        view.peer_device_id,
+        send,
+        tid,
+        setup_timeout,
+    )
+    .await
+    {
         return term;
     }
 
@@ -106,8 +114,16 @@ pub(crate) async fn run_receiver_streaming(
         shared.budgets.try_acquire_open_file(),
         shared.budgets.try_acquire_open_file(),
     ) else {
-        send_transfer_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
-        return TransferState::Cancelled { reason: "OpenFileLimit".into() };
+        send_transfer_cancel(
+            send,
+            tid,
+            TransferCancelReason::ResourceLimit,
+            setup_timeout,
+        )
+        .await;
+        return TransferState::Cancelled {
+            reason: "OpenFileLimit".into(),
+        };
     };
     let mut key_bytes = [0u8; 16];
     OsRng.fill_bytes(&mut key_bytes);
@@ -116,12 +132,18 @@ pub(crate) async fn run_receiver_streaming(
     let recv_root = match shared.get_or_open_receive_root().await {
         Ok(Some(r)) => r,
         Ok(None) => {
-            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
-            return TransferState::Failed { reason: "receive_dir not configured".into() };
+            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout)
+                .await;
+            return TransferState::Failed {
+                reason: "receive_dir not configured".into(),
+            };
         }
         Err(e) => {
-            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
-            return TransferState::Failed { reason: format!("receive root open failed: {e}") };
+            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout)
+                .await;
+            return TransferState::Failed {
+                reason: format!("receive root open failed: {e}"),
+            };
         }
     };
     let stage_res = tokio::task::spawn_blocking({
@@ -133,12 +155,18 @@ pub(crate) async fn run_receiver_streaming(
     let staged = match stage_res {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
-            return TransferState::Failed { reason: format!("staging setup failed: {e}") };
+            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout)
+                .await;
+            return TransferState::Failed {
+                reason: format!("staging setup failed: {e}"),
+            };
         }
         Err(e) => {
-            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
-            return TransferState::Failed { reason: format!("staging worker panicked: {e}") };
+            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout)
+                .await;
+            return TransferState::Failed {
+                reason: format!("staging worker panicked: {e}"),
+            };
         }
     };
 
@@ -149,13 +177,26 @@ pub(crate) async fn run_receiver_streaming(
         .register_data_rendezvous(wire_key, TransferKind::SingleFile);
     let Ok(start) = fsm.on_local_start() else {
         cleanup_staged_async(shared, recv_root, staged).await;
-        return TransferState::Failed { reason: "invalid receiver start transition".into() };
+        return TransferState::Failed {
+            reason: "invalid receiver start transition".into(),
+        };
     };
-    if let Err(abort) = write_control_cancellable(send, &TransferMessage::Start(start), setup_timeout, cancel_rx).await {
+    if let Err(abort) = write_control_cancellable(
+        send,
+        &TransferMessage::Start(start),
+        setup_timeout,
+        cancel_rx,
+    )
+    .await
+    {
         cleanup_staged_async(shared, recv_root, staged).await;
         return match abort {
-            ControlWriteAbort::Cancelled(r) => TransferState::Cancelled { reason: format!("{r:?}") },
-            ControlWriteAbort::Error(e) => TransferState::Failed { reason: format!("send TransferStart failed: {e}") },
+            ControlWriteAbort::Cancelled(r) => TransferState::Cancelled {
+                reason: format!("{r:?}"),
+            },
+            ControlWriteAbort::Error(e) => TransferState::Failed {
+                reason: format!("send TransferStart failed: {e}"),
+            },
         };
     }
 
@@ -188,11 +229,22 @@ pub(crate) async fn run_receiver_streaming(
         }
     };
 
-    let Ok(buf_permit) = shared.budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES) else {
+    let Ok(buf_permit) = shared
+        .budgets
+        .try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES)
+    else {
         let _ = data_recv.stop(5);
         cleanup_staged_async(shared, recv_root, staged).await;
-        send_transfer_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
-        return TransferState::Cancelled { reason: "BufferPoolLimit".into() };
+        send_transfer_cancel(
+            send,
+            tid,
+            TransferCancelReason::ResourceLimit,
+            setup_timeout,
+        )
+        .await;
+        return TransferState::Cancelled {
+            reason: "BufferPoolLimit".into(),
+        };
     };
 
     let (payload_file, payload_permit, cleanup_handle) = staged.into_streaming_parts();
@@ -208,8 +260,16 @@ pub(crate) async fn run_receiver_streaming(
     let recv_outcome: Result<(std::fs::File, dropsite_transfers::OpenFilePermit), TransferState> = {
         let mut src = IrohTransferSource(&mut data_recv);
         let recv_fut = stream_recv_verified_with_hooks(
-            &mut src, bao_root, view.total_bytes, payload_file, payload_permit, cancel_flag.clone(),
-            bytes_received.clone(), buf_permit, io_tracker.clone(), shared.config.stream_io_fault_hooks,
+            &mut src,
+            bao_root,
+            view.total_bytes,
+            payload_file,
+            payload_permit,
+            cancel_flag.clone(),
+            bytes_received.clone(),
+            buf_permit,
+            io_tracker.clone(),
+            shared.config.stream_io_fault_hooks,
         );
         tokio::pin!(recv_fut);
         loop {
@@ -283,8 +343,18 @@ pub(crate) async fn run_receiver_streaming(
 
     let staged_ready = cleanup_handle.reassemble(synced_file, open_permit);
     run_receiver_finalize(
-        shared, negotiated_version, recv_root, staged_ready, bao_root, fsm, view, tid, send,
-        ctrl_rx, cancel_rx, cancel_flag,
+        shared,
+        negotiated_version,
+        recv_root,
+        staged_ready,
+        bao_root,
+        fsm,
+        view,
+        tid,
+        send,
+        ctrl_rx,
+        cancel_rx,
+        cancel_flag,
     )
     .await
 }

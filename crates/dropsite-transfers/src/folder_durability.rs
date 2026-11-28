@@ -59,16 +59,30 @@ where
     F: FnMut(u64),
 {
     finalize_folder_durable_with_hooks(
-        root, staged, manifest, tree_root, file_roots, files_durability, budgets, cancel_flag,
-        FinalizeFaultHooks::default(), on_sync_progress,
+        root,
+        staged,
+        manifest,
+        tree_root,
+        file_roots,
+        files_durability,
+        budgets,
+        cancel_flag,
+        FinalizeFaultHooks::default(),
+        on_sync_progress,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn finalize_folder_durable_with_hooks<F>(
-    root: &ConfinedReceiveRoot, staged: StagedFolderTransfer, manifest: &BudgetedFolderManifest,
-    tree_root: [u8; 32], file_roots: &[[u8; 32]], files_durability: DurabilityLevel,
-    budgets: &ResourceBudgetManager, cancel_flag: &AtomicBool, hooks: FinalizeFaultHooks,
+    root: &ConfinedReceiveRoot,
+    staged: StagedFolderTransfer,
+    manifest: &BudgetedFolderManifest,
+    tree_root: [u8; 32],
+    file_roots: &[[u8; 32]],
+    files_durability: DurabilityLevel,
+    budgets: &ResourceBudgetManager,
+    cancel_flag: &AtomicBool,
+    hooks: FinalizeFaultHooks,
     mut on_sync_progress: F,
 ) -> Result<FinalizeOutcome, TransferError>
 where
@@ -110,8 +124,14 @@ where
         dir_evidence_from_handle(&staged.tree_dir)?
     };
     let StagedFolderTransfer {
-        staging_key, transfer_dir, tree_dir, tree_identity: _, lock_file,
-        _transfer_dir_permit, _tree_dir_permit, _lock_permit,
+        staging_key,
+        transfer_dir,
+        tree_dir,
+        tree_identity: _,
+        lock_file,
+        _transfer_dir_permit,
+        _tree_dir_permit,
+        _lock_permit,
     } = staged;
 
     // Close `payload-tree/` handle before atomic rename (required on Windows; harmless on Unix).
@@ -204,7 +224,9 @@ where
             Ok(RenameOutcome::Renamed) => {
                 if hooks.simulate_post_rename_verify_failure {
                     return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
-                        final_name: cand, reason: "simulated post-rename directory identity verification failure".into(),
+                        final_name: cand,
+                        reason: "simulated post-rename directory identity verification failure"
+                            .into(),
                     });
                 }
                 if hooks.post_rename_delay_ms > 0 {
@@ -212,7 +234,8 @@ where
                 }
                 if hooks.simulate_crash_after_rename {
                     return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
-                        final_name: cand, reason: "simulated crash immediately after atomic directory rename".into(),
+                        final_name: cand,
+                        reason: "simulated crash immediately after atomic directory rename".into(),
                     });
                 }
                 if hooks.simulate_panic_after_rename {
@@ -220,19 +243,27 @@ where
                 }
                 if hooks.simulate_post_rename_sync_failure {
                     return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
-                        final_name: cand, reason: "simulated post-rename directory sync failure".into(),
+                        final_name: cand,
+                        reason: "simulated post-rename directory sync failure".into(),
                     });
                 }
                 let post_dur = match sync_folder_post_rename(root, &transfer_dir, budgets) {
                     Ok(d) => d,
-                    Err(e) => return Ok(FinalizeOutcome::FinalizedDurabilityUncertain { final_name: cand, reason: e.to_string() }),
+                    Err(e) => {
+                        return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
+                            final_name: cand,
+                            reason: e.to_string(),
+                        });
+                    }
                 };
                 let mut final_dur = combine_durability(durability, post_dur);
                 if let Some(forced) = hooks.force_durability_override {
                     final_dur = combine_durability(final_dur, forced);
                 }
                 record.final_durability = Some(final_dur);
-                record.phase = FinalizationPhase::Completed { final_name: cand.clone() };
+                record.phase = FinalizationPhase::Completed {
+                    final_name: cand.clone(),
+                };
                 let comp_dur = match persist_record_budgeted(&transfer_dir, &record, budgets) {
                     Ok(d) => d,
                     Err(e) => {

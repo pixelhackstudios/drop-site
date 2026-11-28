@@ -22,8 +22,8 @@ use dropsite_core::{
 };
 
 use crate::args::{
-    flag_val, has_flag, load_or_create_identity, make_transport_cfg, make_trust_store,
-    print_usage, prompt_pairing_yes_no, read_passphrase, reject_argv_passphrase,
+    flag_val, has_flag, load_or_create_identity, make_transport_cfg, make_trust_store, print_usage,
+    prompt_pairing_yes_no, read_passphrase, reject_argv_passphrase,
 };
 use crate::send_cli::cmd_send;
 use crate::transfer_cli::cmd_listen;
@@ -77,7 +77,9 @@ fn cmd_whoami(args: &[String]) -> Result<()> {
     let dir = PathBuf::from(flag_val(args, "--data-dir").context("--data-dir required")?);
     let pw = read_passphrase(args)?;
     let store = EncryptedFileSecretStore::new(dir.join("identity.keystore"), pw)?;
-    let id = store.load_identity()?.context("no identity initialized; run `init`")?;
+    let id = store
+        .load_identity()?
+        .context("no identity initialized; run `init`")?;
     println!("USER_ID={}", id.user_id());
     println!("DEVICE_ID={}", id.device_id());
     println!("LABEL={}", id.certificate().device_label);
@@ -166,7 +168,9 @@ async fn cmd_ping(args: &[String]) -> Result<()> {
     let id = load_or_create_identity(args, &dir)?;
     let trust = Arc::new(FileTrustStore::open(dir.join("trust.cbor"))?);
     let core = start_core(id, trust, make_transport_cfg(args)).await?;
-    let res = core.send(1, CoreCommand::PingTrustedPeer { ticket, seq: 1 }).await;
+    let res = core
+        .send(1, CoreCommand::PingTrustedPeer { ticket, seq: 1 })
+        .await;
     core.shutdown().await;
     if !res.accepted {
         bail!("{}", res.message);

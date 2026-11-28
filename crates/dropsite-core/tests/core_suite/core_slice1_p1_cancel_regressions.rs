@@ -46,7 +46,10 @@ async fn test_p1_01_revocation_between_consent_and_activation_prevents_accept() 
     let id_a = LocalIdentity::generate("alice").unwrap();
     let dev_a = id_a.device_id();
     let id_b = LocalIdentity::generate("bob").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
 
     let core_b = start_core_with_config(
@@ -56,7 +59,10 @@ async fn test_p1_01_revocation_between_consent_and_activation_prevents_accept() 
             transport: loopback_cfg(),
             receive_dir: Some(recv_dir.path().to_path_buf()),
             advertise_single_file_transfer: true,
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
@@ -67,10 +73,20 @@ async fn test_p1_01_revocation_between_consent_and_activation_prevents_accept() 
 
     let ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn = ep.connect_ticket(&ticket_b).await.unwrap();
-    run_identity_handshake_with_caps(&conn, ep.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
+    run_identity_handshake_with_caps(
+        &conn,
+        ep.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
 
     let (mut s, mut r) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut s, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
+    write_stream_kind(&mut s, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
     write_cbor_frame(
         &mut s,
         &TransferMessage::Offer(TransferOffer {
@@ -89,9 +105,22 @@ async fn test_p1_01_revocation_between_consent_and_activation_prevents_accept() 
     // Directly revoke in the underlying TrustStore right before consent acceptance fires
     // (simulating the exact race between consent delivery and post-consent activation!).
     assert!(trust_b.revoke_device(&dev_a).unwrap());
-    assert!(core_b.send(1, CoreCommand::RespondToTransferOffer { local_id: lid, accept: true }).await.accepted);
+    assert!(
+        core_b
+            .send(
+                1,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
 
-    let rep: TransferMessage = read_cbor_frame(&mut r, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    let rep: TransferMessage = read_cbor_frame(&mut r, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     assert!(
         !matches!(rep, TransferMessage::Accept(_)),
         "revoked peer must NEVER receive TransferAccept after trust removal, got {rep:?}"
@@ -113,27 +142,55 @@ async fn test_p1_05_and_p2_early_cancel_dispatcher_responsiveness_and_default_ga
     // P2: Disabled capability (advertise_single_file_transfer=false) rejects BOTH inbound 0x04 and local SendFile!
     let id_a = LocalIdentity::generate("alice").unwrap();
     let id_b = LocalIdentity::generate("bob-default").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
     let core_disabled = start_core_with_config(
         id_b,
         trust_b,
-        CoreConfig { transport: loopback_cfg(), advertise_single_file_transfer: false, ..CoreConfig::default() },
+        CoreConfig {
+            transport: loopback_cfg(),
+            advertise_single_file_transfer: false,
+            ..CoreConfig::default()
+        },
     )
     .await
     .unwrap();
     let def_ticket_str = core_disabled.snapshot().connection_ticket;
     let local_send_disabled = core_disabled
-        .send(1, CoreCommand::SendFile { ticket: def_ticket_str.clone(), source_path: f.clone() })
+        .send(
+            1,
+            CoreCommand::SendFile {
+                ticket: def_ticket_str.clone(),
+                source_path: f.clone(),
+            },
+        )
         .await;
-    assert!(!local_send_disabled.accepted, "local SendFile must be rejected when capability is disabled");
+    assert!(
+        !local_send_disabled.accepted,
+        "local SendFile must be rejected when capability is disabled"
+    );
     let def_ticket = ConnectionTicket::decode_string(&def_ticket_str).unwrap();
     let ep_a = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn_a = ep_a.connect_ticket(&def_ticket).await.unwrap();
-    run_identity_handshake_with_caps(&conn_a, ep_a.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
+    run_identity_handshake_with_caps(
+        &conn_a,
+        ep_a.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
     let (mut s_def, mut r_def) = conn_a.open_bi().await.unwrap();
-    write_stream_kind(&mut s_def, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
-    let rep_def: TransferMessage = read_cbor_frame(&mut r_def, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    write_stream_kind(&mut s_def, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
+    let rep_def: TransferMessage = read_cbor_frame(&mut r_def, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     assert!(
         matches!(rep_def, TransferMessage::Error(ref e) if e.code == ErrorCode::UnsupportedCapability),
         "disabled capability must reject inbound 0x04 with UnsupportedCapability, got {rep_def:?}"
@@ -143,7 +200,11 @@ async fn test_p1_05_and_p2_early_cancel_dispatcher_responsiveness_and_default_ga
 
     // P1-05 + P2: Early outbound cancel during stalled handshake + non-blocking PingTrustedPeer.
     let stalled_ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
-    let stalled_ticket = stalled_ep.connection_ticket().unwrap().encode_string().unwrap();
+    let stalled_ticket = stalled_ep
+        .connection_ticket()
+        .unwrap()
+        .encode_string()
+        .unwrap();
     let stop_stalled = Arc::new(tokio::sync::Notify::new());
     let accept_task = tokio::spawn({
         let ep = stalled_ep.clone();
@@ -172,7 +233,10 @@ async fn test_p1_05_and_p2_early_cancel_dispatcher_responsiveness_and_default_ga
             connect_timeout: Duration::from_secs(2),
             handshake_timeout: Duration::from_millis(1200),
             advertise_single_file_transfer: true,
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
@@ -180,14 +244,37 @@ async fn test_p1_05_and_p2_early_cancel_dispatcher_responsiveness_and_default_ga
     .unwrap();
     let mut ev_a = core_a.subscribe();
 
-    let start_res = core_a.send(1, CoreCommand::SendFile { ticket: stalled_ticket.clone(), source_path: f }).await;
+    let start_res = core_a
+        .send(
+            1,
+            CoreCommand::SendFile {
+                ticket: stalled_ticket.clone(),
+                source_path: f,
+            },
+        )
+        .await;
     assert!(start_res.accepted);
-    let local_id: u64 = start_res.message.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let local_id: u64 = start_res
+        .message
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!(core_a.snapshot().active_transfers.contains_key(&local_id));
     let t0 = Instant::now();
-    let cancel_res = core_a.send(2, CoreCommand::CancelTransfer { local_id }).await;
-    assert!(cancel_res.accepted, "CancelTransfer must work during setup: {}", cancel_res.message);
-    assert!(matches!(wait_terminal(&mut ev_a).await, TransferState::Cancelled { .. }));
+    let cancel_res = core_a
+        .send(2, CoreCommand::CancelTransfer { local_id })
+        .await;
+    assert!(
+        cancel_res.accepted,
+        "CancelTransfer must work during setup: {}",
+        cancel_res.message
+    );
+    assert!(matches!(
+        wait_terminal(&mut ev_a).await,
+        TransferState::Cancelled { .. }
+    ));
     assert!(t0.elapsed() < Duration::from_secs(1));
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(core_a.budget_snapshot(), BudgetSnapshot::default());
@@ -195,14 +282,30 @@ async fn test_p1_05_and_p2_early_cancel_dispatcher_responsiveness_and_default_ga
     let core_ping = core_a.clone();
     let ping_ticket = stalled_ticket.clone();
     let ping_task = tokio::spawn(async move {
-        core_ping.send(3, CoreCommand::PingTrustedPeer { ticket: ping_ticket, seq: 1 }).await
+        core_ping
+            .send(
+                3,
+                CoreCommand::PingTrustedPeer {
+                    ticket: ping_ticket,
+                    seq: 1,
+                },
+            )
+            .await
     });
     tokio::time::sleep(Duration::from_millis(40)).await;
     let t_cmd = Instant::now();
     let _ = core_a
-        .send(4, CoreCommand::RevokeTrust { device_id: dropsite_identity::DeviceId::from_ed25519_bytes([9; 32]) })
+        .send(
+            4,
+            CoreCommand::RevokeTrust {
+                device_id: dropsite_identity::DeviceId::from_ed25519_bytes([9; 32]),
+            },
+        )
         .await;
-    assert!(t_cmd.elapsed() < Duration::from_millis(300), "stalled ping blocked command loop");
+    assert!(
+        t_cmd.elapsed() < Duration::from_millis(300),
+        "stalled ping blocked command loop"
+    );
 
     stop_stalled.notify_one();
     let _ = accept_task.await;

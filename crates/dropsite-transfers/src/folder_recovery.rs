@@ -4,9 +4,7 @@ use std::io::ErrorKind;
 use cap_std::fs::Dir;
 
 use crate::confinement::ConfinedReceiveRoot;
-use crate::durability::{
-    FinalizationPhase, FolderFinalizationRecord, persist_record_durable,
-};
+use crate::durability::{FinalizationPhase, FolderFinalizationRecord, persist_record_durable};
 use crate::folder_confinement::STAGED_FOLDER_TREE_NAME;
 use crate::folder_durability::sync_folder_post_rename;
 use crate::folder_recovery_manifest::{
@@ -37,9 +35,8 @@ pub(crate) fn recover_folder_record(
     let _ = validate_folder_journal_basic(staging_key, &record, budgets.config())?;
 
     let cleanup = |td: Dir, lf: File| -> Result<(), TransferError> {
-        let res = root.cleanup_owned_folder_staging_with_hooks(
-            staging_key, td, lf, hooks.cleanup_hooks,
-        );
+        let res =
+            root.cleanup_owned_folder_staging_with_hooks(staging_key, td, lf, hooks.cleanup_hooks);
         drop((transfer_dir_permit, lock_permit));
         res
     };
@@ -93,14 +90,17 @@ pub(crate) fn recover_folder_record(
 
     let verified = load_and_verify_recovery_manifest(&transfer_dir, staging_key, &record, budgets)?;
     let pub_permit = budgets.try_acquire_open_file()?;
-    let (published_dir, actual_root_ev) =
-        open_child_dir_nofollow(root.root_dir(), &record.attempted_name, Some(root.root_identity()))
-            .map_err(|e| {
-                TransferError::Io(format!(
-                    "published folder `{}` missing or non-directory during recovery: {e}",
-                    record.attempted_name
-                ))
-            })?;
+    let (published_dir, actual_root_ev) = open_child_dir_nofollow(
+        root.root_dir(),
+        &record.attempted_name,
+        Some(root.root_identity()),
+    )
+    .map_err(|e| {
+        TransferError::Io(format!(
+            "published folder `{}` missing or non-directory during recovery: {e}",
+            record.attempted_name
+        ))
+    })?;
     let quality = verify_folder_root_evidence(&record.staged_evidence, &actual_root_ev)?;
 
     let verify_res = verify_published_tree(
@@ -145,7 +145,9 @@ pub(crate) fn recover_folder_record(
                     updated.phase = FinalizationPhase::Completed {
                         final_name: record.attempted_name.clone(),
                     };
-                    RecoveryOutcome::RecoveredCompleted { final_name: record.attempted_name }
+                    RecoveryOutcome::RecoveredCompleted {
+                        final_name: record.attempted_name,
+                    }
                 }
                 IdentityMatchQuality::UncertainNoBirthTime => {
                     let reason = "filesystem lacks birth-time metadata to rule out directory inode recycling; folder preserved".to_owned();

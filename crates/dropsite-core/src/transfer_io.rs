@@ -72,7 +72,10 @@ impl ControlFrameReader {
         while self.body_read < body_len {
             match self.recv.read(&mut self.body_buf[self.body_read..]).await? {
                 Some(0) | None => {
-                    return Err(TransportError::Stream("control stream truncated mid-frame".into()).into());
+                    return Err(TransportError::Stream(
+                        "control stream truncated mid-frame".into(),
+                    )
+                    .into());
                 }
                 Some(n) => self.body_read += n,
             }
@@ -168,8 +171,17 @@ pub(crate) async fn classify_control_read_error(
 ) -> TransferState {
     match err {
         CoreError::Protocol(e) => {
-            send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "malformed control frame", timeout).await;
-            TransferState::Failed { reason: format!("ProtocolViolation during {context}: {e}") }
+            send_protocol_error(
+                send,
+                Some(tid),
+                ErrorCode::ProtocolViolation,
+                "malformed control frame",
+                timeout,
+            )
+            .await;
+            TransferState::Failed {
+                reason: format!("ProtocolViolation during {context}: {e}"),
+            }
         }
         CoreError::TimedOut(msg) => TransferState::Failed {
             reason: format!("timeout during {context}: {msg}"),
@@ -205,7 +217,10 @@ pub(crate) struct ProgressCoalescer {
 
 impl ProgressCoalescer {
     pub fn new() -> Self {
-        Self { last_emit: Instant::now(), last_bytes: 0 }
+        Self {
+            last_emit: Instant::now(),
+            last_bytes: 0,
+        }
     }
 
     pub async fn maybe_emit(
@@ -220,7 +235,10 @@ impl ProgressCoalescer {
         }
         let delta = clamped - self.last_bytes;
         let elapsed = self.last_emit.elapsed();
-        if delta < PROGRESS_COALESCE_BYTES && elapsed < PROGRESS_COALESCE_INTERVAL && clamped < view.total_bytes {
+        if delta < PROGRESS_COALESCE_BYTES
+            && elapsed < PROGRESS_COALESCE_INTERVAL
+            && clamped < view.total_bytes
+        {
             return;
         }
         self.last_bytes = clamped;
@@ -247,7 +265,10 @@ pub(crate) struct PrepareProgressLimiter {
 
 impl PrepareProgressLimiter {
     pub fn new() -> Self {
-        Self { tokens: 2.0, last_refill: Instant::now() }
+        Self {
+            tokens: 2.0,
+            last_refill: Instant::now(),
+        }
     }
 
     pub fn try_consume(&mut self) -> bool {
@@ -277,7 +298,9 @@ pub(crate) async fn run_startup_recovery(
             recover_all_finalizing_with_budgets(&root_c, &budgets)
         })
         .await
-        .map_err(|e| CoreError::Transfer(TransferError::Io(format!("recovery task failed: {e}"))))??;
+        .map_err(|e| {
+            CoreError::Transfer(TransferError::Io(format!("recovery task failed: {e}")))
+        })??;
         return Ok((report, Some(root)));
     }
     let Some(dir) = receive_dir else {

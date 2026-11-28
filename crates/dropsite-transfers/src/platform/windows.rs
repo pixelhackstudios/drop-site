@@ -91,9 +91,8 @@ pub(crate) fn final_path_for_file(file: &File) -> Result<PathBuf, TransferError>
 #[allow(unsafe_code)]
 fn final_path_for_raw_handle(handle: HANDLE) -> Result<PathBuf, TransferError> {
     // SAFETY: Querying required buffer length with null pointer / 0 length is documented Win32 API.
-    let needed = unsafe {
-        GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, FILE_NAME_NORMALIZED)
-    };
+    let needed =
+        unsafe { GetFinalPathNameByHandleW(handle, std::ptr::null_mut(), 0, FILE_NAME_NORMALIZED) };
     if needed == 0 {
         return Err(TransferError::Io(format!(
             "GetFinalPathNameByHandleW size query failed: {}",
@@ -102,8 +101,9 @@ fn final_path_for_raw_handle(handle: HANDLE) -> Result<PathBuf, TransferError> {
     }
     let mut buf = vec![0u16; needed as usize];
     // SAFETY: `buf` has capacity `needed` UTF-16 code units matching the query above.
-    let written =
-        unsafe { GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), needed, FILE_NAME_NORMALIZED) };
+    let written = unsafe {
+        GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), needed, FILE_NAME_NORMALIZED)
+    };
     if written == 0 || written >= needed {
         return Err(TransferError::Io(format!(
             "GetFinalPathNameByHandleW failed: {}",
@@ -161,9 +161,13 @@ pub(crate) fn execute_handle_relative_rename_noreplace(
             total_size as u32,
         );
         if res == 0 {
-            let code = std::io::Error::last_os_error().raw_os_error().map(|c| c as u32);
+            let code = std::io::Error::last_os_error()
+                .raw_os_error()
+                .map(|c| c as u32);
             if matches!(code, Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED)) {
-                (*info_ptr).Anonymous = FILE_RENAME_INFO_0 { ReplaceIfExists: false };
+                (*info_ptr).Anonymous = FILE_RENAME_INFO_0 {
+                    ReplaceIfExists: false,
+                };
                 res = SetFileInformationByHandle(
                     src_handle.as_raw_handle() as HANDLE,
                     FileRenameInfo,
@@ -230,7 +234,9 @@ pub(crate) fn atomic_rename_noreplace(
         RenameOutcome::AlreadyExists => Ok(RenameOutcome::AlreadyExists),
         RenameOutcome::Renamed => {
             sync_file_durable_level(&src_file).map_err(|e| {
-                TransferError::PostCommitFailure(format!("post-rename FlushFileBuffers failed: {e}"))
+                TransferError::PostCommitFailure(format!(
+                    "post-rename FlushFileBuffers failed: {e}"
+                ))
             })?;
             Ok(RenameOutcome::Renamed)
         }

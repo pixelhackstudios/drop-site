@@ -23,7 +23,9 @@ use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{
     TransferDirection, TransferKind, TransferState, TransferView, WireTransferKey,
 };
-use crate::wire::{VerifiedPeerSession, read_cbor_frame_with_timeout, write_cbor_frame_with_timeout};
+use crate::wire::{
+    VerifiedPeerSession, read_cbor_frame_with_timeout, write_cbor_frame_with_timeout,
+};
 
 /// Handle an inbound `STREAM_KIND_TRANSFER_CONTROL` (`0x04`) stream.
 /// Enforces pre-decode trust check (`INV-SEC-03`), capability gate, atomic trust-synchronized
@@ -40,12 +42,26 @@ pub(crate) async fn handle_inbound_transfer_control(
 
     // 1. Pre-decode trust gate (INV-SEC-03): reject untrusted peers BEFORE decoding Offer CBOR!
     if !shared.trust.is_trusted(&peer_id)? {
-        send_protocol_error(&mut send, None, ErrorCode::NotTrusted, "peer device is not trusted", setup_timeout).await;
+        send_protocol_error(
+            &mut send,
+            None,
+            ErrorCode::NotTrusted,
+            "peer device is not trusted",
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     }
     // P2: Reject inbound transfers when single-file transfer capability is disabled in config.
     if !shared.config.advertise_single_file_transfer {
-        send_protocol_error(&mut send, None, ErrorCode::UnsupportedCapability, "single-file transfer not enabled", setup_timeout).await;
+        send_protocol_error(
+            &mut send,
+            None,
+            ErrorCode::UnsupportedCapability,
+            "single-file transfer not enabled",
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     }
 
@@ -59,32 +75,65 @@ pub(crate) async fn handle_inbound_transfer_control(
     {
         Ok(m) => m,
         Err(e) => {
-            send_protocol_error(&mut send, None, ErrorCode::ProtocolViolation, "invalid or timed-out transfer offer frame", setup_timeout).await;
+            send_protocol_error(
+                &mut send,
+                None,
+                ErrorCode::ProtocolViolation,
+                "invalid or timed-out transfer offer frame",
+                setup_timeout,
+            )
+            .await;
             return Err(e);
         }
     };
     if msg.validate_bounds().is_err() {
-        send_protocol_error(&mut send, msg.transfer_id(), ErrorCode::ProtocolViolation, "transfer frame bounds exceeded", setup_timeout).await;
+        send_protocol_error(
+            &mut send,
+            msg.transfer_id(),
+            ErrorCode::ProtocolViolation,
+            "transfer frame bounds exceeded",
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     }
 
     let offer = match msg {
         TransferMessage::Offer(o) => o,
         _ => {
-            send_protocol_error(&mut send, msg.transfer_id(), ErrorCode::InvalidStateTransition, "expected TransferOffer as first frame", setup_timeout).await;
+            send_protocol_error(
+                &mut send,
+                msg.transfer_id(),
+                ErrorCode::InvalidStateTransition,
+                "expected TransferOffer as first frame",
+                setup_timeout,
+            )
+            .await;
             return Ok(());
         }
     };
 
     // 3. Validate INV-FS-01 filename and protocol bounds before consent UI.
     let Ok(validated) = ValidatedSingleFileOffer::validate(&verified.h_id, &offer) else {
-        send_reject(&mut send, offer.transfer_id, TransferRejectReason::InvalidOffer, setup_timeout).await;
+        send_reject(
+            &mut send,
+            offer.transfer_id,
+            TransferRejectReason::InvalidOffer,
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     };
 
     // 4. Preflight receive_dir & aggregate free-space floor (off async worker).
     let Some(receive_dir) = shared.config.receive_dir.clone() else {
-        send_reject(&mut send, offer.transfer_id, TransferRejectReason::InsufficientStorage, setup_timeout).await;
+        send_reject(
+            &mut send,
+            offer.transfer_id,
+            TransferRejectReason::InsufficientStorage,
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     };
     let fs = shared.free_space.clone();
@@ -95,34 +144,62 @@ pub(crate) async fn handle_inbound_transfer_control(
     })
     .await
     else {
-        send_reject(&mut send, offer.transfer_id, TransferRejectReason::InsufficientStorage, setup_timeout).await;
+        send_reject(
+            &mut send,
+            offer.transfer_id,
+            TransferRejectReason::InsufficientStorage,
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     };
     let bsnap = shared.budgets.snapshot();
     let reserved = if share_fs {
-        bsnap.reserved_staging_bytes.saturating_add(bsnap.reserved_outboard_bytes)
+        bsnap
+            .reserved_staging_bytes
+            .saturating_add(bsnap.reserved_outboard_bytes)
     } else {
         bsnap.reserved_staging_bytes
     };
     let floor = shared.budgets.config().min_free_space_bytes;
     if check_space_budget(avail, validated.total_bytes, reserved, floor).is_err() {
-        send_reject(&mut send, offer.transfer_id, TransferRejectReason::InsufficientStorage, setup_timeout).await;
+        send_reject(
+            &mut send,
+            offer.transfer_id,
+            TransferRejectReason::InsufficientStorage,
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     }
 
     // 5. Acquire PendingOfferPermit and atomically verify trust + register under `transfer_registry` lock (P1-01).
     let Ok(pending_permit) = shared.budgets.try_acquire_pending_offer(peer_id) else {
-        send_reject(&mut send, offer.transfer_id, TransferRejectReason::ResourceLimit, setup_timeout).await;
+        send_reject(
+            &mut send,
+            offer.transfer_id,
+            TransferRejectReason::ResourceLimit,
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     };
 
     let mut fsm = ReceiverTransferFsm::new(verified.h_id);
     if fsm.on_offer(offer).is_err() {
-        send_reject(&mut send, validated.transfer_id, TransferRejectReason::InvalidOffer, setup_timeout).await;
+        send_reject(
+            &mut send,
+            validated.transfer_id,
+            TransferRejectReason::InvalidOffer,
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     }
 
-    let local_id = shared.next_transfer_local_id.fetch_add(1, Ordering::Relaxed);
+    let local_id = shared
+        .next_transfer_local_id
+        .fetch_add(1, Ordering::Relaxed);
     let wire_key = WireTransferKey {
         peer_device_id: peer_id,
         session_h_id: verified.h_id,
@@ -132,18 +209,34 @@ pub(crate) async fn handle_inbound_transfer_control(
     // P1-01 & P1-06: Drop registry guard BEFORE matching and awaiting reject network writes.
     let reg_res = {
         let mut reg = shared.transfer_registry.lock().await;
-        reg.register_inbound_if_trusted(wire_key, TransferKind::SingleFile, local_id, consent_tx, || {
-            shared.trust.is_trusted(&peer_id).unwrap_or(false)
-        })
+        reg.register_inbound_if_trusted(
+            wire_key,
+            TransferKind::SingleFile,
+            local_id,
+            consent_tx,
+            || shared.trust.is_trusted(&peer_id).unwrap_or(false),
+        )
     };
     let mut cancel_rx = match reg_res {
         Ok(rx) => rx,
         Err(RegisterError::NotTrusted) => {
-            send_reject(&mut send, validated.transfer_id, TransferRejectReason::NotTrusted, setup_timeout).await;
+            send_reject(
+                &mut send,
+                validated.transfer_id,
+                TransferRejectReason::NotTrusted,
+                setup_timeout,
+            )
+            .await;
             return Ok(());
         }
         Err(_) => {
-            send_reject(&mut send, validated.transfer_id, TransferRejectReason::DuplicateTransferId, setup_timeout).await;
+            send_reject(
+                &mut send,
+                validated.transfer_id,
+                TransferRejectReason::DuplicateTransferId,
+                setup_timeout,
+            )
+            .await;
             return Ok(());
         }
     };
@@ -262,27 +355,67 @@ async fn validate_consent_peer_msg(
     timeout: std::time::Duration,
 ) -> TransferState {
     if let Err(e) = msg.validate_bounds() {
-        send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "bounds violation", timeout).await;
-        return TransferState::Failed { reason: format!("ProtocolViolation: {e}") };
+        send_protocol_error(
+            send,
+            Some(tid),
+            ErrorCode::ProtocolViolation,
+            "bounds violation",
+            timeout,
+        )
+        .await;
+        return TransferState::Failed {
+            reason: format!("ProtocolViolation: {e}"),
+        };
     }
     match msg {
         TransferMessage::Cancel(c) => match fsm.on_remote_cancel(c) {
-            Ok(()) => TransferState::Cancelled { reason: format!("{:?}", c.reason) },
+            Ok(()) => TransferState::Cancelled {
+                reason: format!("{:?}", c.reason),
+            },
             Err(e) => {
-                send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid cancel frame", timeout).await;
-                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
+                send_protocol_error(
+                    send,
+                    Some(tid),
+                    ErrorCode::ProtocolViolation,
+                    "invalid cancel frame",
+                    timeout,
+                )
+                .await;
+                TransferState::Failed {
+                    reason: format!("ProtocolViolation: {e}"),
+                }
             }
         },
         TransferMessage::Error(err) => match fsm.on_remote_error(err) {
-            Ok(()) => TransferState::Failed { reason: format!("{:?}: {}", err.code, err.detail) },
+            Ok(()) => TransferState::Failed {
+                reason: format!("{:?}: {}", err.code, err.detail),
+            },
             Err(e) => {
-                send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid error frame", timeout).await;
-                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
+                send_protocol_error(
+                    send,
+                    Some(tid),
+                    ErrorCode::ProtocolViolation,
+                    "invalid error frame",
+                    timeout,
+                )
+                .await;
+                TransferState::Failed {
+                    reason: format!("ProtocolViolation: {e}"),
+                }
             }
         },
         _ => {
-            send_protocol_error(send, Some(tid), ErrorCode::InvalidStateTransition, "unexpected frame while awaiting consent", timeout).await;
-            TransferState::Failed { reason: "ProtocolViolation: unexpected frame while awaiting consent".into() }
+            send_protocol_error(
+                send,
+                Some(tid),
+                ErrorCode::InvalidStateTransition,
+                "unexpected frame while awaiting consent",
+                timeout,
+            )
+            .await;
+            TransferState::Failed {
+                reason: "ProtocolViolation: unexpected frame while awaiting consent".into(),
+            }
         }
     }
 }

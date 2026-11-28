@@ -98,7 +98,10 @@ async fn test_p1_06_outbound_to_locally_untrusted_peer_terminates_without_deadlo
         CoreConfig {
             transport: loopback_cfg(),
             advertise_single_file_transfer: true,
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
@@ -108,7 +111,13 @@ async fn test_p1_06_outbound_to_locally_untrusted_peer_terminates_without_deadlo
     let ticket_b = core_b.snapshot().connection_ticket;
 
     let res = core_a
-        .send(1, CoreCommand::SendFile { ticket: ticket_b, source_path: f })
+        .send(
+            1,
+            CoreCommand::SendFile {
+                ticket: ticket_b,
+                source_path: f,
+            },
+        )
         .await;
     assert!(res.accepted);
 
@@ -165,7 +174,10 @@ async fn test_p1_07_revocation_during_activation_free_space_query_prevents_accep
             receive_dir: Some(recv_dir.path().to_path_buf()),
             advertise_single_file_transfer: true,
             free_space: Some(barrier_fs.clone()),
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
@@ -176,12 +188,20 @@ async fn test_p1_07_revocation_during_activation_free_space_query_prevents_accep
 
     let ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn = ep.connect_ticket(&ticket_b).await.unwrap();
-    run_identity_handshake_with_caps(&conn, ep.local_principal(), &id_a, HandshakeRole::Initiator, true)
-        .await
-        .unwrap();
+    run_identity_handshake_with_caps(
+        &conn,
+        ep.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
 
     let (mut s, mut r) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut s, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
+    write_stream_kind(&mut s, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
     write_cbor_frame(
         &mut s,
         &TransferMessage::Offer(TransferOffer {
@@ -207,7 +227,18 @@ async fn test_p1_07_revocation_during_activation_free_space_query_prevents_accep
     .unwrap();
 
     // Deliver explicit consent -> activation pauses inside BarrierFreeSpaceProvider (call #2).
-    assert!(core_b.send(1, CoreCommand::RespondToTransferOffer { local_id: lid, accept: true }).await.accepted);
+    assert!(
+        core_b
+            .send(
+                1,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
     let entered = tokio::task::spawn_blocking({
         let b = barrier_fs.clone();
         move || b.wait_entered(Duration::from_secs(3))
@@ -228,7 +259,9 @@ async fn test_p1_07_revocation_during_activation_free_space_query_prevents_accep
     // Release the free-space query -> Bob MUST NOT send TransferAccept!
     barrier_fs.release();
 
-    let reply: TransferMessage = read_cbor_frame(&mut r, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    let reply: TransferMessage = read_cbor_frame(&mut r, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     assert!(
         !matches!(reply, TransferMessage::Accept(_)),
         "P1-07 race: revoked peer received TransferAccept after activation free-space query! got {reply:?}"

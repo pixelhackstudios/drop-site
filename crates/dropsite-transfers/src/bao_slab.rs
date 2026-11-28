@@ -38,17 +38,23 @@ pub struct BlockingIoTracker {
 }
 
 impl BlockingIoTracker {
-    pub fn new() -> Arc<Self> { Arc::new(Self::default()) }
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
     pub fn begin(self: &Arc<Self>) -> BlockingIoToken {
         self.active.fetch_add(1, Ordering::SeqCst);
         BlockingIoToken(self.clone())
     }
-    pub fn active_count(&self) -> usize { self.active.load(Ordering::SeqCst) }
+    pub fn active_count(&self) -> usize {
+        self.active.load(Ordering::SeqCst)
+    }
     /// Race-free asynchronous wait until every spawned blocking worker has actually exited.
     pub async fn wait_idle(&self) {
         loop {
             let notified = self.idle.notified();
-            if self.active.load(Ordering::SeqCst) == 0 { return; }
+            if self.active.load(Ordering::SeqCst) == 0 {
+                return;
+            }
             notified.await;
         }
     }
@@ -57,7 +63,9 @@ impl BlockingIoTracker {
 pub struct BlockingIoToken(Arc<BlockingIoTracker>);
 impl Drop for BlockingIoToken {
     fn drop(&mut self) {
-        if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 { self.0.idle.notify_waiters(); }
+        if self.0.active.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.idle.notify_waiters();
+        }
     }
 }
 
@@ -79,18 +87,33 @@ pub(crate) struct SlabFileSliceReader<P: Send + Sync + 'static> {
 impl<P: Send + Sync + 'static> SlabFileSliceReader<P> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        file: File, total_len: u64, window_cap: usize, cancel: Arc<AtomicBool>,
-        permits: Arc<P>, tracker: Arc<BlockingIoTracker>, read_delay_ms: u64,
+        file: File,
+        total_len: u64,
+        window_cap: usize,
+        cancel: Arc<AtomicBool>,
+        permits: Arc<P>,
+        tracker: Arc<BlockingIoTracker>,
+        read_delay_ms: u64,
     ) -> Self {
         Self {
-            file: Arc::new(Mutex::new(file)), permits, tracker, read_delay_ms, total_len,
-            window_cap: window_cap.max(4096), win_offset: 0, win_buf: Vec::new(), cancel,
+            file: Arc::new(Mutex::new(file)),
+            permits,
+            tracker,
+            read_delay_ms,
+            total_len,
+            window_cap: window_cap.max(4096),
+            win_offset: 0,
+            win_buf: Vec::new(),
+            cancel,
         }
     }
 
     async fn read_slice_async(&mut self, offset: u64, len: usize) -> io::Result<Bytes> {
         if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "transfer cancelled"));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "transfer cancelled",
+            ));
         }
         if offset >= self.total_len || len == 0 {
             return Ok(Bytes::new());
@@ -114,17 +137,26 @@ impl<P: Send + Sync + 'static> SlabFileSliceReader<P> {
 
         let filled_buf = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
             let (_token, _permits) = (token, permits);
-            if delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
             if cancel.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "transfer cancelled"));
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "transfer cancelled",
+                ));
             }
             buf.resize(read_len, 0);
-            let mut guard = file.lock().map_err(|_| io::Error::other("slab reader file mutex poisoned"))?;
+            let mut guard = file
+                .lock()
+                .map_err(|_| io::Error::other("slab reader file mutex poisoned"))?;
             guard.seek(SeekFrom::Start(offset))?;
             let mut filled = 0;
             while filled < read_len {
                 let n = guard.read(&mut buf[filled..read_len])?;
-                if n == 0 { break; }
+                if n == 0 {
+                    break;
+                }
                 filled += n;
             }
             buf.truncate(filled);
@@ -160,8 +192,19 @@ pub(crate) struct SlabStreamWriter<'a, S: TransferDataSink> {
 }
 
 impl<'a, S: TransferDataSink> SlabStreamWriter<'a, S> {
-    pub fn new(sink: &'a mut S, slab_cap: usize, cancel: Arc<AtomicBool>, bytes_sent: Arc<AtomicU64>) -> Self {
-        Self { sink, buf: Vec::with_capacity(slab_cap), slab_cap, cancel, bytes_sent }
+    pub fn new(
+        sink: &'a mut S,
+        slab_cap: usize,
+        cancel: Arc<AtomicBool>,
+        bytes_sent: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            sink,
+            buf: Vec::with_capacity(slab_cap),
+            slab_cap,
+            cancel,
+            bytes_sent,
+        }
     }
 
     pub async fn flush(&mut self) -> Result<(), TransferError> {
@@ -170,29 +213,37 @@ impl<'a, S: TransferDataSink> SlabStreamWriter<'a, S> {
         }
         if !self.buf.is_empty() {
             self.sink.write_all(&self.buf).await?;
-            self.bytes_sent.fetch_add(self.buf.len() as u64, Ordering::Relaxed);
+            self.bytes_sent
+                .fetch_add(self.buf.len() as u64, Ordering::Relaxed);
             self.buf.clear();
         }
         Ok(())
     }
 
     pub async fn write_all_buffered(&mut self, data: &[u8]) -> Result<(), TransferError> {
-        self.push_bytes(data).await.map_err(|e| map_slab_io(e, &self.cancel, "buffered stream write"))
+        self.push_bytes(data)
+            .await
+            .map_err(|e| map_slab_io(e, &self.cancel, "buffered stream write"))
     }
 
     async fn push_bytes(&mut self, data: &[u8]) -> io::Result<()> {
         if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "transfer cancelled"));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "transfer cancelled",
+            ));
         }
         if self.buf.len() + data.len() >= self.slab_cap {
             if !self.buf.is_empty() {
                 self.sink.write_all(&self.buf).await.map_err(to_io_err)?;
-                self.bytes_sent.fetch_add(self.buf.len() as u64, Ordering::Relaxed);
+                self.bytes_sent
+                    .fetch_add(self.buf.len() as u64, Ordering::Relaxed);
                 self.buf.clear();
             }
             if data.len() >= self.slab_cap {
                 self.sink.write_all(data).await.map_err(to_io_err)?;
-                self.bytes_sent.fetch_add(data.len() as u64, Ordering::Relaxed);
+                self.bytes_sent
+                    .fetch_add(data.len() as u64, Ordering::Relaxed);
                 return Ok(());
             }
         }
@@ -202,9 +253,15 @@ impl<'a, S: TransferDataSink> SlabStreamWriter<'a, S> {
 }
 
 impl<S: TransferDataSink> AsyncStreamWriter for SlabStreamWriter<'_, S> {
-    async fn write(&mut self, data: &[u8]) -> io::Result<()> { self.push_bytes(data).await }
-    async fn write_bytes(&mut self, data: Bytes) -> io::Result<()> { self.push_bytes(&data).await }
-    async fn sync(&mut self) -> io::Result<()> { self.flush().await.map_err(to_io_err) }
+    async fn write(&mut self, data: &[u8]) -> io::Result<()> {
+        self.push_bytes(data).await
+    }
+    async fn write_bytes(&mut self, data: Bytes) -> io::Result<()> {
+        self.push_bytes(&data).await
+    }
+    async fn sync(&mut self) -> io::Result<()> {
+        self.flush().await.map_err(to_io_err)
+    }
 }
 
 /// Buffered `256 KiB` slab reader adapting `TransferDataSource` to `iroh_io::AsyncStreamReader`.
@@ -218,13 +275,22 @@ pub(crate) struct SlabStreamReader<'a, S: TransferDataSource> {
 
 impl<'a, S: TransferDataSource> SlabStreamReader<'a, S> {
     pub fn new(source: &'a mut S, slab_cap: usize, cancel: Arc<AtomicBool>) -> Self {
-        Self { source, buf: vec![0u8; slab_cap], pos: 0, filled: 0, cancel }
+        Self {
+            source,
+            buf: vec![0u8; slab_cap],
+            pos: 0,
+            filled: 0,
+            cancel,
+        }
     }
 
     async fn read_exact_into(&mut self, mut dst: &mut [u8]) -> io::Result<()> {
         while !dst.is_empty() {
             if self.cancel.load(Ordering::Relaxed) {
-                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "transfer cancelled"));
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "transfer cancelled",
+                ));
             }
             if self.pos < self.filled {
                 let take = dst.len().min(self.filled - self.pos);
@@ -236,7 +302,12 @@ impl<'a, S: TransferDataSource> SlabStreamReader<'a, S> {
             self.pos = 0;
             self.filled = 0;
             match self.source.read(&mut self.buf).await.map_err(to_io_err)? {
-                Some(0) | None => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF in Bao stream")),
+                Some(0) | None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF in Bao stream",
+                    ));
+                }
                 Some(n) => self.filled = n,
             }
         }
@@ -244,21 +315,27 @@ impl<'a, S: TransferDataSource> SlabStreamReader<'a, S> {
     }
 
     pub async fn read_exact_bytes(&mut self, dst: &mut [u8]) -> Result<(), TransferError> {
-        self.read_exact_into(dst).await.map_err(|e| match map_slab_io(e, &self.cancel, "stream header read") {
-            TransferError::Cancelled => TransferError::Cancelled,
-            TransferError::Io(msg) => TransferError::IntegrityMismatch(msg),
-            other => other,
+        self.read_exact_into(dst).await.map_err(|e| {
+            match map_slab_io(e, &self.cancel, "stream header read") {
+                TransferError::Cancelled => TransferError::Cancelled,
+                TransferError::Io(msg) => TransferError::IntegrityMismatch(msg),
+                other => other,
+            }
         })
     }
 
     pub async fn verify_clean_eof(self) -> Result<(), TransferError> {
         if self.pos < self.filled {
-            return Err(TransferError::IntegrityMismatch("unexpected trailing bytes after Bao stream".into()));
+            return Err(TransferError::IntegrityMismatch(
+                "unexpected trailing bytes after Bao stream".into(),
+            ));
         }
         let mut probe = [0u8; 1];
         match self.source.read(&mut probe).await? {
             None | Some(0) => Ok(()),
-            Some(_) => Err(TransferError::IntegrityMismatch("unexpected trailing bytes after Bao stream".into())),
+            Some(_) => Err(TransferError::IntegrityMismatch(
+                "unexpected trailing bytes after Bao stream".into(),
+            )),
         }
     }
 }
@@ -278,7 +355,9 @@ impl<S: TransferDataSource> AsyncStreamReader for SlabStreamReader<'_, S> {
 
 fn to_io_err(err: TransferError) -> io::Error {
     match err {
-        TransferError::Cancelled => io::Error::new(io::ErrorKind::ConnectionAborted, "transfer cancelled"),
+        TransferError::Cancelled => {
+            io::Error::new(io::ErrorKind::ConnectionAborted, "transfer cancelled")
+        }
         other => io::Error::other(other.to_string()),
     }
 }

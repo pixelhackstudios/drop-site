@@ -2,12 +2,14 @@ use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use dropsite_protocol::{BAO_CHUNK_GROUP_LOG, FolderOffer, MAX_MANIFEST_CHUNK_BYTES, PROTOCOL_VERSION_V2, TransferId};
+use dropsite_protocol::{
+    BAO_CHUNK_GROUP_LOG, FolderOffer, MAX_MANIFEST_CHUNK_BYTES, PROTOCOL_VERSION_V2, TransferId,
+};
 use dropsite_transfers::{
-    CanonicalManifestEncoder, ConfinedReceiveRoot, DirHandleCache, DurabilityLevel, FinalizeOutcome,
-    MAX_FILENAME_BYTES, ResourceBudgetManager, ScannedFolderPlan, StreamingManifestDecoder,
-    TransferBudgetConfig, TransferError, ValidatedFileName, ValidatedFolderOffer,
-    finalize_folder_durable,
+    CanonicalManifestEncoder, ConfinedReceiveRoot, DirHandleCache, DurabilityLevel,
+    FinalizeOutcome, MAX_FILENAME_BYTES, ResourceBudgetManager, ScannedFolderPlan,
+    StreamingManifestDecoder, TransferBudgetConfig, TransferError, ValidatedFileName,
+    ValidatedFolderOffer, finalize_folder_durable,
 };
 
 fn write_file(path: &std::path::Path, bytes: &[u8]) {
@@ -43,12 +45,15 @@ fn test_source_folder_scan_canonical_order_empty_dirs_and_budget_release() {
 
     // Pre-FIN audit succeeds when unchanged and reports exact total audited entries.
     let mut audited = 0u64;
-    plan.audit_unchanged(&budgets, &cancel, |n| audited = n).unwrap();
+    plan.audit_unchanged(&budgets, &cancel, |n| audited = n)
+        .unwrap();
     assert_eq!(audited, (plan.dirs().len() + plan.files().len()) as u64);
 
     // Cancel immediately aborts scan with zero leaked permits.
     let cancel_now = AtomicBool::new(true);
-    let err = ScannedFolderPlan::scan(&src, budgets.clone(), &cancel_now).err().unwrap();
+    let err = ScannedFolderPlan::scan(&src, budgets.clone(), &cancel_now)
+        .err()
+        .unwrap();
     assert!(matches!(err, TransferError::Cancelled));
 
     drop(plan);
@@ -67,7 +72,10 @@ fn test_source_folder_scan_rejects_hardlinks_symlinks_fifos_and_case_collisions(
     write_file(&hl_root.join("orig.txt"), b"hello");
     fs::hard_link(hl_root.join("orig.txt"), hl_root.join("alias.txt")).unwrap();
     let res_hl = ScannedFolderPlan::scan(&hl_root, budgets.clone(), &cancel);
-    assert!(matches!(res_hl, Err(TransferError::UnsupportedSourceType(_))));
+    assert!(matches!(
+        res_hl,
+        Err(TransferError::UnsupportedSourceType(_))
+    ));
     assert_eq!(budgets.snapshot().active_open_files, 0);
 
     // 2. Unix symlink, FIFO, and case-sensitive collision checks.
@@ -78,17 +86,26 @@ fn test_source_folder_scan_rejects_hardlinks_symlinks_fifos_and_case_collisions(
         write_file(&sym_root.join("real.txt"), b"ok");
         std::os::unix::fs::symlink(sym_root.join("real.txt"), sym_root.join("link.txt")).unwrap();
         let res_sym = ScannedFolderPlan::scan(&sym_root, budgets.clone(), &cancel);
-        assert!(matches!(res_sym, Err(TransferError::UnsupportedSourceType(_))));
+        assert!(matches!(
+            res_sym,
+            Err(TransferError::UnsupportedSourceType(_))
+        ));
 
         // Unix FIFO must be rejected immediately without blocking.
         let tmp_fifo = tempfile::tempdir().unwrap();
         let fifo_root = tmp_fifo.path().join("FifoSrc");
         fs::create_dir_all(&fifo_root).unwrap();
         let fifo_path = fifo_root.join("pipe");
-        let status = std::process::Command::new("mkfifo").arg(&fifo_path).status().unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap();
         assert!(status.success());
         let res_fifo = ScannedFolderPlan::scan(&fifo_root, budgets.clone(), &cancel);
-        assert!(matches!(res_fifo, Err(TransferError::UnsupportedSourceType(_))));
+        assert!(matches!(
+            res_fifo,
+            Err(TransferError::UnsupportedSourceType(_))
+        ));
 
         // Case-sensitive filesystem collision (README.txt vs Readme.txt).
         #[cfg(target_os = "linux")]
@@ -191,7 +208,11 @@ fn test_16_thread_concurrent_folder_publication_file_collision_and_255_byte_root
             let val = ValidatedFolderOffer::validate(&[0x11; 32], &offer, &cfg).unwrap();
             let mut dec = StreamingManifestDecoder::new(val, budgets_c.clone()).unwrap();
             let mut enc = CanonicalManifestEncoder::new(
-                &root_name, &dirs, &files, budgets_c.clone(), MAX_MANIFEST_CHUNK_BYTES,
+                &root_name,
+                &dirs,
+                &files,
+                budgets_c.clone(),
+                MAX_MANIFEST_CHUNK_BYTES,
             )
             .unwrap();
             while let Some(c) = enc.next_chunk().unwrap() {
@@ -208,12 +229,23 @@ fn test_16_thread_concurrent_folder_publication_file_collision_and_255_byte_root
                 .unwrap();
             let cancel = AtomicBool::new(false);
             let out = finalize_folder_durable(
-                &root_c, staged, &manifest, [0xAA; 32], &[],
-                DurabilityLevel::FullDirectoryAndFileSync, &budgets_c, &cancel, |_| {},
+                &root_c,
+                staged,
+                &manifest,
+                [0xAA; 32],
+                &[],
+                DurabilityLevel::FullDirectoryAndFileSync,
+                &budgets_c,
+                &cancel,
+                |_| {},
             )
             .unwrap();
             match out {
-                FinalizeOutcome::DurablyCompleted { final_name, cleanup_error, .. } => {
+                FinalizeOutcome::DurablyCompleted {
+                    final_name,
+                    cleanup_error,
+                    ..
+                } => {
                     assert!(cleanup_error.is_none());
                     final_name
                 }
@@ -226,8 +258,14 @@ fn test_16_thread_concurrent_folder_publication_file_collision_and_255_byte_root
     names.sort();
     names.dedup();
     assert_eq!(names.len(), 16);
-    assert!(!names.contains(&"Project".to_owned()), "existing file 'Project' must not be clobbered");
-    assert_eq!(fs::read(recv_dir.join("Project")).unwrap(), b"existing-file-do-not-clobber");
+    assert!(
+        !names.contains(&"Project".to_owned()),
+        "existing file 'Project' must not be clobbered"
+    );
+    assert_eq!(
+        fs::read(recv_dir.join("Project")).unwrap(),
+        b"existing-file-do-not-clobber"
+    );
 
     // Max-255-byte folder name collision produces a valid <= 255-byte suffixed folder name.
     let long_name = "d".repeat(MAX_FILENAME_BYTES);

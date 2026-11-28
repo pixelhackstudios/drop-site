@@ -28,12 +28,19 @@ fn loopback_cfg() -> LanTransportConfig {
 #[test]
 fn test_p1_06_verified_session_supports_folder_transfer_requires_mutual_v2_caps() {
     const { assert!(FOLDER_TRANSFER_SUPPORTED) };
-    assert!(CoreConfig::default().handshake_policy().advertises_folder_transfer());
+    assert!(
+        CoreConfig::default()
+            .handshake_policy()
+            .advertises_folder_transfer()
+    );
     assert!(HandshakePolicy::v2(true).advertises_folder_transfer());
     assert!(!HandshakePolicy::v2_with_caps(true, false).advertises_folder_transfer());
     assert!(!HandshakePolicy::v1_only(true).advertises_folder_transfer());
 
-    let cert = LocalIdentity::generate("cap-check").unwrap().certificate().clone();
+    let cert = LocalIdentity::generate("cap-check")
+        .unwrap()
+        .certificate()
+        .clone();
     let with_folder = ExtCapabilitiesV2 {
         caps: vec![EXT_CAP_FOLDER_TRANSFER_V1.into()],
     };
@@ -47,9 +54,20 @@ fn test_p1_06_verified_session_supports_folder_transfer_requires_mutual_v2_caps(
         local_ext_caps: local,
         remote_ext_caps: remote,
     };
-    assert!(mk(PROTOCOL_VERSION_V2, with_folder.clone(), with_folder.clone()).supports_folder_transfer());
-    assert!(!mk(PROTOCOL_VERSION_V2, empty.clone(), with_folder.clone()).supports_folder_transfer());
-    assert!(!mk(PROTOCOL_VERSION_V2, with_folder.clone(), empty.clone()).supports_folder_transfer());
+    assert!(
+        mk(
+            PROTOCOL_VERSION_V2,
+            with_folder.clone(),
+            with_folder.clone()
+        )
+        .supports_folder_transfer()
+    );
+    assert!(
+        !mk(PROTOCOL_VERSION_V2, empty.clone(), with_folder.clone()).supports_folder_transfer()
+    );
+    assert!(
+        !mk(PROTOCOL_VERSION_V2, with_folder.clone(), empty.clone()).supports_folder_transfer()
+    );
     assert!(!mk(PROTOCOL_VERSION_V2, empty.clone(), empty.clone()).supports_folder_transfer());
     assert!(!mk(PROTOCOL_VERSION_V1, with_folder.clone(), with_folder).supports_folder_transfer());
 }
@@ -95,8 +113,16 @@ async fn test_v2_handshake_negotiation_default_folder_on_opt_out_and_v1_interop(
     .unwrap();
     assert_eq!(verified_v2.negotiated_version, PROTOCOL_VERSION_V2);
     assert!(verified_v2.supports_folder_transfer());
-    assert!(verified_v2.local_ext_caps.contains(EXT_CAP_FOLDER_TRANSFER_V1));
-    assert!(verified_v2.remote_ext_caps.contains(EXT_CAP_FOLDER_TRANSFER_V1));
+    assert!(
+        verified_v2
+            .local_ext_caps
+            .contains(EXT_CAP_FOLDER_TRANSFER_V1)
+    );
+    assert!(
+        verified_v2
+            .remote_ext_caps
+            .contains(EXT_CAP_FOLDER_TRANSFER_V1)
+    );
 
     // 2. Peer opting out of folder transfer (`advertise_folder_transfer = false`) does NOT advertise
     //    it and returns `UnsupportedCapability` on `STREAM_KIND_FOLDER_CONTROL`.
@@ -106,8 +132,11 @@ async fn test_v2_handshake_negotiation_default_folder_on_opt_out_and_v1_interop(
         ..CoreConfig::default()
     };
     assert!(!cfg_b_off.handshake_policy().advertises_folder_transfer());
-    let core_b_off = start_core_with_config(id_b_off, trust_b_off, cfg_b_off).await.unwrap();
-    let ticket_b_off = ConnectionTicket::decode_string(&core_b_off.snapshot().connection_ticket).unwrap();
+    let core_b_off = start_core_with_config(id_b_off, trust_b_off, cfg_b_off)
+        .await
+        .unwrap();
+    let ticket_b_off =
+        ConnectionTicket::decode_string(&core_b_off.snapshot().connection_ticket).unwrap();
     let conn_off = ep_v2.connect_ticket(&ticket_b_off).await.unwrap();
     let verified_off = run_identity_handshake_with_policy(
         &conn_off,
@@ -121,8 +150,12 @@ async fn test_v2_handshake_negotiation_default_folder_on_opt_out_and_v1_interop(
     assert_eq!(verified_off.negotiated_version, PROTOCOL_VERSION_V2);
     assert!(!verified_off.supports_folder_transfer());
     let (mut send, mut recv) = conn_off.open_bi().await.unwrap();
-    write_stream_kind(&mut send, STREAM_KIND_FOLDER_CONTROL).await.unwrap();
-    let reply: FolderMessage = read_cbor_frame(&mut recv, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    write_stream_kind(&mut send, STREAM_KIND_FOLDER_CONTROL)
+        .await
+        .unwrap();
+    let reply: FolderMessage = read_cbor_frame(&mut recv, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     match reply {
         FolderMessage::Error(err) => assert_eq!(err.code, ErrorCode::UnsupportedCapability),
         other => panic!("expected UnsupportedCapability FolderError, got {other:?}"),
@@ -157,8 +190,12 @@ async fn test_v2_handshake_negotiation_default_folder_on_opt_out_and_v1_interop(
     .await
     .unwrap();
     let (mut s_u, mut r_u) = conn_u.open_bi().await.unwrap();
-    write_stream_kind(&mut s_u, STREAM_KIND_FOLDER_CONTROL).await.unwrap();
-    let reply_u: FolderMessage = read_cbor_frame(&mut r_u, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    write_stream_kind(&mut s_u, STREAM_KIND_FOLDER_CONTROL)
+        .await
+        .unwrap();
+    let reply_u: FolderMessage = read_cbor_frame(&mut r_u, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     match reply_u {
         FolderMessage::Error(err) => assert_eq!(err.code, ErrorCode::NotTrusted),
         other => panic!("expected NotTrusted FolderError, got {other:?}"),
@@ -179,7 +216,10 @@ async fn test_v2_handshake_rejects_version_downgrade_without_v1_fallback() {
     let core_b = start_core_with_config(
         id_b,
         trust_b,
-        CoreConfig { transport: loopback_cfg(), ..CoreConfig::default() },
+        CoreConfig {
+            transport: loopback_cfg(),
+            ..CoreConfig::default()
+        },
     )
     .await
     .unwrap();
@@ -188,19 +228,31 @@ async fn test_v2_handshake_rejects_version_downgrade_without_v1_fallback() {
     let ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn = ep.connect_ticket(&ticket_b).await.unwrap();
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut send, STREAM_KIND_HANDSHAKE).await.unwrap();
+    write_stream_kind(&mut send, STREAM_KIND_HANDSHAKE)
+        .await
+        .unwrap();
 
-    let tls_arr: [u8; 32] = conn.export_keying_material(b"dropsite-v1-identity-bind", &[]).unwrap();
+    let tls_arr: [u8; 32] = conn
+        .export_keying_material(b"dropsite-v1-identity-bind", &[])
+        .unwrap();
     let my_hello = IdentityHello {
         version: PROTOCOL_VERSION_V1,
         role: HandshakeRole::Initiator,
         supported_versions: vec![PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2],
-        supported_caps: vec![Capability::PairingV1, Capability::StatusPingV1, Capability::SingleFileTransferV1],
+        supported_caps: vec![
+            Capability::PairingV1,
+            Capability::StatusPingV1,
+            Capability::SingleFileTransferV1,
+        ],
         nonce: [0x55; 32],
         cert: id_a.certificate().clone(),
     };
-    write_cbor_frame(&mut send, &my_hello, MAX_HANDSHAKE_FRAME_BYTES).await.unwrap();
-    let peer_hello: IdentityHello = read_cbor_frame(&mut recv, MAX_HANDSHAKE_FRAME_BYTES).await.unwrap();
+    write_cbor_frame(&mut send, &my_hello, MAX_HANDSHAKE_FRAME_BYTES)
+        .await
+        .unwrap();
+    let peer_hello: IdentityHello = read_cbor_frame(&mut recv, MAX_HANDSHAKE_FRAME_BYTES)
+        .await
+        .unwrap();
     assert!(peer_hello.supported_versions.contains(&PROTOCOL_VERSION_V2));
 
     let downgraded_h_id = identity_transcript_hash(
@@ -212,13 +264,20 @@ async fn test_v2_handshake_rejects_version_downgrade_without_v1_fallback() {
         &tls_arr,
     )
     .unwrap();
-    let bad_proof: IdentityProof = sign_identity_proof(&id_a, HandshakeRole::Initiator, &downgraded_h_id);
-    write_cbor_frame(&mut send, &bad_proof, MAX_HANDSHAKE_FRAME_BYTES).await.unwrap();
+    let bad_proof: IdentityProof =
+        sign_identity_proof(&id_a, HandshakeRole::Initiator, &downgraded_h_id);
+    write_cbor_frame(&mut send, &bad_proof, MAX_HANDSHAKE_FRAME_BYTES)
+        .await
+        .unwrap();
 
-    let _peer_proof: Result<IdentityProof, _> = read_cbor_frame(&mut recv, MAX_HANDSHAKE_FRAME_BYTES).await;
+    let _peer_proof: Result<IdentityProof, _> =
+        read_cbor_frame(&mut recv, MAX_HANDSHAKE_FRAME_BYTES).await;
     let follow_up: Result<ExtCapabilitiesV2, _> =
         read_cbor_frame(&mut recv, MAX_HANDSHAKE_FRAME_BYTES).await;
-    assert!(follow_up.is_err(), "responder must reject downgraded v2 PoP without falling back to v1");
+    assert!(
+        follow_up.is_err(),
+        "responder must reject downgraded v2 PoP without falling back to v1"
+    );
 
     ep.close().await;
     core_b.shutdown().await;

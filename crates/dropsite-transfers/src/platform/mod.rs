@@ -73,7 +73,11 @@ fn durability_rank(d: DurabilityLevel) -> u8 {
 }
 
 pub(crate) fn combine_durability(a: DurabilityLevel, b: DurabilityLevel) -> DurabilityLevel {
-    if durability_rank(a) <= durability_rank(b) { a } else { b }
+    if durability_rank(a) <= durability_rank(b) {
+        a
+    } else {
+        b
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -106,30 +110,53 @@ mod imp {
     use super::*;
 
     pub(crate) fn verify_staging_dir_security(_dir: &Dir) -> Result<(), TransferError> {
-        Err(TransferError::UnsupportedPlatform("staging verification unsupported".into()))
+        Err(TransferError::UnsupportedPlatform(
+            "staging verification unsupported".into(),
+        ))
     }
     pub(crate) fn sync_dir_handle(_dir: &Dir) -> Result<DurabilityLevel, TransferError> {
-        Err(TransferError::UnsupportedPlatform("directory sync unsupported".into()))
+        Err(TransferError::UnsupportedPlatform(
+            "directory sync unsupported".into(),
+        ))
     }
     pub(crate) fn sync_file_durable_level(file: &File) -> Result<DurabilityLevel, TransferError> {
-        file.sync_all().map_err(|e| TransferError::Io(format!("sync_all failed: {e}")))?;
+        file.sync_all()
+            .map_err(|e| TransferError::Io(format!("sync_all failed: {e}")))?;
         Ok(DurabilityLevel::FileFlushedDirectorySyncUnavailable)
     }
-    pub(crate) fn file_evidence_from_handle(_file: &File) -> Result<StagedFileEvidence, TransferError> {
-        Err(TransferError::UnsupportedPlatform("file identity unsupported".into()))
+    pub(crate) fn file_evidence_from_handle(
+        _file: &File,
+    ) -> Result<StagedFileEvidence, TransferError> {
+        Err(TransferError::UnsupportedPlatform(
+            "file identity unsupported".into(),
+        ))
     }
     pub(crate) fn atomic_rename_noreplace(
-        _transfer_dir: &Dir, _root_dir: &Dir, _src_name: &str, _dst_name: &str, _expected_id: FileIdentity,
+        _transfer_dir: &Dir,
+        _root_dir: &Dir,
+        _src_name: &str,
+        _dst_name: &str,
+        _expected_id: FileIdentity,
     ) -> Result<RenameOutcome, TransferError> {
-        Err(TransferError::UnsupportedPlatform("atomic no-clobber rename unsupported".into()))
+        Err(TransferError::UnsupportedPlatform(
+            "atomic no-clobber rename unsupported".into(),
+        ))
     }
     pub(crate) fn atomic_rename_dir_noreplace(
-        _transfer_dir: &Dir, _root_dir: &Dir, _src_name: &str, _dst_name: &str, _expected_id: FileIdentity,
+        _transfer_dir: &Dir,
+        _root_dir: &Dir,
+        _src_name: &str,
+        _dst_name: &str,
+        _expected_id: FileIdentity,
     ) -> Result<RenameOutcome, TransferError> {
-        Err(TransferError::UnsupportedPlatform("atomic directory rename unsupported".into()))
+        Err(TransferError::UnsupportedPlatform(
+            "atomic directory rename unsupported".into(),
+        ))
     }
     pub(crate) fn available_bytes_for_dir(_dir: &Dir, _path: &Path) -> Result<u64, TransferError> {
-        Err(TransferError::UnsupportedPlatform("free space query unsupported".into()))
+        Err(TransferError::UnsupportedPlatform(
+            "free space query unsupported".into(),
+        ))
     }
 }
 
@@ -137,97 +164,183 @@ mod imp {
 mod dir_imp {
     use super::*;
 
-    pub(crate) fn open_source_root_dir(_path: &Path) -> Result<(Dir, StagedFileEvidence), TransferError> {
-        Err(TransferError::UnsupportedPlatform("handle-relative dir traversal unsupported".into()))
+    pub(crate) fn open_source_root_dir(
+        _path: &Path,
+    ) -> Result<(Dir, StagedFileEvidence), TransferError> {
+        Err(TransferError::UnsupportedPlatform(
+            "handle-relative dir traversal unsupported".into(),
+        ))
     }
-    pub(crate) fn open_receive_root_dir(_path: &Path) -> Result<(Dir, StagedFileEvidence), TransferError> {
-        Err(TransferError::UnsupportedPlatform("receive root confinement unsupported".into()))
+    pub(crate) fn open_receive_root_dir(
+        _path: &Path,
+    ) -> Result<(Dir, StagedFileEvidence), TransferError> {
+        Err(TransferError::UnsupportedPlatform(
+            "receive root confinement unsupported".into(),
+        ))
     }
     pub(crate) fn open_child_dir_nofollow_classified(
-        _parent: &Dir, _seg: &str, _expected_root: Option<FileIdentity>,
+        _parent: &Dir,
+        _seg: &str,
+        _expected_root: Option<FileIdentity>,
     ) -> Result<OpenChildDirOutcome, TransferError> {
-        Err(TransferError::UnsupportedPlatform("handle-relative dir traversal unsupported".into()))
+        Err(TransferError::UnsupportedPlatform(
+            "handle-relative dir traversal unsupported".into(),
+        ))
     }
     pub(crate) fn open_child_file_nofollow(
-        _parent: &Dir, _seg: &str, _expected_root: Option<FileIdentity>, _require_single_link: bool,
+        _parent: &Dir,
+        _seg: &str,
+        _expected_root: Option<FileIdentity>,
+        _require_single_link: bool,
     ) -> Result<(File, StagedFileEvidence), TransferError> {
-        Err(TransferError::UnsupportedPlatform("handle-relative file open unsupported".into()))
+        Err(TransferError::UnsupportedPlatform(
+            "handle-relative file open unsupported".into(),
+        ))
     }
     pub(crate) fn open_child_file_rw_nofollow(
-        _parent: &Dir, _seg: &str, _create_new: bool, _expected_root: Option<FileIdentity>,
+        _parent: &Dir,
+        _seg: &str,
+        _create_new: bool,
+        _expected_root: Option<FileIdentity>,
     ) -> Result<OpenRwOutcome, TransferError> {
-        Err(TransferError::UnsupportedPlatform("handle-relative rw file open unsupported".into()))
+        Err(TransferError::UnsupportedPlatform(
+            "handle-relative rw file open unsupported".into(),
+        ))
     }
     pub(crate) fn open_child_file_create_new_nofollow(
-        _parent: &Dir, _seg: &str, _expected_root: Option<FileIdentity>,
+        _parent: &Dir,
+        _seg: &str,
+        _expected_root: Option<FileIdentity>,
     ) -> Result<(File, StagedFileEvidence), TransferError> {
-        Err(TransferError::UnsupportedPlatform("handle-relative exclusive create unsupported".into()))
+        Err(TransferError::UnsupportedPlatform(
+            "handle-relative exclusive create unsupported".into(),
+        ))
     }
-    pub(crate) fn remove_non_dir_or_reparse_entry(_parent: &Dir, _seg: &str) -> Result<(), TransferError> {
-        Err(TransferError::UnsupportedPlatform("confined entry unlink unsupported".into()))
+    pub(crate) fn remove_non_dir_or_reparse_entry(
+        _parent: &Dir,
+        _seg: &str,
+    ) -> Result<(), TransferError> {
+        Err(TransferError::UnsupportedPlatform(
+            "confined entry unlink unsupported".into(),
+        ))
     }
-    pub(crate) fn verify_dir_path_identity(_path: &Path, _expected: FileIdentity) -> Result<(), TransferError> {
-        Err(TransferError::UnsupportedPlatform("dir identity verification unsupported".into()))
+    pub(crate) fn verify_dir_path_identity(
+        _path: &Path,
+        _expected: FileIdentity,
+    ) -> Result<(), TransferError> {
+        Err(TransferError::UnsupportedPlatform(
+            "dir identity verification unsupported".into(),
+        ))
     }
-    pub(crate) fn dir_evidence_from_handle(_dir: &Dir) -> Result<StagedFileEvidence, TransferError> {
-        Err(TransferError::UnsupportedPlatform("dir evidence query unsupported".into()))
+    pub(crate) fn dir_evidence_from_handle(
+        _dir: &Dir,
+    ) -> Result<StagedFileEvidence, TransferError> {
+        Err(TransferError::UnsupportedPlatform(
+            "dir evidence query unsupported".into(),
+        ))
     }
 }
 
-pub(crate) fn verify_staging_dir_security(dir: &Dir) -> Result<(), TransferError> { imp::verify_staging_dir_security(dir) }
-pub(crate) fn sync_dir_handle(dir: &Dir) -> Result<DurabilityLevel, TransferError> { imp::sync_dir_handle(dir) }
-pub(crate) fn sync_file_durable_level(file: &File) -> Result<DurabilityLevel, TransferError> { imp::sync_file_durable_level(file) }
-pub fn file_evidence_from_handle(file: &File) -> Result<StagedFileEvidence, TransferError> { imp::file_evidence_from_handle(file) }
+pub(crate) fn verify_staging_dir_security(dir: &Dir) -> Result<(), TransferError> {
+    imp::verify_staging_dir_security(dir)
+}
+pub(crate) fn sync_dir_handle(dir: &Dir) -> Result<DurabilityLevel, TransferError> {
+    imp::sync_dir_handle(dir)
+}
+pub(crate) fn sync_file_durable_level(file: &File) -> Result<DurabilityLevel, TransferError> {
+    imp::sync_file_durable_level(file)
+}
+pub fn file_evidence_from_handle(file: &File) -> Result<StagedFileEvidence, TransferError> {
+    imp::file_evidence_from_handle(file)
+}
 pub(crate) fn atomic_rename_noreplace(
-    transfer_dir: &Dir, root_dir: &Dir, src_name: &str, dst_name: &str, expected_id: FileIdentity,
+    transfer_dir: &Dir,
+    root_dir: &Dir,
+    src_name: &str,
+    dst_name: &str,
+    expected_id: FileIdentity,
 ) -> Result<RenameOutcome, TransferError> {
     imp::atomic_rename_noreplace(transfer_dir, root_dir, src_name, dst_name, expected_id)
 }
 pub(crate) fn atomic_rename_dir_noreplace(
-    transfer_dir: &Dir, root_dir: &Dir, src_name: &str, dst_name: &str, expected_id: FileIdentity,
+    transfer_dir: &Dir,
+    root_dir: &Dir,
+    src_name: &str,
+    dst_name: &str,
+    expected_id: FileIdentity,
 ) -> Result<RenameOutcome, TransferError> {
     imp::atomic_rename_dir_noreplace(transfer_dir, root_dir, src_name, dst_name, expected_id)
 }
-pub(crate) fn available_bytes_for_dir(dir: &Dir, path: &Path) -> Result<u64, TransferError> { imp::available_bytes_for_dir(dir, path) }
-pub(crate) fn open_source_root_dir(path: &Path) -> Result<(Dir, StagedFileEvidence), TransferError> { dir_imp::open_source_root_dir(path) }
-pub(crate) fn open_receive_root_dir(path: &Path) -> Result<(Dir, StagedFileEvidence), TransferError> { dir_imp::open_receive_root_dir(path) }
+pub(crate) fn available_bytes_for_dir(dir: &Dir, path: &Path) -> Result<u64, TransferError> {
+    imp::available_bytes_for_dir(dir, path)
+}
+pub(crate) fn open_source_root_dir(
+    path: &Path,
+) -> Result<(Dir, StagedFileEvidence), TransferError> {
+    dir_imp::open_source_root_dir(path)
+}
+pub(crate) fn open_receive_root_dir(
+    path: &Path,
+) -> Result<(Dir, StagedFileEvidence), TransferError> {
+    dir_imp::open_receive_root_dir(path)
+}
 pub(crate) fn open_child_dir_nofollow_classified(
-    parent: &Dir, seg: &str, expected_root: Option<FileIdentity>,
+    parent: &Dir,
+    seg: &str,
+    expected_root: Option<FileIdentity>,
 ) -> Result<OpenChildDirOutcome, TransferError> {
     dir_imp::open_child_dir_nofollow_classified(parent, seg, expected_root)
 }
 pub(crate) fn open_child_dir_nofollow(
-    parent: &Dir, seg: &str, expected_root: Option<FileIdentity>,
+    parent: &Dir,
+    seg: &str,
+    expected_root: Option<FileIdentity>,
 ) -> Result<(Dir, StagedFileEvidence), TransferError> {
     match dir_imp::open_child_dir_nofollow_classified(parent, seg, expected_root)? {
         OpenChildDirOutcome::Opened(d, ev) => Ok((d, ev)),
         OpenChildDirOutcome::NotFound => Err(TransferError::UnsupportedSourceType(format!(
             "safe child dir `{seg}` not found"
         ))),
-        OpenChildDirOutcome::NotDirectoryOrLink(detail) => Err(
-            TransferError::UnsupportedSourceType(format!("safe child dir `{seg}` rejected: {detail}")),
-        ),
+        OpenChildDirOutcome::NotDirectoryOrLink(detail) => {
+            Err(TransferError::UnsupportedSourceType(format!(
+                "safe child dir `{seg}` rejected: {detail}"
+            )))
+        }
     }
 }
 pub(crate) fn open_child_file_nofollow(
-    parent: &Dir, seg: &str, expected_root: Option<FileIdentity>, require_single_link: bool,
+    parent: &Dir,
+    seg: &str,
+    expected_root: Option<FileIdentity>,
+    require_single_link: bool,
 ) -> Result<(File, StagedFileEvidence), TransferError> {
     dir_imp::open_child_file_nofollow(parent, seg, expected_root, require_single_link)
 }
 pub(crate) fn open_child_file_rw_nofollow(
-    parent: &Dir, seg: &str, create_new: bool, expected_root: Option<FileIdentity>,
+    parent: &Dir,
+    seg: &str,
+    create_new: bool,
+    expected_root: Option<FileIdentity>,
 ) -> Result<OpenRwOutcome, TransferError> {
     dir_imp::open_child_file_rw_nofollow(parent, seg, create_new, expected_root)
 }
 pub(crate) fn open_child_file_create_new_nofollow(
-    parent: &Dir, seg: &str, expected_root: Option<FileIdentity>,
+    parent: &Dir,
+    seg: &str,
+    expected_root: Option<FileIdentity>,
 ) -> Result<(File, StagedFileEvidence), TransferError> {
     dir_imp::open_child_file_create_new_nofollow(parent, seg, expected_root)
 }
-pub(crate) fn remove_non_dir_or_reparse_entry(parent: &Dir, seg: &str) -> Result<(), TransferError> {
+pub(crate) fn remove_non_dir_or_reparse_entry(
+    parent: &Dir,
+    seg: &str,
+) -> Result<(), TransferError> {
     dir_imp::remove_non_dir_or_reparse_entry(parent, seg)
 }
-pub(crate) fn verify_dir_path_identity(path: &Path, expected: FileIdentity) -> Result<(), TransferError> {
+pub(crate) fn verify_dir_path_identity(
+    path: &Path,
+    expected: FileIdentity,
+) -> Result<(), TransferError> {
     dir_imp::verify_dir_path_identity(path, expected)
 }
 pub(crate) fn dir_evidence_from_handle(dir: &Dir) -> Result<StagedFileEvidence, TransferError> {

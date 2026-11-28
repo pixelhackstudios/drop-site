@@ -91,7 +91,11 @@ fn test_two_process_cli_init_pair_ping_and_revoke() {
             ])
             .output()
             .unwrap();
-        assert!(out.status.success(), "init failed: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "init failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         if label == "proc-alpha" {
             let stdout = String::from_utf8_lossy(&out.stdout);
             dev_a = stdout
@@ -163,7 +167,10 @@ fn test_two_process_cli_init_pair_ping_and_revoke() {
             break;
         }
     }
-    assert!(b_paired, "Process B did not report PAIRED={dev_a} before ping");
+    assert!(
+        b_paired,
+        "Process B did not report PAIRED={dev_a} before ping"
+    );
 
     // 4. Process A runs a trusted control ping against live Process B.
     let ping_out = Command::new(bin)

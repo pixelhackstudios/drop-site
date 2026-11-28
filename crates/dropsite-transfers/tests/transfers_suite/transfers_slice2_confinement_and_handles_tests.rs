@@ -7,11 +7,11 @@ use dropsite_protocol::{
 };
 use dropsite_transfers::{
     BlockingIoTracker, CanonicalManifestEncoder, ConfinedReceiveRoot, FinalizeOutcome,
-    FolderSendProgress, MockFreeSpaceProvider, RECEIVER_STREAM_BUFFER_BYTES,
-    ResourceBudgetManager, SENDER_STREAM_BUFFER_BYTES, STAGED_FOLDER_TREE_NAME, STAGING_DIR_NAME,
-    ScannedFolderPlan, StreamIoFaultHooks, StreamingManifestDecoder, TransferBudgetConfig,
-    TransferDataSink, TransferDataSource, TransferError, ValidatedFolderOffer,
-    finalize_folder_durable, stream_recv_folder_verified, stream_send_folder_verified,
+    FolderSendProgress, MockFreeSpaceProvider, RECEIVER_STREAM_BUFFER_BYTES, ResourceBudgetManager,
+    SENDER_STREAM_BUFFER_BYTES, STAGED_FOLDER_TREE_NAME, STAGING_DIR_NAME, ScannedFolderPlan,
+    StreamIoFaultHooks, StreamingManifestDecoder, TransferBudgetConfig, TransferDataSink,
+    TransferDataSource, TransferError, ValidatedFolderOffer, finalize_folder_durable,
+    stream_recv_folder_verified, stream_send_folder_verified,
 };
 
 struct VecSink(Vec<u8>);
@@ -43,7 +43,9 @@ impl TransferDataSource for VecSource {
 
 #[cfg(target_os = "linux")]
 fn count_open_fds() -> usize {
-    fs::read_dir("/proc/self/fd").map(|rd| rd.count()).unwrap_or(0)
+    fs::read_dir("/proc/self/fd")
+        .map(|rd| rd.count())
+        .unwrap_or(0)
 }
 
 #[tokio::test]
@@ -74,16 +76,26 @@ async fn test_p1_06_deep_nesting_handle_accounting_and_no_cleanup_deadlock() {
 
     let tid = TransferId([0x91; 16]);
     let offer = FolderOffer {
-        version: PROTOCOL_VERSION_V2, transfer_id: tid, root_name: "DeepTree".into(),
-        file_count: 1, dir_count: 48, total_bytes: plan.total_bytes(),
-        manifest_bytes: plan.manifest_bytes(), manifest_hash: plan.manifest_hash(),
+        version: PROTOCOL_VERSION_V2,
+        transfer_id: tid,
+        root_name: "DeepTree".into(),
+        file_count: 1,
+        dir_count: 48,
+        total_bytes: plan.total_bytes(),
+        manifest_bytes: plan.manifest_bytes(),
+        manifest_hash: plan.manifest_hash(),
         chunk_group_log: BAO_CHUNK_GROUP_LOG,
     };
     let val = ValidatedFolderOffer::validate(&[0x92; 32], &offer, budgets.config()).unwrap();
     let mut dec = StreamingManifestDecoder::new(val, budgets.clone()).unwrap();
     let mut enc = CanonicalManifestEncoder::new(
-        plan.root_name(), plan.dirs(), plan.files(), budgets.clone(), MAX_MANIFEST_CHUNK_BYTES,
-    ).unwrap();
+        plan.root_name(),
+        plan.dirs(),
+        plan.files(),
+        budgets.clone(),
+        MAX_MANIFEST_CHUNK_BYTES,
+    )
+    .unwrap();
     while let Some(c) = enc.next_chunk().unwrap() {
         dec.push_chunk(c.data()).unwrap();
     }
@@ -91,47 +103,87 @@ async fn test_p1_06_deep_nesting_handle_accounting_and_no_cleanup_deadlock() {
 
     let mut sink = VecSink(Vec::new());
     let _ = stream_send_folder_verified(
-        plan.clone(), tid, &mut sink, budgets.clone(),
-        Arc::new(MockFreeSpaceProvider::with_inodes(10_000_000_000, 100_000)), None,
-        budgets.try_reserve_buffer_bytes(SENDER_STREAM_BUFFER_BYTES).unwrap(),
-        cancel.clone(), FolderSendProgress::default(), BlockingIoTracker::new(),
+        plan.clone(),
+        tid,
+        &mut sink,
+        budgets.clone(),
+        Arc::new(MockFreeSpaceProvider::with_inodes(10_000_000_000, 100_000)),
+        None,
+        budgets
+            .try_reserve_buffer_bytes(SENDER_STREAM_BUFFER_BYTES)
+            .unwrap(),
+        cancel.clone(),
+        FolderSendProgress::default(),
+        BlockingIoTracker::new(),
         StreamIoFaultHooks::default(),
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     drop(plan);
 
     let recv_dir = tmp.path().join("recv");
     let root = ConfinedReceiveRoot::open(&recv_dir).unwrap();
-    let staged = Arc::new(root.create_staged_folder_transfer(
-        "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0",
-        budgets.try_acquire_open_file().unwrap(),
-        budgets.try_acquire_open_file().unwrap(),
-        budgets.try_acquire_open_file().unwrap(),
-    ).unwrap());
+    let staged = Arc::new(
+        root.create_staged_folder_transfer(
+            "d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0d0",
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+        )
+        .unwrap(),
+    );
     assert_eq!(budgets.snapshot().active_open_files, 3);
-    staged.create_manifest_dirs(&manifest, &budgets, &cancel, |_| {}).unwrap();
-    let mut source = VecSource { data: sink.0, pos: 0 };
+    staged
+        .create_manifest_dirs(&manifest, &budgets, &cancel, |_| {})
+        .unwrap();
+    let mut source = VecSource {
+        data: sink.0,
+        pos: 0,
+    };
     let recv_res = stream_recv_folder_verified(
-        &mut source, tid, &manifest, staged.clone(), budgets.clone(),
-        budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES).unwrap(),
-        cancel.clone(), Arc::new(AtomicU64::new(0)), BlockingIoTracker::new(),
+        &mut source,
+        tid,
+        &manifest,
+        staged.clone(),
+        budgets.clone(),
+        budgets
+            .try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES)
+            .unwrap(),
+        cancel.clone(),
+        Arc::new(AtomicU64::new(0)),
+        BlockingIoTracker::new(),
         StreamIoFaultHooks::default(),
-    ).await.unwrap();
+    )
+    .await
+    .unwrap();
     let staged = Arc::try_unwrap(staged).ok().unwrap();
     let fin = finalize_folder_durable(
-        &root, staged, &manifest, recv_res.tree_root, &recv_res.file_roots,
-        recv_res.files_durability, &budgets, &cancel, |_| {},
-    ).unwrap();
+        &root,
+        staged,
+        &manifest,
+        recv_res.tree_root,
+        &recv_res.file_roots,
+        recv_res.files_durability,
+        &budgets,
+        &cancel,
+        |_| {},
+    )
+    .unwrap();
     assert!(matches!(fin, FinalizeOutcome::DurablyCompleted { .. }));
     assert!(budgets.peak_open_files() <= 8);
 
     // Verify cleanup succeeds with ZERO remaining budget permits (cannot deadlock!) and O(1) FDs.
-    let staged_clean = root.create_staged_folder_transfer(
-        "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
-        budgets.try_acquire_open_file().unwrap(),
-        budgets.try_acquire_open_file().unwrap(),
-        budgets.try_acquire_open_file().unwrap(),
-    ).unwrap();
-    staged_clean.create_manifest_dirs(&manifest, &budgets, &cancel, |_| {}).unwrap();
+    let staged_clean = root
+        .create_staged_folder_transfer(
+            "d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1d1",
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+        )
+        .unwrap();
+    staged_clean
+        .create_manifest_dirs(&manifest, &budgets, &cancel, |_| {})
+        .unwrap();
     // Exhaust all remaining open-file permits before running cleanup!
     let mut held = Vec::new();
     while let Ok(p) = budgets.try_acquire_open_file() {
@@ -144,7 +196,10 @@ async fn test_p1_06_deep_nesting_handle_accounting_and_no_cleanup_deadlock() {
     #[cfg(target_os = "linux")]
     {
         let fds_after = count_open_fds();
-        assert!(fds_after <= fds_before + 2, "cleanup leaked FDs: before={fds_before} after={fds_after}");
+        assert!(
+            fds_after <= fds_before + 2,
+            "cleanup leaked FDs: before={fds_before} after={fds_after}"
+        );
     }
     drop(held);
     drop(manifest);
@@ -171,10 +226,27 @@ fn test_p1_05_unix_hostile_destination_symlinks_locks_and_cleanup_confinement() 
     // 2. Hostile symlink or hardlink at `.dropsite-staging/.staging.lock` rejected.
     let recv_lock = tmp.path().join("recv_lock");
     fs::create_dir_all(recv_lock.join(STAGING_DIR_NAME)).unwrap();
-    symlink(victim.join("precious.txt"), recv_lock.join(STAGING_DIR_NAME).join(STAGING_COORD_LOCK_NAME)).unwrap();
+    symlink(
+        victim.join("precious.txt"),
+        recv_lock
+            .join(STAGING_DIR_NAME)
+            .join(STAGING_COORD_LOCK_NAME),
+    )
+    .unwrap();
     assert!(ConfinedReceiveRoot::open(&recv_lock).is_err());
-    fs::remove_file(recv_lock.join(STAGING_DIR_NAME).join(STAGING_COORD_LOCK_NAME)).unwrap();
-    fs::hard_link(victim.join("precious.txt"), recv_lock.join(STAGING_DIR_NAME).join(STAGING_COORD_LOCK_NAME)).unwrap();
+    fs::remove_file(
+        recv_lock
+            .join(STAGING_DIR_NAME)
+            .join(STAGING_COORD_LOCK_NAME),
+    )
+    .unwrap();
+    fs::hard_link(
+        victim.join("precious.txt"),
+        recv_lock
+            .join(STAGING_DIR_NAME)
+            .join(STAGING_COORD_LOCK_NAME),
+    )
+    .unwrap();
     assert!(ConfinedReceiveRoot::open(&recv_lock).is_err());
 
     // 3. Planted symlink inside `payload-tree/` pointing at external victim dir: cleanup removes
@@ -183,16 +255,24 @@ fn test_p1_05_unix_hostile_destination_symlinks_locks_and_cleanup_confinement() 
     let root = ConfinedReceiveRoot::open(&recv).unwrap();
     let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
     let key = "e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1e1";
-    let staged = root.create_staged_folder_transfer(
-        key,
-        budgets.try_acquire_open_file().unwrap(),
-        budgets.try_acquire_open_file().unwrap(),
-        budgets.try_acquire_open_file().unwrap(),
-    ).unwrap();
-    let tree_path = recv.join(STAGING_DIR_NAME).join(key).join(STAGED_FOLDER_TREE_NAME);
+    let staged = root
+        .create_staged_folder_transfer(
+            key,
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+        )
+        .unwrap();
+    let tree_path = recv
+        .join(STAGING_DIR_NAME)
+        .join(key)
+        .join(STAGED_FOLDER_TREE_NAME);
     symlink(&victim, tree_path.join("escape_link")).unwrap();
     staged.cleanup(&root).unwrap();
-    assert_eq!(fs::read(victim.join("precious.txt")).unwrap(), b"do-not-delete");
+    assert_eq!(
+        fs::read(victim.join("precious.txt")).unwrap(),
+        b"do-not-delete"
+    );
 
     // 4. Planted symlink at `<staging_key>/finalize.cbor` rejected by recovery.
     let key2 = "e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2";
@@ -245,18 +325,27 @@ fn test_p1_05_windows_junctions_reparse_points_and_ancestor_replacement() {
     let recv = tmp.path().join("RecvReal");
     let root = ConfinedReceiveRoot::open(&recv).unwrap();
     let key = "f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1";
-    let staged = root.create_staged_folder_transfer(
-        key,
-        budgets.try_acquire_open_file().unwrap(),
-        budgets.try_acquire_open_file().unwrap(),
-        budgets.try_acquire_open_file().unwrap(),
-    ).unwrap();
+    let staged = root
+        .create_staged_folder_transfer(
+            key,
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+        )
+        .unwrap();
     create_junction(
-        &recv.join(STAGING_DIR_NAME).join(key).join(STAGED_FOLDER_TREE_NAME).join("junc"),
+        &recv
+            .join(STAGING_DIR_NAME)
+            .join(key)
+            .join(STAGED_FOLDER_TREE_NAME)
+            .join("junc"),
         &victim,
     );
     staged.cleanup(&root).unwrap();
-    assert_eq!(fs::read(victim.join("precious.txt")).unwrap(), b"windows-precious");
+    assert_eq!(
+        fs::read(victim.join("precious.txt")).unwrap(),
+        b"windows-precious"
+    );
 
     // 4. Ancestor directory replacement on source tree detected.
     let src_anc = tmp.path().join("SrcAnc");

@@ -1,16 +1,20 @@
 use dropsite_protocol::{
     BAO_CHUNK_GROUP_LOG, CompletionDurability, EXT_CAP_FOLDER_TRANSFER_V1, ExtCapabilitiesV2,
     FolderAuditProgress, FolderFinalizeProgress, FolderManifestChunk, FolderMessage, FolderOffer,
-    FolderPrepareProgress, FolderStageProgress, FolderStart, FolderTreeRootHasher,
-    FolderWirePhase, MAX_CONTROL_FRAME_BYTES, MAX_EXT_CAPABILITIES, MAX_MANIFEST_CHUNK_BYTES,
-    PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2, ReceiverFolderFsm, SenderFolderFsm, TransferId,
-    audit_phase_deadline_secs, decode_canonical_bounded, encode_cde_bounded,
-    finalize_phase_deadline_secs, folder_offer_commitment, manifest_phase_deadline_secs,
-    negotiate_protocol_version, staging_phase_deadline_secs, v2_session_transcript_hash,
-    verify_folder_offer_commitment,
+    FolderPrepareProgress, FolderStageProgress, FolderStart, FolderTreeRootHasher, FolderWirePhase,
+    MAX_CONTROL_FRAME_BYTES, MAX_EXT_CAPABILITIES, MAX_MANIFEST_CHUNK_BYTES, PROTOCOL_VERSION_V1,
+    PROTOCOL_VERSION_V2, ReceiverFolderFsm, SenderFolderFsm, TransferId, audit_phase_deadline_secs,
+    decode_canonical_bounded, encode_cde_bounded, finalize_phase_deadline_secs,
+    folder_offer_commitment, manifest_phase_deadline_secs, negotiate_protocol_version,
+    staging_phase_deadline_secs, v2_session_transcript_hash, verify_folder_offer_commitment,
 };
 
-fn sample_folder_offer(file_count: u64, dir_count: u64, total_bytes: u64, manifest_bytes: u64) -> FolderOffer {
+fn sample_folder_offer(
+    file_count: u64,
+    dir_count: u64,
+    total_bytes: u64,
+    manifest_bytes: u64,
+) -> FolderOffer {
     FolderOffer {
         version: PROTOCOL_VERSION_V2,
         transfer_id: TransferId([0x7A; 16]),
@@ -26,17 +30,28 @@ fn sample_folder_offer(file_count: u64, dir_count: u64, total_bytes: u64, manife
 
 #[test]
 fn test_v2_version_negotiation_and_ext_capabilities_transcript_binding() {
-    assert_eq!(negotiate_protocol_version(&[1, 2], &[1]).unwrap(), PROTOCOL_VERSION_V1);
-    assert_eq!(negotiate_protocol_version(&[1, 2], &[1, 2]).unwrap(), PROTOCOL_VERSION_V2);
+    assert_eq!(
+        negotiate_protocol_version(&[1, 2], &[1]).unwrap(),
+        PROTOCOL_VERSION_V1
+    );
+    assert_eq!(
+        negotiate_protocol_version(&[1, 2], &[1, 2]).unwrap(),
+        PROTOCOL_VERSION_V2
+    );
     assert!(negotiate_protocol_version(&[2], &[1]).is_err());
     assert!(negotiate_protocol_version(&[1, 2], &[]).is_err());
     assert!(negotiate_protocol_version(&[1, 2], &[1; 17]).is_err());
 
     // Valid sorted unique ext capabilities including unknown future token.
     let caps_a = ExtCapabilitiesV2 {
-        caps: vec![EXT_CAP_FOLDER_TRANSFER_V1.into(), "dropsite.resume.v1".into()],
+        caps: vec![
+            EXT_CAP_FOLDER_TRANSFER_V1.into(),
+            "dropsite.resume.v1".into(),
+        ],
     };
-    let caps_b = ExtCapabilitiesV2 { caps: vec![EXT_CAP_FOLDER_TRANSFER_V1.into()] };
+    let caps_b = ExtCapabilitiesV2 {
+        caps: vec![EXT_CAP_FOLDER_TRANSFER_V1.into()],
+    };
     assert!(caps_a.validate_bounds().is_ok());
     assert!(caps_a.contains(EXT_CAP_FOLDER_TRANSFER_V1));
 
@@ -46,12 +61,42 @@ fn test_v2_version_negotiation_and_ext_capabilities_transcript_binding() {
     assert_ne!(hs1, hs2, "session transcript must be role-ordered");
 
     // Unsorted, duplicate, invalid chars, or >64 entries rejected.
-    assert!(ExtCapabilitiesV2 { caps: vec!["b".into(), "a".into()] }.validate_bounds().is_err());
-    assert!(ExtCapabilitiesV2 { caps: vec!["a".into(), "a".into()] }.validate_bounds().is_err());
-    assert!(ExtCapabilitiesV2 { caps: vec!["UPPER".into()] }.validate_bounds().is_err());
-    assert!(ExtCapabilitiesV2 { caps: vec!["".into()] }.validate_bounds().is_err());
-    let too_many = (0..=MAX_EXT_CAPABILITIES).map(|i| format!("cap.{i:03}")).collect();
-    assert!(ExtCapabilitiesV2 { caps: too_many }.validate_bounds().is_err());
+    assert!(
+        ExtCapabilitiesV2 {
+            caps: vec!["b".into(), "a".into()]
+        }
+        .validate_bounds()
+        .is_err()
+    );
+    assert!(
+        ExtCapabilitiesV2 {
+            caps: vec!["a".into(), "a".into()]
+        }
+        .validate_bounds()
+        .is_err()
+    );
+    assert!(
+        ExtCapabilitiesV2 {
+            caps: vec!["UPPER".into()]
+        }
+        .validate_bounds()
+        .is_err()
+    );
+    assert!(
+        ExtCapabilitiesV2 {
+            caps: vec!["".into()]
+        }
+        .validate_bounds()
+        .is_err()
+    );
+    let too_many = (0..=MAX_EXT_CAPABILITIES)
+        .map(|i| format!("cap.{i:03}"))
+        .collect();
+    assert!(
+        ExtCapabilitiesV2 { caps: too_many }
+            .validate_bounds()
+            .is_err()
+    );
 }
 
 #[test]
@@ -74,7 +119,11 @@ fn test_folder_offer_commitment_tree_root_and_deadlines() {
     let mut h2 = FolderTreeRootHasher::new(&offer.manifest_hash);
     h2.push_file_root(&[0x02; 32]);
     h2.push_file_root(&[0x01; 32]);
-    assert_ne!(r1, h2.finalize(), "tree_root must depend on canonical file order");
+    assert_ne!(
+        r1,
+        h2.finalize(),
+        "tree_root must depend on canonical file order"
+    );
 
     // Deadlines stay within configured floor and ceiling.
     assert_eq!(manifest_phase_deadline_secs(100), 60);
@@ -101,8 +150,18 @@ fn test_folder_fsm_happy_path_including_distinct_audit_and_finalize_progress() {
     tx.on_accept(&accept).unwrap();
 
     // Two sequential chunks totaling exact 100 bytes.
-    let c0 = FolderManifestChunk { transfer_id: offer.transfer_id, seq: 0, data: vec![1; 60], is_last: false };
-    let c1 = FolderManifestChunk { transfer_id: offer.transfer_id, seq: 1, data: vec![2; 40], is_last: true };
+    let c0 = FolderManifestChunk {
+        transfer_id: offer.transfer_id,
+        seq: 0,
+        data: vec![1; 60],
+        is_last: false,
+    };
+    let c1 = FolderManifestChunk {
+        transfer_id: offer.transfer_id,
+        seq: 1,
+        data: vec![2; 40],
+        is_last: true,
+    };
     assert!(!rx.on_manifest_chunk(&c0).unwrap());
     assert!(rx.on_manifest_chunk(&c1).unwrap());
     tx.on_manifest_sent().unwrap();
@@ -117,13 +176,45 @@ fn test_folder_fsm_happy_path_including_distinct_audit_and_finalize_progress() {
     tx.on_start(&start).unwrap();
 
     // Lazy per-file prep progress across entry 0 (64 KiB) and entry 1 (64 KiB).
-    rx.on_prepare_progress(&FolderPrepareProgress { transfer_id: offer.transfer_id, entry_index: 0, file_hashed_bytes: 32 * 1024 }, 64 * 1024).unwrap();
-    rx.on_prepare_progress(&FolderPrepareProgress { transfer_id: offer.transfer_id, entry_index: 0, file_hashed_bytes: 64 * 1024 }, 64 * 1024).unwrap();
-    rx.on_prepare_progress(&FolderPrepareProgress { transfer_id: offer.transfer_id, entry_index: 1, file_hashed_bytes: 64 * 1024 }, 64 * 1024).unwrap();
+    rx.on_prepare_progress(
+        &FolderPrepareProgress {
+            transfer_id: offer.transfer_id,
+            entry_index: 0,
+            file_hashed_bytes: 32 * 1024,
+        },
+        64 * 1024,
+    )
+    .unwrap();
+    rx.on_prepare_progress(
+        &FolderPrepareProgress {
+            transfer_id: offer.transfer_id,
+            entry_index: 0,
+            file_hashed_bytes: 64 * 1024,
+        },
+        64 * 1024,
+    )
+    .unwrap();
+    rx.on_prepare_progress(
+        &FolderPrepareProgress {
+            transfer_id: offer.transfer_id,
+            entry_index: 1,
+            file_hashed_bytes: 64 * 1024,
+        },
+        64 * 1024,
+    )
+    .unwrap();
 
     // Distinct post-stream audit progress (separate work unit from completed prep bytes!).
-    rx.on_audit_progress(&FolderAuditProgress { transfer_id: offer.transfer_id, entries_audited: 2 }).unwrap();
-    rx.on_audit_progress(&FolderAuditProgress { transfer_id: offer.transfer_id, entries_audited: 5 }).unwrap();
+    rx.on_audit_progress(&FolderAuditProgress {
+        transfer_id: offer.transfer_id,
+        entries_audited: 2,
+    })
+    .unwrap();
+    rx.on_audit_progress(&FolderAuditProgress {
+        transfer_id: offer.transfer_id,
+        entries_audited: 5,
+    })
+    .unwrap();
 
     let mut th = FolderTreeRootHasher::new(&offer.manifest_hash);
     th.push_file_root(&[0xAA; 32]);
@@ -139,8 +230,14 @@ fn test_folder_fsm_happy_path_including_distinct_audit_and_finalize_progress() {
     let fp2 = rx.on_local_finalize_progress(4).unwrap();
     tx.on_finalize_progress(&fp2).unwrap();
 
-    let complete = rx.on_durably_finalized(CompletionDurability::FullDirectoryAndFileSync).unwrap();
-    let enc = encode_cde_bounded(&FolderMessage::Complete(complete.clone()), MAX_CONTROL_FRAME_BYTES).unwrap();
+    let complete = rx
+        .on_durably_finalized(CompletionDurability::FullDirectoryAndFileSync)
+        .unwrap();
+    let enc = encode_cde_bounded(
+        &FolderMessage::Complete(complete.clone()),
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .unwrap();
     let dec: FolderMessage = decode_canonical_bounded(&enc, MAX_CONTROL_FRAME_BYTES).unwrap();
     assert_eq!(dec, FolderMessage::Complete(complete.clone()));
 
@@ -159,42 +256,175 @@ fn test_folder_fsm_rejects_empty_chunks_bad_heartbeats_and_tampered_commitments(
     rx.on_local_accept().unwrap();
 
     // Empty chunk rejected both at bounds and FSM.
-    let empty = FolderManifestChunk { transfer_id: offer.transfer_id, seq: 0, data: vec![], is_last: false };
-    assert!(FolderMessage::ManifestChunk(empty.clone()).validate_bounds().is_err());
+    let empty = FolderManifestChunk {
+        transfer_id: offer.transfer_id,
+        seq: 0,
+        data: vec![],
+        is_last: false,
+    };
+    assert!(
+        FolderMessage::ManifestChunk(empty.clone())
+            .validate_bounds()
+            .is_err()
+    );
     assert!(rx.on_manifest_chunk(&empty).is_err());
 
     // Wrong seq, early is_last, missing is_last at exact end rejected.
-    assert!(rx.on_manifest_chunk(&FolderManifestChunk { transfer_id: offer.transfer_id, seq: 1, data: vec![1; 50], is_last: true }).is_err());
-    assert!(rx.on_manifest_chunk(&FolderManifestChunk { transfer_id: offer.transfer_id, seq: 0, data: vec![1; 10], is_last: true }).is_err());
-    assert!(rx.on_manifest_chunk(&FolderManifestChunk { transfer_id: offer.transfer_id, seq: 0, data: vec![1; 50], is_last: false }).is_err());
+    assert!(
+        rx.on_manifest_chunk(&FolderManifestChunk {
+            transfer_id: offer.transfer_id,
+            seq: 1,
+            data: vec![1; 50],
+            is_last: true
+        })
+        .is_err()
+    );
+    assert!(
+        rx.on_manifest_chunk(&FolderManifestChunk {
+            transfer_id: offer.transfer_id,
+            seq: 0,
+            data: vec![1; 10],
+            is_last: true
+        })
+        .is_err()
+    );
+    assert!(
+        rx.on_manifest_chunk(&FolderManifestChunk {
+            transfer_id: offer.transfer_id,
+            seq: 0,
+            data: vec![1; 50],
+            is_last: false
+        })
+        .is_err()
+    );
 
-    assert!(rx.on_manifest_chunk(&FolderManifestChunk { transfer_id: offer.transfer_id, seq: 0, data: vec![1; 50], is_last: true }).unwrap());
+    assert!(
+        rx.on_manifest_chunk(&FolderManifestChunk {
+            transfer_id: offer.transfer_id,
+            seq: 0,
+            data: vec![1; 50],
+            is_last: true
+        })
+        .unwrap()
+    );
     // Extra chunk after is_last rejected.
-    assert!(rx.on_manifest_chunk(&FolderManifestChunk { transfer_id: offer.transfer_id, seq: 1, data: vec![1], is_last: true }).is_err());
+    assert!(
+        rx.on_manifest_chunk(&FolderManifestChunk {
+            transfer_id: offer.transfer_id,
+            seq: 1,
+            data: vec![1],
+            is_last: true
+        })
+        .is_err()
+    );
 
     let start = rx.on_local_start().unwrap();
     // Repeated / sub-16KiB prep progress rejected; prep after audit rejected; audit > total_entries rejected.
-    assert!(rx.on_prepare_progress(&FolderPrepareProgress { transfer_id: offer.transfer_id, entry_index: 0, file_hashed_bytes: 100 }, 64 * 1024).is_err());
-    rx.on_prepare_progress(&FolderPrepareProgress { transfer_id: offer.transfer_id, entry_index: 0, file_hashed_bytes: 32 * 1024 }, 64 * 1024).unwrap();
-    assert!(rx.on_prepare_progress(&FolderPrepareProgress { transfer_id: offer.transfer_id, entry_index: 0, file_hashed_bytes: 32 * 1024 }, 64 * 1024).is_err());
-    rx.on_audit_progress(&FolderAuditProgress { transfer_id: offer.transfer_id, entries_audited: 1 }).unwrap();
-    assert!(rx.on_audit_progress(&FolderAuditProgress { transfer_id: offer.transfer_id, entries_audited: 1 }).is_err());
-    assert!(rx.on_audit_progress(&FolderAuditProgress { transfer_id: offer.transfer_id, entries_audited: 3 }).is_err());
-    assert!(rx.on_prepare_progress(&FolderPrepareProgress { transfer_id: offer.transfer_id, entry_index: 0, file_hashed_bytes: 64 * 1024 }, 64 * 1024).is_err());
+    assert!(
+        rx.on_prepare_progress(
+            &FolderPrepareProgress {
+                transfer_id: offer.transfer_id,
+                entry_index: 0,
+                file_hashed_bytes: 100
+            },
+            64 * 1024
+        )
+        .is_err()
+    );
+    rx.on_prepare_progress(
+        &FolderPrepareProgress {
+            transfer_id: offer.transfer_id,
+            entry_index: 0,
+            file_hashed_bytes: 32 * 1024,
+        },
+        64 * 1024,
+    )
+    .unwrap();
+    assert!(
+        rx.on_prepare_progress(
+            &FolderPrepareProgress {
+                transfer_id: offer.transfer_id,
+                entry_index: 0,
+                file_hashed_bytes: 32 * 1024
+            },
+            64 * 1024
+        )
+        .is_err()
+    );
+    rx.on_audit_progress(&FolderAuditProgress {
+        transfer_id: offer.transfer_id,
+        entries_audited: 1,
+    })
+    .unwrap();
+    assert!(
+        rx.on_audit_progress(&FolderAuditProgress {
+            transfer_id: offer.transfer_id,
+            entries_audited: 1
+        })
+        .is_err()
+    );
+    assert!(
+        rx.on_audit_progress(&FolderAuditProgress {
+            transfer_id: offer.transfer_id,
+            entries_audited: 3
+        })
+        .is_err()
+    );
+    assert!(
+        rx.on_prepare_progress(
+            &FolderPrepareProgress {
+                transfer_id: offer.transfer_id,
+                entry_index: 0,
+                file_hashed_bytes: 64 * 1024
+            },
+            64 * 1024
+        )
+        .is_err()
+    );
 
     // Sender rejects tampered FolderStart offer_commitment and invalid Stage/Finalize progress.
     let mut tx = SenderFolderFsm::new(h_session, offer.clone()).unwrap();
-    tx.on_accept(&dropsite_protocol::FolderAccept { transfer_id: offer.transfer_id }).unwrap();
+    tx.on_accept(&dropsite_protocol::FolderAccept {
+        transfer_id: offer.transfer_id,
+    })
+    .unwrap();
     tx.on_manifest_sent().unwrap();
-    assert!(tx.on_stage_progress(&FolderStageProgress { transfer_id: offer.transfer_id, dirs_created: 0 }).is_err());
-    assert!(tx.on_stage_progress(&FolderStageProgress { transfer_id: offer.transfer_id, dirs_created: 2 }).is_err());
-    let mut bad_start = FolderStart { transfer_id: start.transfer_id, offer_commitment: start.offer_commitment };
+    assert!(
+        tx.on_stage_progress(&FolderStageProgress {
+            transfer_id: offer.transfer_id,
+            dirs_created: 0
+        })
+        .is_err()
+    );
+    assert!(
+        tx.on_stage_progress(&FolderStageProgress {
+            transfer_id: offer.transfer_id,
+            dirs_created: 2
+        })
+        .is_err()
+    );
+    let mut bad_start = FolderStart {
+        transfer_id: start.transfer_id,
+        offer_commitment: start.offer_commitment,
+    };
     bad_start.offer_commitment[0] ^= 0xFF;
     assert!(tx.on_start(&bad_start).is_err());
     tx.on_start(&start).unwrap();
     tx.on_stream_finished([0x12; 32]).unwrap();
-    assert!(tx.on_finalize_progress(&FolderFinalizeProgress { transfer_id: offer.transfer_id, dirs_synced: 0 }).is_err());
-    assert!(tx.on_finalize_progress(&FolderFinalizeProgress { transfer_id: offer.transfer_id, dirs_synced: 3 }).is_err());
+    assert!(
+        tx.on_finalize_progress(&FolderFinalizeProgress {
+            transfer_id: offer.transfer_id,
+            dirs_synced: 0
+        })
+        .is_err()
+    );
+    assert!(
+        tx.on_finalize_progress(&FolderFinalizeProgress {
+            transfer_id: offer.transfer_id,
+            dirs_synced: 3
+        })
+        .is_err()
+    );
 }
 
 #[test]

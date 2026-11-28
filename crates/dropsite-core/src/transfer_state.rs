@@ -44,12 +44,23 @@ pub enum TransferState {
         durability: DurabilityLevel,
     },
     /// Sender sent payload FIN, but link dropped or timed out before verified `TransferComplete`.
-    CompletionUncertain { reason: String },
+    CompletionUncertain {
+        reason: String,
+    },
     /// Receiver atomic rename succeeded, but post-rename directory sync or record persistence failed.
-    FinalizedDurabilityUncertain { final_name: String, reason: String },
-    Rejected { reason: String },
-    Cancelled { reason: String },
-    Failed { reason: String },
+    FinalizedDurabilityUncertain {
+        final_name: String,
+        reason: String,
+    },
+    Rejected {
+        reason: String,
+    },
+    Cancelled {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 impl TransferState {

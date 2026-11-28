@@ -24,7 +24,9 @@ pub(crate) fn open_child_file_nofollow(
     opts.read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     let file = parent
         .open_with(seg, &opts)
-        .map_err(|e| TransferError::UnsupportedSourceType(format!("safe child file `{seg}` rejected: {e}")))?
+        .map_err(|e| {
+            TransferError::UnsupportedSourceType(format!("safe child file `{seg}` rejected: {e}"))
+        })?
         .into_std();
     let ev = verify_regular_file_handle(&file, seg, expected_root, require_single_link)?;
     Ok((file, ev))
@@ -48,7 +50,11 @@ pub(crate) fn open_child_file_rw_nofollow(
         Ok(f) => f.into_std(),
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(OpenRwOutcome::NotFound),
         Err(e) if e.kind() == ErrorKind::AlreadyExists => return Ok(OpenRwOutcome::AlreadyExists),
-        Err(e) => return Err(TransferError::Io(format!("open rw file `{seg}` failed: {e}"))),
+        Err(e) => {
+            return Err(TransferError::Io(format!(
+                "open rw file `{seg}` failed: {e}"
+            )));
+        }
     };
     let _ev = verify_regular_file_handle(&file, seg, expected_root, true)
         .map_err(|e| TransferError::Io(format!("hostile entry `{seg}` rejected: {e}")))?;
@@ -69,12 +75,16 @@ pub(crate) fn open_child_file_create_new_nofollow(
         .open_with(seg, &opts)
         .map_err(|e| TransferError::Io(format!("exclusive create `{seg}` failed: {e}")))?
         .into_std();
-    let ev = verify_regular_file_handle(&file, seg, expected_root, false)
-        .map_err(|e| TransferError::Io(format!("created entry `{seg}` failed verification: {e}")))?;
+    let ev = verify_regular_file_handle(&file, seg, expected_root, false).map_err(|e| {
+        TransferError::Io(format!("created entry `{seg}` failed verification: {e}"))
+    })?;
     Ok((file, ev))
 }
 
-pub(crate) fn remove_non_dir_or_reparse_entry(parent: &Dir, seg: &str) -> Result<(), TransferError> {
+pub(crate) fn remove_non_dir_or_reparse_entry(
+    parent: &Dir,
+    seg: &str,
+) -> Result<(), TransferError> {
     validate_single_component(seg)?;
     let mut opts = CapOpenOptions::new();
     opts.access_mode(FILE_READ_ATTRIBUTES)
@@ -96,7 +106,9 @@ pub(crate) fn remove_non_dir_or_reparse_entry(parent: &Dir, seg: &str) -> Result
         match parent.remove_dir(seg) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(TransferError::Io(format!("remove reparse dir `{seg}` failed: {e}"))),
+            Err(e) => Err(TransferError::Io(format!(
+                "remove reparse dir `{seg}` failed: {e}"
+            ))),
         }
     } else {
         match parent.remove_file(seg) {
@@ -139,7 +151,10 @@ pub(crate) fn check_same_volume(
     seg: &str,
 ) -> Result<(), TransferError> {
     if let (
-        Some(FileIdentity::Windows { volume_serial: root_vol, .. }),
+        Some(FileIdentity::Windows {
+            volume_serial: root_vol,
+            ..
+        }),
         FileIdentity::Windows { volume_serial, .. },
     ) = (expected_root, actual)
         && volume_serial != root_vol

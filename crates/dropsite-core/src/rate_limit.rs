@@ -80,7 +80,9 @@ impl PairingRateLimiter {
         self.prune(now);
         self.check_global_and_failure_caps(&peer)?;
         if self.active_peers.contains_key(&peer) {
-            return Err(CoreError::RateLimited("pairing already active for peer".into()));
+            return Err(CoreError::RateLimited(
+                "pairing already active for peer".into(),
+            ));
         }
         self.global_attempts.push_back(now);
         self.active_peers.insert(
@@ -123,7 +125,9 @@ impl PairingRateLimiter {
                 }
                 return Ok(InboundSlotAction::RejectDuplicateKeepOutbound);
             }
-            return Err(CoreError::RateLimited("pairing already active for peer".into()));
+            return Err(CoreError::RateLimited(
+                "pairing already active for peer".into(),
+            ));
         }
 
         self.check_global_and_failure_caps(&peer)?;
@@ -173,15 +177,21 @@ impl PairingRateLimiter {
 
     fn check_global_and_failure_caps(&self, peer: &DeviceId) -> Result<(), CoreError> {
         if self.active_peers.len() >= self.max_global_concurrent {
-            return Err(CoreError::RateLimited("global concurrent pairing cap reached".into()));
+            return Err(CoreError::RateLimited(
+                "global concurrent pairing cap reached".into(),
+            ));
         }
         if self.global_attempts.len() >= self.max_global_per_minute {
-            return Err(CoreError::RateLimited("global pairing rate limit exceeded".into()));
+            return Err(CoreError::RateLimited(
+                "global pairing rate limit exceeded".into(),
+            ));
         }
         if let Some(fails) = self.peer_failures.get(peer)
             && fails.len() >= self.max_peer_failures
         {
-            return Err(CoreError::RateLimited("peer pairing failure limit exceeded".into()));
+            return Err(CoreError::RateLimited(
+                "peer pairing failure limit exceeded".into(),
+            ));
         }
         Ok(())
     }

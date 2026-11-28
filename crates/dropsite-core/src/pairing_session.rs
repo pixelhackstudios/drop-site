@@ -57,8 +57,15 @@ pub(crate) async fn handle_inbound_pairing(
         shared.config.pairing_timeout,
         move |sid, sas| async move {
             let (tx, rx) = oneshot::channel();
-            register_pairing_prompt(&s_cb, hex::encode(sid), peer_id, label, sas.display_for_user(), tx)
-                .await;
+            register_pairing_prompt(
+                &s_cb,
+                hex::encode(sid),
+                peer_id,
+                label,
+                sas.display_for_user(),
+                tx,
+            )
+            .await;
             rx.await.unwrap_or(false)
         },
     )
@@ -132,7 +139,11 @@ pub(crate) async fn finalize_pairing(
                 release_failed_pairing(shared, &peer_id, slot_key, prompt_key, e.to_string()).await;
                 return Err(e.into());
             }
-            shared.rate_limiter.lock().await.finish_session(&peer_id, slot_key, false);
+            shared
+                .rate_limiter
+                .lock()
+                .await
+                .finish_session(&peer_id, slot_key, false);
             let list = shared.trust.list_trusted().unwrap_or_default();
             let seq = mutate_snapshot(shared, |st| {
                 st.pending_pairings.remove(prompt_key);
@@ -148,7 +159,11 @@ pub(crate) async fn finalize_pairing(
             Ok(())
         }
         Ok(PairingOutcome::YieldedToInbound) => {
-            shared.rate_limiter.lock().await.finish_session(&peer_id, slot_key, false);
+            shared
+                .rate_limiter
+                .lock()
+                .await
+                .finish_session(&peer_id, slot_key, false);
             mutate_snapshot(shared, |st| {
                 st.pending_pairings.remove(prompt_key);
             })
@@ -174,7 +189,11 @@ async fn release_failed_pairing(
     prompt_key: &str,
     reason: String,
 ) {
-    shared.rate_limiter.lock().await.finish_session(peer_id, slot_key, true);
+    shared
+        .rate_limiter
+        .lock()
+        .await
+        .finish_session(peer_id, slot_key, true);
     let seq = mutate_snapshot(shared, |st| {
         st.pending_pairings.remove(prompt_key);
     })

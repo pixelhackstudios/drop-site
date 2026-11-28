@@ -54,7 +54,10 @@ fn test_inode_and_staging_byte_arithmetic_and_concurrent_aggregate_reservations(
     );
 
     let ob = mgr.try_reserve_outboard_bytes(4096).unwrap();
-    assert_eq!(mgr.snapshot().reserved_outboard_inodes, OUTBOARD_TEMP_INODES);
+    assert_eq!(
+        mgr.snapshot().reserved_outboard_inodes,
+        OUTBOARD_TEMP_INODES
+    );
     drop(ob);
     assert_eq!(mgr.snapshot().reserved_outboard_inodes, 0);
 
@@ -73,7 +76,9 @@ fn test_p1_03_single_file_staging_and_mixed_shared_fs_inode_orders() {
         min_free_inodes: 10,
         ..TransferBudgetConfig::default()
     });
-    let sp = mgr.try_reserve_staging_with_space(4096, 100_000, true).unwrap();
+    let sp = mgr
+        .try_reserve_staging_with_space(4096, 100_000, true)
+        .unwrap();
     assert_eq!(
         mgr.snapshot().reserved_staging_inodes,
         SINGLE_FILE_STAGING_OVERHEAD_INODES,
@@ -88,17 +93,32 @@ fn test_p1_03_single_file_staging_and_mixed_shared_fs_inode_orders() {
         .try_reserve_staging_and_inodes(1000, 20, 1_000_000, avail, true)
         .unwrap();
     let s_permit = mgr
-        .try_reserve_staging_and_inodes(1000, SINGLE_FILE_STAGING_OVERHEAD_INODES, 1_000_000, avail, true)
+        .try_reserve_staging_and_inodes(
+            1000,
+            SINGLE_FILE_STAGING_OVERHEAD_INODES,
+            1_000_000,
+            avail,
+            true,
+        )
         .unwrap();
     let ob_permit = mgr
         .try_reserve_outboard_with_space_and_inodes(1000, 1_000_000, avail, true)
         .unwrap();
     assert_eq!(mgr.snapshot().reserved_staging_inodes, 25);
     assert_eq!(mgr.snapshot().reserved_outboard_inodes, 1);
-    assert!(mgr.try_reserve_outboard_with_space_and_inodes(1000, 1_000_000, avail, true).is_err());
     assert!(
-        mgr.try_reserve_staging_and_inodes(1000, SINGLE_FILE_STAGING_OVERHEAD_INODES, 1_000_000, avail, true)
+        mgr.try_reserve_outboard_with_space_and_inodes(1000, 1_000_000, avail, true)
             .is_err()
+    );
+    assert!(
+        mgr.try_reserve_staging_and_inodes(
+            1000,
+            SINGLE_FILE_STAGING_OVERHEAD_INODES,
+            1_000_000,
+            avail,
+            true
+        )
+        .is_err()
     );
     drop((f_permit, s_permit, ob_permit));
     assert_eq!(mgr.snapshot().reserved_staging_inodes, 0);
@@ -109,9 +129,18 @@ fn test_p1_03_single_file_staging_and_mixed_shared_fs_inode_orders() {
         .try_reserve_outboard_with_space_and_inodes(1000, 1_000_000, avail, true)
         .unwrap();
     let s2 = mgr
-        .try_reserve_staging_and_inodes(1000, SINGLE_FILE_STAGING_OVERHEAD_INODES, 1_000_000, avail, true)
+        .try_reserve_staging_and_inodes(
+            1000,
+            SINGLE_FILE_STAGING_OVERHEAD_INODES,
+            1_000_000,
+            avail,
+            true,
+        )
         .unwrap();
-    assert!(mgr.try_reserve_staging_and_inodes(1000, 21, 1_000_000, avail, true).is_err());
+    assert!(
+        mgr.try_reserve_staging_and_inodes(1000, 21, 1_000_000, avail, true)
+            .is_err()
+    );
     let f2 = mgr
         .try_reserve_staging_and_inodes(1000, 20, 1_000_000, avail, true)
         .unwrap();
@@ -159,7 +188,10 @@ fn test_p1_01_p1_02_p1_04_budgeted_encoder_and_decoder_lifetimes() {
     // Full streaming decode at max chunk size (48 KiB) + ownership-safe BudgetedManifestChunk & BudgetedFolderManifest.
     let dec_mgr = ResourceBudgetManager::new(cfg.clone());
     let mut dec = StreamingManifestDecoder::new(validated.clone(), dec_mgr.clone()).unwrap();
-    assert!(dec.push_chunk(&vec![0u8; MAX_MANIFEST_CHUNK_BYTES + 1]).is_err());
+    assert!(
+        dec.push_chunk(&vec![0u8; MAX_MANIFEST_CHUNK_BYTES + 1])
+            .is_err()
+    );
     let mut enc = CanonicalManifestEncoder::new(
         &root_name,
         &dirs,
@@ -201,14 +233,9 @@ fn test_p1_01_p1_02_p1_04_budgeted_encoder_and_decoder_lifetimes() {
         ..TransferBudgetConfig::default()
     });
     let mut dec2 = StreamingManifestDecoder::new(validated, tight_mgr.clone()).unwrap();
-    let mut enc2 = CanonicalManifestEncoder::new(
-        &root_name,
-        &dirs,
-        &files,
-        enc_mgr,
-        MAX_MANIFEST_CHUNK_BYTES,
-    )
-    .unwrap();
+    let mut enc2 =
+        CanonicalManifestEncoder::new(&root_name, &dirs, &files, enc_mgr, MAX_MANIFEST_CHUNK_BYTES)
+            .unwrap();
     let mut rejected = false;
     while let Some(chunk) = enc2.next_chunk().unwrap() {
         assert_eq!(chunk.data().len(), MAX_MANIFEST_CHUNK_BYTES);
@@ -218,7 +245,10 @@ fn test_p1_01_p1_02_p1_04_budgeted_encoder_and_decoder_lifetimes() {
         }
         assert!(tight_mgr.snapshot().reserved_manifest_memory_bytes <= 256 * 1024);
     }
-    assert!(rejected, "constrained 256 KiB budget must reject max-sized chunk stream");
+    assert!(
+        rejected,
+        "constrained 256 KiB budget must reject max-sized chunk stream"
+    );
     drop(dec2);
     assert_eq!(tight_mgr.snapshot().reserved_manifest_memory_bytes, 0);
 }

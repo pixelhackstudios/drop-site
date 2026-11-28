@@ -49,7 +49,10 @@ async fn test_p1_04_wrong_transfer_id_cancel_and_reject_produce_protocol_violati
 
     let id_a = LocalIdentity::generate("alice").unwrap();
     let id_b = LocalIdentity::generate("bob").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
 
     // 1. Inbound pre-consent wrong-ID TransferCancel -> Failed (ProtocolViolation).
@@ -60,7 +63,10 @@ async fn test_p1_04_wrong_transfer_id_cancel_and_reject_produce_protocol_violati
             transport: loopback_cfg(),
             receive_dir: Some(recv_dir.path().to_path_buf()),
             advertise_single_file_transfer: true,
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
@@ -71,10 +77,20 @@ async fn test_p1_04_wrong_transfer_id_cancel_and_reject_produce_protocol_violati
 
     let ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn = ep.connect_ticket(&ticket_b).await.unwrap();
-    run_identity_handshake_with_caps(&conn, ep.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
+    run_identity_handshake_with_caps(
+        &conn,
+        ep.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
 
     let (mut s, _r) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut s, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
+    write_stream_kind(&mut s, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
     write_cbor_frame(
         &mut s,
         &TransferMessage::Offer(TransferOffer {
@@ -100,7 +116,10 @@ async fn test_p1_04_wrong_transfer_id_cancel_and_reject_produce_protocol_violati
     .await
     .unwrap();
     let term_b = wait_terminal(&mut ev_b).await;
-    assert!(matches!(term_b, TransferState::Failed { .. }), "got {term_b:?}");
+    assert!(
+        matches!(term_b, TransferState::Failed { .. }),
+        "got {term_b:?}"
+    );
     ep.close().await;
     core_b.shutdown().await;
 
@@ -120,7 +139,10 @@ async fn test_p1_04_wrong_transfer_id_cancel_and_reject_produce_protocol_violati
             transport: loopback_cfg(),
             receive_dir: Some(recv_dir.path().to_path_buf()),
             advertise_single_file_transfer: true,
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
@@ -130,9 +152,19 @@ async fn test_p1_04_wrong_transfer_id_cancel_and_reject_produce_protocol_violati
     let ticket_c = ConnectionTicket::decode_string(&core_c.snapshot().connection_ticket).unwrap();
     let ep_c = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn_c = ep_c.connect_ticket(&ticket_c).await.unwrap();
-    run_identity_handshake_with_caps(&conn_c, ep_c.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
+    run_identity_handshake_with_caps(
+        &conn_c,
+        ep_c.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
     let (mut sc, mut rc) = conn_c.open_bi().await.unwrap();
-    write_stream_kind(&mut sc, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
+    write_stream_kind(&mut sc, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
     write_cbor_frame(
         &mut sc,
         &TransferMessage::Offer(TransferOffer {
@@ -147,8 +179,21 @@ async fn test_p1_04_wrong_transfer_id_cancel_and_reject_produce_protocol_violati
     .await
     .unwrap();
     let lid_c = wait_offer_id(&mut ev_c).await;
-    assert!(core_c.send(1, CoreCommand::RespondToTransferOffer { local_id: lid_c, accept: true }).await.accepted);
-    let acc: TransferMessage = read_cbor_frame(&mut rc, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    assert!(
+        core_c
+            .send(
+                1,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid_c,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
+    let acc: TransferMessage = read_cbor_frame(&mut rc, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     assert!(matches!(acc, TransferMessage::Accept(_)));
     write_cbor_frame(
         &mut sc,
@@ -161,7 +206,10 @@ async fn test_p1_04_wrong_transfer_id_cancel_and_reject_produce_protocol_violati
     .await
     .unwrap();
     let term_c = wait_terminal(&mut ev_c).await;
-    assert!(matches!(term_c, TransferState::Failed { .. }), "got {term_c:?}");
+    assert!(
+        matches!(term_c, TransferState::Failed { .. }),
+        "got {term_c:?}"
+    );
     ep_c.close().await;
     core_c.shutdown().await;
 
@@ -176,16 +224,30 @@ async fn test_p1_04_wrong_transfer_id_cancel_and_reject_produce_protocol_violati
         })
         .unwrap();
     let fake_ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
-    let fake_ticket = fake_ep.connection_ticket().unwrap().encode_string().unwrap();
+    let fake_ticket = fake_ep
+        .connection_ticket()
+        .unwrap()
+        .encode_string()
+        .unwrap();
     let fake_task = tokio::spawn({
         let ep = fake_ep.clone();
         async move {
             let conn = ep.accept().await.unwrap().unwrap();
-            run_identity_handshake_with_caps(&conn, ep.local_principal(), &fake_id, HandshakeRole::Responder, true).await.unwrap();
+            run_identity_handshake_with_caps(
+                &conn,
+                ep.local_principal(),
+                &fake_id,
+                HandshakeRole::Responder,
+                true,
+            )
+            .await
+            .unwrap();
             let (mut send, mut recv) = conn.accept_bi().await.unwrap();
             let mut k = [0u8; 1];
             recv.read_exact(&mut k).await.unwrap();
-            let _offer: TransferMessage = read_cbor_frame(&mut recv, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+            let _offer: TransferMessage = read_cbor_frame(&mut recv, MAX_CONTROL_FRAME_BYTES)
+                .await
+                .unwrap();
             write_cbor_frame(
                 &mut send,
                 &TransferMessage::Reject(TransferReject {
@@ -207,16 +269,33 @@ async fn test_p1_04_wrong_transfer_id_cancel_and_reject_produce_protocol_violati
         CoreConfig {
             transport: loopback_cfg(),
             advertise_single_file_transfer: true,
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
     .await
     .unwrap();
     let mut ev_a = core_a.subscribe();
-    assert!(core_a.send(1, CoreCommand::SendFile { ticket: fake_ticket, source_path: f }).await.accepted);
+    assert!(
+        core_a
+            .send(
+                1,
+                CoreCommand::SendFile {
+                    ticket: fake_ticket,
+                    source_path: f
+                }
+            )
+            .await
+            .accepted
+    );
     let term_a = wait_terminal(&mut ev_a).await;
-    assert!(matches!(term_a, TransferState::Failed { .. }), "got {term_a:?}");
+    assert!(
+        matches!(term_a, TransferState::Failed { .. }),
+        "got {term_a:?}"
+    );
     let _ = fake_task.await;
     fake_ep.close().await;
     core_a.shutdown().await;

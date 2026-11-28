@@ -62,7 +62,12 @@ pub fn encode_budgeted_manifest_chunk_frame(
     let chunk_len = data.len() as u64;
     let mut wire_permit =
         budgets.try_reserve_manifest_memory(encode_frame_scratch_bytes(data.len()))?;
-    let msg = FolderMessage::ManifestChunk(FolderManifestChunk { transfer_id: tid, seq, data, is_last });
+    let msg = FolderMessage::ManifestChunk(FolderManifestChunk {
+        transfer_id: tid,
+        seq,
+        data,
+        is_last,
+    });
     let frame = encode_framed_cbor(&msg, MAX_CONTROL_FRAME_BYTES)?;
     drop(msg);
     drop(chunk_permit);
@@ -93,14 +98,26 @@ pub struct FolderControlFrameReader {
 
 impl FolderControlFrameReader {
     pub fn new(recv: IrohRecvStream, max_bytes: usize, budgets: ResourceBudgetManager) -> Self {
-        Self { recv, max_bytes, budgets, len_buf: [0; 4], len_read: 0, body_buf: Vec::new(), body_read: 0, body_permit: None }
+        Self {
+            recv,
+            max_bytes,
+            budgets,
+            len_buf: [0; 4],
+            len_read: 0,
+            body_buf: Vec::new(),
+            body_read: 0,
+            body_permit: None,
+        }
     }
 
     pub async fn next_frame(&mut self) -> Result<BudgetedFolderFrame, CoreError> {
         while self.len_read < 4 {
             match self.recv.read(&mut self.len_buf[self.len_read..]).await? {
                 Some(0) | None => {
-                    return Err(TransportError::Stream("folder control stream closed (EOF)".into()).into());
+                    return Err(TransportError::Stream(
+                        "folder control stream closed (EOF)".into(),
+                    )
+                    .into());
                 }
                 Some(n) => self.len_read += n,
             }
@@ -108,7 +125,11 @@ impl FolderControlFrameReader {
         let body_len = u32::from_be_bytes(self.len_buf) as usize;
         if body_len == 0 || body_len > self.max_bytes {
             self.len_read = 0;
-            return Err(ProtocolError::FrameTooLarge { actual: body_len, limit: self.max_bytes }.into());
+            return Err(ProtocolError::FrameTooLarge {
+                actual: body_len,
+                limit: self.max_bytes,
+            }
+            .into());
         }
         if self.body_permit.is_none() {
             let permit = self.budgets.try_reserve_manifest_memory(body_len)?;
@@ -120,18 +141,25 @@ impl FolderControlFrameReader {
             match self.recv.read(&mut self.body_buf[self.body_read..]).await? {
                 Some(0) | None => {
                     self.clear_partial_body();
-                    return Err(TransportError::Stream("folder control stream truncated mid-frame".into()).into());
+                    return Err(TransportError::Stream(
+                        "folder control stream truncated mid-frame".into(),
+                    )
+                    .into());
                 }
                 Some(n) => self.body_read += n,
             }
         }
-        let mut decode_permit =
-            self.budgets.try_reserve_manifest_memory(decode_frame_scratch_bytes(body_len))?;
+        let mut decode_permit = self
+            .budgets
+            .try_reserve_manifest_memory(decode_frame_scratch_bytes(body_len))?;
         let decode_res = decode_canonical_bounded::<FolderMessage>(&self.body_buf, self.max_bytes);
         self.clear_partial_body();
         let decoded = decode_res?;
         decode_permit.shrink_to(retained_folder_msg_bytes(&decoded));
-        Ok(BudgetedFolderFrame { msg: decoded, _permit: decode_permit })
+        Ok(BudgetedFolderFrame {
+            msg: decoded,
+            _permit: decode_permit,
+        })
     }
 
     pub async fn next_frame_with_timeout(
@@ -167,7 +195,12 @@ pub struct FolderControlFrameWriter {
 
 impl FolderControlFrameWriter {
     pub fn new(send: IrohSendStream, max_bytes: usize) -> Self {
-        Self { send, max_bytes, write_in_progress: false, poisoned: false }
+        Self {
+            send,
+            max_bytes,
+            write_in_progress: false,
+            poisoned: false,
+        }
     }
 
     pub fn is_poisoned(&self) -> bool {
@@ -198,7 +231,10 @@ impl FolderControlFrameWriter {
     ) -> Result<(), CoreError> {
         if self.is_poisoned() {
             self.reset(4);
-            return Err(TransportError::Stream("folder control stream poisoned by interrupted write".into()).into());
+            return Err(TransportError::Stream(
+                "folder control stream poisoned by interrupted write".into(),
+            )
+            .into());
         }
         self.write_in_progress = true;
         let res = tokio::time::timeout(timeout, self.send.write_all(frame)).await;
@@ -213,7 +249,9 @@ impl FolderControlFrameWriter {
             }
             Err(_) => {
                 self.reset(4);
-                Err(CoreError::TimedOut("write folder control frame timed out".into()))
+                Err(CoreError::TimedOut(
+                    "write folder control frame timed out".into(),
+                ))
             }
         }
     }
@@ -251,7 +289,8 @@ impl FolderControlFrameWriter {
             return Err(ControlWriteAbort::Cancelled(reason));
         }
         let frame = encode_framed_cbor(msg, self.max_bytes).map_err(ControlWriteAbort::Error)?;
-        self.write_raw_frame_cancellable(&frame, timeout, cancel_rx).await
+        self.write_raw_frame_cancellable(&frame, timeout, cancel_rx)
+            .await
     }
 
     pub(crate) async fn write_raw_frame_cancellable(
@@ -285,7 +324,8 @@ impl FolderControlFrameWriter {
         }
         if self.write_cbor(msg, timeout).await.is_ok() {
             let _ = self.send.finish();
-            let _ = tokio::time::timeout(Duration::from_millis(250), self.send.wait_acknowledged()).await;
+            let _ = tokio::time::timeout(Duration::from_millis(250), self.send.wait_acknowledged())
+                .await;
         }
     }
 }

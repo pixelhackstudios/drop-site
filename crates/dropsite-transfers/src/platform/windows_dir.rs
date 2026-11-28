@@ -29,21 +29,27 @@ pub(crate) use crate::platform::windows_file::{
 };
 
 /// Windows handle-relative directory traversal & atomic publication (`P1-02`, `P1-05`).
-pub(crate) fn open_source_root_dir(path: &Path) -> Result<(Dir, StagedFileEvidence), TransferError> {
+pub(crate) fn open_source_root_dir(
+    path: &Path,
+) -> Result<(Dir, StagedFileEvidence), TransferError> {
     // Omitting FILE_SHARE_DELETE pins the source root against rename/deletion at the kernel level.
     let file = StdOpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
-        .map_err(|e| TransferError::UnsupportedSourceType(format!("safe dir root open rejected: {e}")))?;
+        .map_err(|e| {
+            TransferError::UnsupportedSourceType(format!("safe dir root open rejected: {e}"))
+        })?;
     let ev = verify_dir_file_and_evidence(&file, None, "<root>")?;
     Ok((Dir::from_std_file(file), ev))
 }
 
 /// Pin receive root directory without `FILE_SHARE_DELETE`, rejecting junctions/reparse points and
 /// granting add/traverse rights required for handle-relative `FILE_RENAME_INFO.RootDirectory`.
-pub(crate) fn open_receive_root_dir(path: &Path) -> Result<(Dir, StagedFileEvidence), TransferError> {
+pub(crate) fn open_receive_root_dir(
+    path: &Path,
+) -> Result<(Dir, StagedFileEvidence), TransferError> {
     let file = StdOpenOptions::new()
         .access_mode(
             FILE_LIST_DIRECTORY
@@ -189,9 +195,10 @@ pub(crate) fn atomic_rename_dir_noreplace(
                 .map_err(|e| {
                     TransferError::PostCommitFailure(format!("post-rename root path failed: {e}"))
                 })?;
-            let live_ev = verify_dir_file_and_evidence(&src_handle, None, dst_name).map_err(|e| {
-                TransferError::PostCommitFailure(format!("post-rename dir verify failed: {e}"))
-            })?;
+            let live_ev =
+                verify_dir_file_and_evidence(&src_handle, None, dst_name).map_err(|e| {
+                    TransferError::PostCommitFailure(format!("post-rename dir verify failed: {e}"))
+                })?;
             let live_path = final_path_for_file(&src_handle).map_err(|e| {
                 TransferError::PostCommitFailure(format!("post-rename path verify failed: {e}"))
             })?;
@@ -217,9 +224,12 @@ pub(crate) fn atomic_rename_dir_noreplace(
                     TransferError::PostCommitFailure(format!("post-rename reopen failed: {e}"))
                 })?
                 .into_std();
-            let reopened_ev = verify_dir_file_and_evidence(&probe, None, dst_name).map_err(|e| {
-                TransferError::PostCommitFailure(format!("post-rename reopen verify failed: {e}"))
-            })?;
+            let reopened_ev =
+                verify_dir_file_and_evidence(&probe, None, dst_name).map_err(|e| {
+                    TransferError::PostCommitFailure(format!(
+                        "post-rename reopen verify failed: {e}"
+                    ))
+                })?;
             if reopened_ev.identity != expected_id {
                 return Err(TransferError::PostCommitFailure(
                     "post-rename reopened destination identity mismatch".into(),

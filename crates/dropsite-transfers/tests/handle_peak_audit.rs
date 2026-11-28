@@ -63,16 +63,26 @@ fn stage_post_rename_crash_folder(
     }
     let (m_bytes, m_hash) = compute_manifest_digest(&root_name, &dirs, &files, budgets).unwrap();
     let offer = FolderOffer {
-        version: PROTOCOL_VERSION_V2, transfer_id: TransferId([0x81; 16]),
-        root_name: folder_name.into(), file_count: files.len() as u64, dir_count: dirs.len() as u64,
-        total_bytes: 24 * 16, manifest_bytes: m_bytes, manifest_hash: m_hash,
+        version: PROTOCOL_VERSION_V2,
+        transfer_id: TransferId([0x81; 16]),
+        root_name: folder_name.into(),
+        file_count: files.len() as u64,
+        dir_count: dirs.len() as u64,
+        total_bytes: 24 * 16,
+        manifest_bytes: m_bytes,
+        manifest_hash: m_hash,
         chunk_group_log: BAO_CHUNK_GROUP_LOG,
     };
     let val = ValidatedFolderOffer::validate(&[0x82; 32], &offer, &cfg).unwrap();
     let mut dec = StreamingManifestDecoder::new(val, budgets.clone()).unwrap();
     let mut enc = CanonicalManifestEncoder::new(
-        &root_name, &dirs, &files, budgets.clone(), MAX_MANIFEST_CHUNK_BYTES,
-    ).unwrap();
+        &root_name,
+        &dirs,
+        &files,
+        budgets.clone(),
+        MAX_MANIFEST_CHUNK_BYTES,
+    )
+    .unwrap();
     while let Some(c) = enc.next_chunk().unwrap() {
         dec.push_chunk(c.data()).unwrap();
     }
@@ -86,12 +96,16 @@ fn stage_post_rename_crash_folder(
         )
         .unwrap();
     let cancel = AtomicBool::new(false);
-    staged.create_manifest_dirs(&manifest, budgets, &cancel, |_| {}).unwrap();
+    staged
+        .create_manifest_dirs(&manifest, budgets, &cancel, |_| {})
+        .unwrap();
     let payload = [0xABu8; 16];
     let fhash = *blake3::hash(&payload).as_bytes();
     let mut cache = dropsite_transfers::DirHandleCache::new();
     for e in manifest.files() {
-        let (mut f, p) = staged.create_staged_file_exclusive(&e.path, &mut cache, budgets).unwrap();
+        let (mut f, p) = staged
+            .create_staged_file_exclusive(&e.path, &mut cache, budgets)
+            .unwrap();
         f.write_all(&payload).unwrap();
         drop((f, p));
     }
@@ -102,11 +116,21 @@ fn stage_post_rename_crash_folder(
         th.push_file_root(r);
     }
     let _ = finalize_folder_durable_with_hooks(
-        root, staged, &manifest, th.finalize(), &file_roots,
-        DurabilityLevel::FullDirectoryAndFileSync, budgets, &cancel,
-        FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+        root,
+        staged,
+        &manifest,
+        th.finalize(),
+        &file_roots,
+        DurabilityLevel::FullDirectoryAndFileSync,
+        budgets,
+        &cancel,
+        FinalizeFaultHooks {
+            simulate_crash_after_rename: true,
+            ..Default::default()
+        },
         |_| {},
-    ).unwrap();
+    )
+    .unwrap();
 }
 
 /// Standalone process-isolated P1-04 peak OS file descriptor audit: measures live `/proc/self/fd`
@@ -119,8 +143,14 @@ fn test_p1_04_peak_os_fds_bounded_under_concurrent_deep_cleanup_and_recovery() {
     let recv_dir = tmp.path().join("recv");
     let baseline_before_root = count_open_fds();
     let root = Arc::new(ConfinedReceiveRoot::open(&recv_dir).unwrap());
-    assert_eq!(root.persistent_handle_count(), PERSISTENT_RECEIVE_ROOT_HANDLES);
-    assert_eq!(root.emergency_cleanup_handle_allowance(), DEFAULT_EMERGENCY_CLEANUP_HANDLE_ALLOWANCE);
+    assert_eq!(
+        root.persistent_handle_count(),
+        PERSISTENT_RECEIVE_ROOT_HANDLES
+    );
+    assert_eq!(
+        root.emergency_cleanup_handle_allowance(),
+        DEFAULT_EMERGENCY_CLEANUP_HANDLE_ALLOWANCE
+    );
 
     let setup_budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
     // Prepare 4 deep-48 staged folder trees for concurrent saturated cleanup + 2 for mixed phase.
@@ -142,7 +172,10 @@ fn test_p1_04_peak_os_fds_bounded_under_concurrent_deep_cleanup_and_recovery() {
                 setup_budgets.try_acquire_open_file().unwrap(),
             )
             .unwrap();
-        let tree = recv_dir.join(STAGING_DIR_NAME).join(key).join("payload-tree");
+        let tree = recv_dir
+            .join(STAGING_DIR_NAME)
+            .join(key)
+            .join("payload-tree");
         populate_deep_tree(&tree, 48, 2);
         staged_cleanups.push(s);
     }
@@ -175,7 +208,9 @@ fn test_p1_04_peak_os_fds_bounded_under_concurrent_deep_cleanup_and_recovery() {
         max_open_files: 4,
         ..TransferBudgetConfig::default()
     });
-    let held_permits: Vec<_> = (0..4).map(|_| saturated_budgets.try_acquire_open_file().unwrap()).collect();
+    let held_permits: Vec<_> = (0..4)
+        .map(|_| saturated_budgets.try_acquire_open_file().unwrap())
+        .collect();
     assert!(saturated_budgets.try_acquire_open_file().is_err());
 
     let phase_a_items: Vec<_> = staged_cleanups.drain(0..4).collect();
@@ -245,8 +280,15 @@ fn test_p1_04_peak_os_fds_bounded_under_concurrent_deep_cleanup_and_recovery() {
              persistent_root_handles={persistent} recovery_budget_peak={rec_peak} \
              cleanup_peak_handles={peak_cleanup} cleanup_allowance={allowance}"
         );
-        assert_eq!(after_root, base_pre + persistent, "ConfinedReceiveRoot must hold exact persistent handle count");
-        assert_eq!(after_drop, base_pre, "zero OS file descriptors leaked after cleanup, recovery, and root drop");
+        assert_eq!(
+            after_root,
+            base_pre + persistent,
+            "ConfinedReceiveRoot must hold exact persistent handle count"
+        );
+        assert_eq!(
+            after_drop, base_pre,
+            "zero OS file descriptors leaked after cleanup, recovery, and root drop"
+        );
         assert!(
             peak_delta_from_pre <= theoretical_max,
             "measured OS peak FD delta ({peak_delta_from_pre}) exceeded bounded ceiling ({theoretical_max})"

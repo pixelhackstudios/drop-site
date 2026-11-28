@@ -54,8 +54,9 @@ Future milestones extend the workspace without rewriting M1 boundaries:
 
 ## 5. Automated Enforcement
 
-`scripts/check_repo.py` verifies:
+`scripts/check_repo.py` (alongside `make lint` and CI) verifies:
+- Standard Rust formatting via `cargo fmt --all -- --check` with stock `rustfmt` defaults (no custom formatter config to circumvent line-count guardrails), enforced strictly before source-size checks.
 - Permitted Cargo dependency DAG across all feature combinations (`cargo metadata`).
 - Zero GUI dependencies in `dropsite-core` or lower crates.
 - Zero leakage between `spikes/` and production crates.
-- Source file line-count guardrails (≤ 300 target; 301–500 justified; > 500 requires explicit approval).
+- Formatted source-size guardrails as a cohesion warning mechanism (decompose by responsibility, not arithmetic): ≤ 300 lines preferred (not mandatory); 301–500 lines acceptable when cohesive and readable with justification in `scripts/check_repo.py`; > 500 lines requires explicit project-owner approval.

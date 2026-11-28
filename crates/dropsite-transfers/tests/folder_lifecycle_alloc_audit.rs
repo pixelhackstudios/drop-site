@@ -115,17 +115,26 @@ fn stage_plan_for_audit(
     let cancel = AtomicBool::new(false);
     let plan = ScannedFolderPlan::scan(src, budgets.clone(), &cancel).unwrap();
     let offer = FolderOffer {
-        version: PROTOCOL_VERSION_V2, transfer_id: TransferId([0x7A; 16]),
-        root_name: plan.root_name().as_str().to_owned(), file_count: plan.files().len() as u64,
-        dir_count: plan.dirs().len() as u64, total_bytes: plan.total_bytes(),
-        manifest_bytes: plan.manifest_bytes(), manifest_hash: plan.manifest_hash(),
+        version: PROTOCOL_VERSION_V2,
+        transfer_id: TransferId([0x7A; 16]),
+        root_name: plan.root_name().as_str().to_owned(),
+        file_count: plan.files().len() as u64,
+        dir_count: plan.dirs().len() as u64,
+        total_bytes: plan.total_bytes(),
+        manifest_bytes: plan.manifest_bytes(),
+        manifest_hash: plan.manifest_hash(),
         chunk_group_log: BAO_CHUNK_GROUP_LOG,
     };
     let val = ValidatedFolderOffer::validate(&[0x7B; 32], &offer, budgets.config()).unwrap();
     let mut dec = StreamingManifestDecoder::new(val, budgets.clone()).unwrap();
     let mut enc = CanonicalManifestEncoder::new(
-        plan.root_name(), plan.dirs(), plan.files(), budgets.clone(), MAX_MANIFEST_CHUNK_BYTES,
-    ).unwrap();
+        plan.root_name(),
+        plan.dirs(),
+        plan.files(),
+        budgets.clone(),
+        MAX_MANIFEST_CHUNK_BYTES,
+    )
+    .unwrap();
     while let Some(c) = enc.next_chunk().unwrap() {
         dec.push_chunk(c.data()).unwrap();
     }
@@ -141,14 +150,22 @@ fn stage_plan_for_audit(
     }
     let tree_root = th.finalize();
 
-    let staged = root.create_staged_folder_transfer(
-        key, budgets.try_acquire_open_file().unwrap(),
-        budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap(),
-    ).unwrap();
-    staged.create_manifest_dirs(&manifest, budgets, &cancel, |_| {}).unwrap();
+    let staged = root
+        .create_staged_folder_transfer(
+            key,
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+        )
+        .unwrap();
+    staged
+        .create_manifest_dirs(&manifest, budgets, &cancel, |_| {})
+        .unwrap();
     let mut cache = dropsite_transfers::DirHandleCache::new();
     for entry in manifest.files() {
-        let (mut f, p) = staged.create_staged_file_exclusive(&entry.path, &mut cache, budgets).unwrap();
+        let (mut f, p) = staged
+            .create_staged_file_exclusive(&entry.path, &mut cache, budgets)
+            .unwrap();
         f.write_all(payload).unwrap();
         drop((f, p));
     }
@@ -185,13 +202,26 @@ fn test_p1_02_p1_06_recovery_manifest_finalize_recovery_and_cleanup_allocator_au
     // 2. Measure complete finalization (simulating post-rename crash so we can measure recovery too).
     let (fin, fin_peak) = measure_peak(|| {
         finalize_folder_durable_with_hooks(
-            &root, staged, &manifest, tree_root, &file_roots,
-            DurabilityLevel::FullDirectoryAndFileSync, &budgets, &cancel,
-            FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+            &root,
+            staged,
+            &manifest,
+            tree_root,
+            &file_roots,
+            DurabilityLevel::FullDirectoryAndFileSync,
+            &budgets,
+            &cancel,
+            FinalizeFaultHooks {
+                simulate_crash_after_rename: true,
+                ..Default::default()
+            },
             |_| {},
-        ).unwrap()
+        )
+        .unwrap()
     });
-    assert!(matches!(fin, FinalizeOutcome::FinalizedDurabilityUncertain { .. }));
+    assert!(matches!(
+        fin,
+        FinalizeOutcome::FinalizedDurabilityUncertain { .. }
+    ));
     drop((file_roots, manifest));
     assert_eq!(budgets.snapshot().reserved_manifest_memory_bytes, 0);
 
@@ -204,16 +234,24 @@ fn test_p1_02_p1_06_recovery_manifest_finalize_recovery_and_cleanup_allocator_au
     let rec_open_peak = rec_budgets.peak_open_files();
     assert!(matches!(
         rec_out,
-        RecoveryOutcome::RecoveredCompleted { .. } | RecoveryOutcome::RecoveredIdentityUncertain { .. }
+        RecoveryOutcome::RecoveredCompleted { .. }
+            | RecoveryOutcome::RecoveredIdentityUncertain { .. }
     ));
 
     // 4. Measure iterative cleanup peak RAM on a staged 1,000-file tree.
     let key_c = "88888888888888888888888888888888";
-    let staged_c = root.create_staged_folder_transfer(
-        key_c, budgets.try_acquire_open_file().unwrap(),
-        budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap(),
-    ).unwrap();
-    let c_tree = recv_dir.join(".dropsite-staging").join(key_c).join("payload-tree");
+    let staged_c = root
+        .create_staged_folder_transfer(
+            key_c,
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+        )
+        .unwrap();
+    let c_tree = recv_dir
+        .join(".dropsite-staging")
+        .join(key_c)
+        .join("payload-tree");
     for d in 0..20u32 {
         let dir = c_tree.join(format!("dir_{d:02}"));
         fs::create_dir_all(&dir).unwrap();
@@ -228,9 +266,18 @@ fn test_p1_02_p1_06_recovery_manifest_finalize_recovery_and_cleanup_allocator_au
          recovery_alloc_peak={rec_peak} recovery_budget_peak={rec_budget_peak} \
          recovery_open_files_peak={rec_open_peak} cleanup_peak={cleanup_peak}"
     );
-    assert!(persist_peak <= 256 * 1024, "persist_recovery_manifest RAM too high: {persist_peak}");
-    assert!(rec_budget_peak >= rec_peak, "budget peak ({rec_budget_peak}) < alloc peak ({rec_peak})");
-    assert!(rec_open_peak <= 6, "recovery open-handle peak must stay O(1), got {rec_open_peak}");
+    assert!(
+        persist_peak <= 256 * 1024,
+        "persist_recovery_manifest RAM too high: {persist_peak}"
+    );
+    assert!(
+        rec_budget_peak >= rec_peak,
+        "budget peak ({rec_budget_peak}) < alloc peak ({rec_peak})"
+    );
+    assert!(
+        rec_open_peak <= 6,
+        "recovery open-handle peak must stay O(1), got {rec_open_peak}"
+    );
     assert_eq!(rec_budgets.snapshot().reserved_manifest_memory_bytes, 0);
     assert_eq!(rec_budgets.snapshot().active_open_files, 0);
     assert_eq!(budgets.snapshot().active_open_files, 0);
@@ -260,10 +307,21 @@ fn test_p1_03_directory_heavy_recovery_csr_and_hash_scratch_allocator_audit() {
     assert_eq!(manifest.dirs().len(), 2_040);
     assert_eq!(manifest.files().len(), 200);
     let _ = finalize_folder_durable_with_hooks(
-        &root, staged, &manifest, tree_root, &file_roots, DurabilityLevel::FullDirectoryAndFileSync,
-        &budgets, &cancel, FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+        &root,
+        staged,
+        &manifest,
+        tree_root,
+        &file_roots,
+        DurabilityLevel::FullDirectoryAndFileSync,
+        &budgets,
+        &cancel,
+        FinalizeFaultHooks {
+            simulate_crash_after_rename: true,
+            ..Default::default()
+        },
         |_| {},
-    ).unwrap();
+    )
+    .unwrap();
     drop((file_roots, manifest));
 
     let rec_budgets = ResourceBudgetManager::new(TransferBudgetConfig {
@@ -280,7 +338,8 @@ fn test_p1_03_directory_heavy_recovery_csr_and_hash_scratch_allocator_audit() {
     );
     assert!(matches!(
         rec_out,
-        RecoveryOutcome::RecoveredCompleted { .. } | RecoveryOutcome::RecoveredIdentityUncertain { .. }
+        RecoveryOutcome::RecoveredCompleted { .. }
+            | RecoveryOutcome::RecoveredIdentityUncertain { .. }
     ));
     assert!(
         rec_budget_peak >= rec_alloc_peak,

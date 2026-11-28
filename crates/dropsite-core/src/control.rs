@@ -55,9 +55,8 @@ pub(crate) async fn run_trusted_ping(
     ping_seq: u64,
 ) -> Result<String, CoreError> {
     let _conn_permit = shared.budgets.try_acquire_connection()?;
-    let conn =
-        connect_ticket_with_timeout(&shared.endpoint, ticket, shared.config.connect_timeout)
-            .await?;
+    let conn = connect_ticket_with_timeout(&shared.endpoint, ticket, shared.config.connect_timeout)
+        .await?;
     let verified = run_identity_handshake_with_policy_timeout(
         &conn,
         shared.endpoint.local_principal(),

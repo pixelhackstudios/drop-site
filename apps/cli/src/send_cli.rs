@@ -33,7 +33,14 @@ pub async fn cmd_send(args: &[String]) -> Result<()> {
         ..CoreConfig::default()
     };
     let core = start_core_with_config(id, trust, cfg).await?;
-    let outcome = run_send_flow(&core, kind, ticket, source_path, Duration::from_secs(max_secs)).await;
+    let outcome = run_send_flow(
+        &core,
+        kind,
+        ticket,
+        source_path,
+        Duration::from_secs(max_secs),
+    )
+    .await;
     core.shutdown().await;
     outcome
 }
@@ -47,8 +54,14 @@ async fn run_send_flow(
 ) -> Result<()> {
     let mut events = core.subscribe();
     let cmd = match kind {
-        TransferKind::SingleFile => CoreCommand::SendFile { ticket, source_path },
-        TransferKind::Folder => CoreCommand::SendFolder { ticket, source_path },
+        TransferKind::SingleFile => CoreCommand::SendFile {
+            ticket,
+            source_path,
+        },
+        TransferKind::Folder => CoreCommand::SendFolder {
+            ticket,
+            source_path,
+        },
     };
     let res = core.send(1, cmd).await;
     if !res.accepted {
@@ -107,7 +120,10 @@ async fn run_send_flow(
 
     eprintln!();
     match final_state {
-        TransferState::Completed { final_name, durability } => {
+        TransferState::Completed {
+            final_name,
+            durability,
+        } => {
             println!(
                 "TRANSFER_COMPLETED={} durability={}",
                 escape_for_terminal(&final_name),

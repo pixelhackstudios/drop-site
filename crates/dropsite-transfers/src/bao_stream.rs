@@ -31,12 +31,23 @@ pub struct DiskBackedOutboard {
 }
 
 impl DiskBackedOutboard {
-    pub fn root(&self) -> [u8; 32] { self.root }
-    pub fn outboard_bytes(&self) -> u64 { self.outboard_bytes }
+    pub fn root(&self) -> [u8; 32] {
+        self.root
+    }
+    pub fn outboard_bytes(&self) -> u64 {
+        self.outboard_bytes
+    }
 
     pub(crate) fn into_parts(
         self,
-    ) -> ([u8; 32], BaoTree, File, u64, Option<OutboardSpacePermit>, OpenFilePermit) {
+    ) -> (
+        [u8; 32],
+        BaoTree,
+        File,
+        u64,
+        Option<OutboardSpacePermit>,
+        OpenFilePermit,
+    ) {
         (
             self.root,
             self.tree,
@@ -104,8 +115,9 @@ impl DiskBackedOutboard {
         src_clone
             .seek(SeekFrom::Start(0))
             .map_err(|e| TransferError::Io(format!("seek source handle failed: {e}")))?;
-        let ob_file = tempfile::tempfile()
-            .map_err(|e| TransferError::Io(format!("create anonymous outboard temp failed: {e}")))?;
+        let ob_file = tempfile::tempfile().map_err(|e| {
+            TransferError::Io(format!("create anonymous outboard temp failed: {e}"))
+        })?;
         let mut ob_writer = BufWriter::with_capacity(DEFAULT_SLAB_BYTES, ob_file);
         let mut reader = CancelProgressReader {
             inner: BufReader::with_capacity(DEFAULT_SLAB_BYTES, src_clone),
@@ -116,13 +128,22 @@ impl DiskBackedOutboard {
 
         let root_hash = match outboard_post_order(&mut reader, tree, &mut ob_writer) {
             Ok(h) => h,
-            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted || cancel.load(Ordering::Relaxed) => {
+            Err(e)
+                if e.kind() == io::ErrorKind::ConnectionAborted
+                    || cancel.load(Ordering::Relaxed) =>
+            {
                 return Err(TransferError::Cancelled);
             }
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
-                return Err(TransferError::SourceMutated("source truncated during prep".into()));
+                return Err(TransferError::SourceMutated(
+                    "source truncated during prep".into(),
+                ));
             }
-            Err(e) => return Err(TransferError::Io(format!("outboard preparation failed: {e}"))),
+            Err(e) => {
+                return Err(TransferError::Io(format!(
+                    "outboard preparation failed: {e}"
+                )));
+            }
         };
         if reader.total_read != total_bytes {
             return Err(TransferError::SourceMutated(format!(
@@ -155,22 +176,43 @@ impl DiskBackedOutboard {
 
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_send_verified<S: TransferDataSink>(
-    pinned: &PinnedSourceFile, source_path: &Path, outboard: DiskBackedOutboard, sink: &mut S,
-    cancel: Arc<AtomicBool>, bytes_sent: Arc<AtomicU64>, src_clone_permit: OpenFilePermit,
+    pinned: &PinnedSourceFile,
+    source_path: &Path,
+    outboard: DiskBackedOutboard,
+    sink: &mut S,
+    cancel: Arc<AtomicBool>,
+    bytes_sent: Arc<AtomicU64>,
+    src_clone_permit: OpenFilePermit,
     buf_permit: BufferPoolPermit,
 ) -> Result<(), TransferError> {
     stream_send_verified_with_hooks(
-        pinned, source_path, outboard, sink, cancel, bytes_sent, src_clone_permit, buf_permit,
-        BlockingIoTracker::new(), StreamIoFaultHooks::default(),
-    ).await
+        pinned,
+        source_path,
+        outboard,
+        sink,
+        cancel,
+        bytes_sent,
+        src_clone_permit,
+        buf_permit,
+        BlockingIoTracker::new(),
+        StreamIoFaultHooks::default(),
+    )
+    .await
 }
 
 /// M1.2 single-file verified sender built directly on shared `encode_large_file_bao_into_slab`.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_send_verified_with_hooks<S: TransferDataSink>(
-    pinned: &PinnedSourceFile, source_path: &Path, outboard: DiskBackedOutboard, sink: &mut S,
-    cancel: Arc<AtomicBool>, bytes_sent: Arc<AtomicU64>, src_clone_permit: OpenFilePermit,
-    buf_permit: BufferPoolPermit, io_tracker: Arc<BlockingIoTracker>, hooks: StreamIoFaultHooks,
+    pinned: &PinnedSourceFile,
+    source_path: &Path,
+    outboard: DiskBackedOutboard,
+    sink: &mut S,
+    cancel: Arc<AtomicBool>,
+    bytes_sent: Arc<AtomicU64>,
+    src_clone_permit: OpenFilePermit,
+    buf_permit: BufferPoolPermit,
+    io_tracker: Arc<BlockingIoTracker>,
+    hooks: StreamIoFaultHooks,
 ) -> Result<(), TransferError> {
     if buf_permit.bytes() < SENDER_STREAM_BUFFER_BYTES {
         return Err(TransferError::BudgetExceeded(format!(
@@ -183,11 +225,21 @@ pub async fn stream_send_verified_with_hooks<S: TransferDataSink>(
         .file()
         .try_clone()
         .map_err(|e| TransferError::Io(format!("clone pinned source for streaming failed: {e}")))?;
-    let mut slab_writer = SlabStreamWriter::new(sink, DEFAULT_SLAB_BYTES, cancel.clone(), bytes_sent);
+    let mut slab_writer =
+        SlabStreamWriter::new(sink, DEFAULT_SLAB_BYTES, cancel.clone(), bytes_sent);
     encode_large_file_bao_into_slab(
-        src_file, pinned.total_bytes(), outboard, &mut slab_writer, cancel, src_clone_permit,
-        Arc::new(buf_permit), io_tracker, hooks, None,
-    ).await?;
+        src_file,
+        pinned.total_bytes(),
+        outboard,
+        &mut slab_writer,
+        cancel,
+        src_clone_permit,
+        Arc::new(buf_permit),
+        io_tracker,
+        hooks,
+        None,
+    )
+    .await?;
     slab_writer.flush().await?;
     pinned.verify_unchanged(source_path)?;
     sink.finish()?;
@@ -196,22 +248,43 @@ pub async fn stream_send_verified_with_hooks<S: TransferDataSink>(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_recv_verified<S: TransferDataSource>(
-    source: &mut S, expected_bao_root: [u8; 32], total_bytes: u64, staged_file: File,
-    open_permit: OpenFilePermit, cancel: Arc<AtomicBool>, bytes_received: Arc<AtomicU64>,
+    source: &mut S,
+    expected_bao_root: [u8; 32],
+    total_bytes: u64,
+    staged_file: File,
+    open_permit: OpenFilePermit,
+    cancel: Arc<AtomicBool>,
+    bytes_received: Arc<AtomicU64>,
     buf_permit: BufferPoolPermit,
 ) -> Result<(File, OpenFilePermit), TransferError> {
     stream_recv_verified_with_hooks(
-        source, expected_bao_root, total_bytes, staged_file, open_permit, cancel, bytes_received,
-        buf_permit, BlockingIoTracker::new(), StreamIoFaultHooks::default(),
-    ).await
+        source,
+        expected_bao_root,
+        total_bytes,
+        staged_file,
+        open_permit,
+        cancel,
+        bytes_received,
+        buf_permit,
+        BlockingIoTracker::new(),
+        StreamIoFaultHooks::default(),
+    )
+    .await
 }
 
 /// M1.2 single-file verified receiver built directly on shared `decode_file_bao_from_slab`.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_recv_verified_with_hooks<S: TransferDataSource>(
-    source: &mut S, expected_bao_root: [u8; 32], total_bytes: u64, staged_file: File,
-    open_permit: OpenFilePermit, cancel: Arc<AtomicBool>, bytes_received: Arc<AtomicU64>,
-    buf_permit: BufferPoolPermit, io_tracker: Arc<BlockingIoTracker>, hooks: StreamIoFaultHooks,
+    source: &mut S,
+    expected_bao_root: [u8; 32],
+    total_bytes: u64,
+    staged_file: File,
+    open_permit: OpenFilePermit,
+    cancel: Arc<AtomicBool>,
+    bytes_received: Arc<AtomicU64>,
+    buf_permit: BufferPoolPermit,
+    io_tracker: Arc<BlockingIoTracker>,
+    hooks: StreamIoFaultHooks,
 ) -> Result<(File, OpenFilePermit), TransferError> {
     if buf_permit.bytes() < RECEIVER_STREAM_BUFFER_BYTES {
         return Err(TransferError::BudgetExceeded(format!(
@@ -222,9 +295,20 @@ pub async fn stream_recv_verified_with_hooks<S: TransferDataSource>(
     let slab_reader = SlabStreamReader::new(source, DEFAULT_SLAB_BYTES, cancel.clone());
     let mut write_slab = Vec::with_capacity(DEFAULT_SLAB_BYTES);
     let (finished_reader, synced_file, open_permit, _dur) = decode_file_bao_from_slab(
-        slab_reader, &mut write_slab, expected_bao_root, total_bytes, staged_file, open_permit,
-        cancel, &bytes_received, 0, Arc::new(buf_permit), io_tracker, hooks,
-    ).await?;
+        slab_reader,
+        &mut write_slab,
+        expected_bao_root,
+        total_bytes,
+        staged_file,
+        open_permit,
+        cancel,
+        &bytes_received,
+        0,
+        Arc::new(buf_permit),
+        io_tracker,
+        hooks,
+    )
+    .await?;
     finished_reader.verify_clean_eof().await?;
     Ok((synced_file, open_permit))
 }
@@ -239,7 +323,10 @@ struct CancelProgressReader<'a, R: Read> {
 impl<R: Read> Read for CancelProgressReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.cancel.load(Ordering::Relaxed) {
-            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "transfer cancelled"));
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "transfer cancelled",
+            ));
         }
         let n = self.inner.read(buf)?;
         self.total_read = self.total_read.saturating_add(n as u64);

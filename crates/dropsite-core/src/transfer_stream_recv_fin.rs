@@ -44,12 +44,23 @@ pub(crate) async fn run_receiver_finalize(
 
     if fsm.on_payload_verified().is_err() {
         cleanup_staged_async(shared, recv_root, staged).await;
-        return TransferState::Failed { reason: "invalid receiver finalizing transition".into() };
+        return TransferState::Failed {
+            reason: "invalid receiver finalizing transition".into(),
+        };
     }
     view.bytes_transferred = view.total_bytes;
     publish_transfer_state(shared, view, TransferState::Finalizing).await;
 
-    if let Some(term) = check_auth_or_cancel(shared, view.local_id, view.peer_device_id, send, tid, setup_timeout).await {
+    if let Some(term) = check_auth_or_cancel(
+        shared,
+        view.local_id,
+        view.peer_device_id,
+        send,
+        tid,
+        setup_timeout,
+    )
+    .await
+    {
         cleanup_staged_async(shared, recv_root, staged).await;
         return term;
     }
@@ -62,7 +73,13 @@ pub(crate) async fn run_receiver_finalize(
         let cf = cancel_flag.clone();
         move || {
             finalize_transfer_durable_with_hooks(
-                &rr, staged, &desired_name, total_bytes, bao_root, &cf, hooks,
+                &rr,
+                staged,
+                &desired_name,
+                total_bytes,
+                bao_root,
+                &cf,
+                hooks,
             )
         }
     });
@@ -105,7 +122,11 @@ pub(crate) async fn run_receiver_finalize(
     };
 
     match fin_res {
-        Ok(Ok(FinalizeOutcome::DurablyCompleted { final_name, durability, cleanup_error })) => {
+        Ok(Ok(FinalizeOutcome::DurablyCompleted {
+            final_name,
+            durability,
+            cleanup_error,
+        })) => {
             if let Some(err) = cleanup_error {
                 record_staging_cleanup_error(shared, &staging_key, err).await;
             }
@@ -124,9 +145,13 @@ pub(crate) async fn run_receiver_finalize(
                 )
                 .await;
                 let _ = send.finish();
-                let _ = tokio::time::timeout(Duration::from_millis(250), send.wait_acknowledged()).await;
+                let _ = tokio::time::timeout(Duration::from_millis(250), send.wait_acknowledged())
+                    .await;
             }
-            TransferState::Completed { final_name, durability }
+            TransferState::Completed {
+                final_name,
+                durability,
+            }
         }
         Ok(Ok(FinalizeOutcome::FinalizedDurabilityUncertain { final_name, reason })) => {
             // File committed on disk; NEVER send TransferComplete and NEVER delete recovery record!
@@ -137,20 +162,39 @@ pub(crate) async fn run_receiver_finalize(
             if let Some(st) = remote_abort {
                 return st;
             }
-            let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
+            let reason = cancel_rx
+                .borrow()
+                .unwrap_or(TransferCancelReason::UserCancelled);
             send_transfer_cancel(send, tid, reason, setup_timeout).await;
-            TransferState::Cancelled { reason: format!("{reason:?}") }
+            TransferState::Cancelled {
+                reason: format!("{reason:?}"),
+            }
         }
         Ok(Err(e)) => {
             let err_desc = format!("finalization failed: {e}");
             match crate::folder_stream_recv_fin::recover_after_finalize_failure_async(
-                shared, recv_root, staging_key, view.file_name.clone(), err_desc.clone(),
-            ).await {
+                shared,
+                recv_root,
+                staging_key,
+                view.file_name.clone(),
+                err_desc.clone(),
+            )
+            .await
+            {
                 crate::folder_stream_recv_fin::FinalizeFailureRecovery::ConfirmedPreCommit => {
-                    send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+                    send_transfer_cancel(
+                        send,
+                        tid,
+                        TransferCancelReason::StorageError,
+                        setup_timeout,
+                    )
+                    .await;
                     TransferState::Failed { reason: err_desc }
                 }
-                crate::folder_stream_recv_fin::FinalizeFailureRecovery::PreserveAsUncertain { final_name, reason } => {
+                crate::folder_stream_recv_fin::FinalizeFailureRecovery::PreserveAsUncertain {
+                    final_name,
+                    reason,
+                } => {
                     let _ = send.reset(9);
                     TransferState::FinalizedDurabilityUncertain { final_name, reason }
                 }
@@ -159,13 +203,28 @@ pub(crate) async fn run_receiver_finalize(
         Err(e) => {
             let err_desc = format!("finalization worker panicked: {e}");
             match crate::folder_stream_recv_fin::recover_after_finalize_failure_async(
-                shared, recv_root, staging_key, view.file_name.clone(), err_desc.clone(),
-            ).await {
+                shared,
+                recv_root,
+                staging_key,
+                view.file_name.clone(),
+                err_desc.clone(),
+            )
+            .await
+            {
                 crate::folder_stream_recv_fin::FinalizeFailureRecovery::ConfirmedPreCommit => {
-                    send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+                    send_transfer_cancel(
+                        send,
+                        tid,
+                        TransferCancelReason::StorageError,
+                        setup_timeout,
+                    )
+                    .await;
                     TransferState::Failed { reason: err_desc }
                 }
-                crate::folder_stream_recv_fin::FinalizeFailureRecovery::PreserveAsUncertain { final_name, reason } => {
+                crate::folder_stream_recv_fin::FinalizeFailureRecovery::PreserveAsUncertain {
+                    final_name,
+                    reason,
+                } => {
                     let _ = send.reset(9);
                     TransferState::FinalizedDurabilityUncertain { final_name, reason }
                 }
@@ -184,19 +243,27 @@ pub(crate) async fn check_auth_or_cancel(
 ) -> Option<TransferState> {
     let auth = {
         let reg = shared.transfer_registry.lock().await;
-        reg.check_active_and_trusted(local_id, || shared.trust.is_trusted(&peer_id).unwrap_or(false))
+        reg.check_active_and_trusted(local_id, || {
+            shared.trust.is_trusted(&peer_id).unwrap_or(false)
+        })
     };
     match auth {
         Ok(()) => None,
         Err(RegisterError::NotTrusted) => {
             send_transfer_cancel(send, tid, TransferCancelReason::TrustRevoked, timeout).await;
-            Some(TransferState::Cancelled { reason: "TrustRevoked".into() })
+            Some(TransferState::Cancelled {
+                reason: "TrustRevoked".into(),
+            })
         }
         Err(RegisterError::Cancelled(r)) => {
             send_transfer_cancel(send, tid, r, timeout).await;
-            Some(TransferState::Cancelled { reason: format!("{r:?}") })
+            Some(TransferState::Cancelled {
+                reason: format!("{r:?}"),
+            })
         }
-        Err(_) => Some(TransferState::Cancelled { reason: "transfer unregistered".into() }),
+        Err(_) => Some(TransferState::Cancelled {
+            reason: "transfer unregistered".into(),
+        }),
     }
 }
 
@@ -225,7 +292,10 @@ pub(crate) async fn cleanup_staged_async(
     match tokio::task::spawn_blocking(move || staged.cleanup(&root)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => record_staging_cleanup_error(shared, &key, e.to_string()).await,
-        Err(e) => record_staging_cleanup_error(shared, &key, format!("cleanup worker panicked: {e}")).await,
+        Err(e) => {
+            record_staging_cleanup_error(shared, &key, format!("cleanup worker panicked: {e}"))
+                .await
+        }
     }
 }
 
@@ -238,7 +308,10 @@ pub(crate) async fn cleanup_handle_async(
     match tokio::task::spawn_blocking(move || handle.cleanup(&root)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => record_staging_cleanup_error(shared, &key, e.to_string()).await,
-        Err(e) => record_staging_cleanup_error(shared, &key, format!("cleanup worker panicked: {e}")).await,
+        Err(e) => {
+            record_staging_cleanup_error(shared, &key, format!("cleanup worker panicked: {e}"))
+                .await
+        }
     }
 }
 
@@ -251,7 +324,10 @@ pub(crate) async fn cleanup_staging_async(
     match tokio::task::spawn_blocking(move || root.cleanup_transfer_staging(&staging_key)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => record_staging_cleanup_error(shared, &key, e.to_string()).await,
-        Err(e) => record_staging_cleanup_error(shared, &key, format!("cleanup worker panicked: {e}")).await,
+        Err(e) => {
+            record_staging_cleanup_error(shared, &key, format!("cleanup worker panicked: {e}"))
+                .await
+        }
     }
 }
 
@@ -264,27 +340,67 @@ pub(crate) async fn handle_terminal_or_bad_recv_msg(
     phase: &str,
 ) -> TransferState {
     if let Err(e) = msg.validate_bounds() {
-        send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "bounds violation", timeout).await;
-        return TransferState::Failed { reason: format!("ProtocolViolation: {e}") };
+        send_protocol_error(
+            send,
+            Some(tid),
+            ErrorCode::ProtocolViolation,
+            "bounds violation",
+            timeout,
+        )
+        .await;
+        return TransferState::Failed {
+            reason: format!("ProtocolViolation: {e}"),
+        };
     }
     match msg {
         TransferMessage::Cancel(c) => match fsm.on_remote_cancel(c) {
-            Ok(()) => TransferState::Cancelled { reason: format!("{:?}", c.reason) },
+            Ok(()) => TransferState::Cancelled {
+                reason: format!("{:?}", c.reason),
+            },
             Err(e) => {
-                send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid cancel frame", timeout).await;
-                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
+                send_protocol_error(
+                    send,
+                    Some(tid),
+                    ErrorCode::ProtocolViolation,
+                    "invalid cancel frame",
+                    timeout,
+                )
+                .await;
+                TransferState::Failed {
+                    reason: format!("ProtocolViolation: {e}"),
+                }
             }
         },
         TransferMessage::Error(err) => match fsm.on_remote_error(err) {
-            Ok(()) => TransferState::Failed { reason: format!("{:?}: {}", err.code, err.detail) },
+            Ok(()) => TransferState::Failed {
+                reason: format!("{:?}: {}", err.code, err.detail),
+            },
             Err(e) => {
-                send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid error frame", timeout).await;
-                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
+                send_protocol_error(
+                    send,
+                    Some(tid),
+                    ErrorCode::ProtocolViolation,
+                    "invalid error frame",
+                    timeout,
+                )
+                .await;
+                TransferState::Failed {
+                    reason: format!("ProtocolViolation: {e}"),
+                }
             }
         },
         _ => {
-            send_protocol_error(send, Some(tid), ErrorCode::InvalidStateTransition, "unexpected receiver control frame", timeout).await;
-            TransferState::Failed { reason: format!("ProtocolViolation: unexpected frame in {phase}") }
+            send_protocol_error(
+                send,
+                Some(tid),
+                ErrorCode::InvalidStateTransition,
+                "unexpected receiver control frame",
+                timeout,
+            )
+            .await;
+            TransferState::Failed {
+                reason: format!("ProtocolViolation: unexpected frame in {phase}"),
+            }
         }
     }
 }

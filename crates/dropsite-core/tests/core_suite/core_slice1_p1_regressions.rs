@@ -47,7 +47,10 @@ async fn test_p1_01_revocation_between_pre_decode_trust_check_and_offer_registra
     let id_a = LocalIdentity::generate("alice").unwrap();
     let dev_a = id_a.device_id();
     let id_b = LocalIdentity::generate("bob").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
 
     let core_b = start_core_with_config(
@@ -57,7 +60,10 @@ async fn test_p1_01_revocation_between_pre_decode_trust_check_and_offer_registra
             transport: loopback_cfg(),
             receive_dir: Some(recv_dir.path().to_path_buf()),
             advertise_single_file_transfer: true,
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
@@ -67,15 +73,30 @@ async fn test_p1_01_revocation_between_pre_decode_trust_check_and_offer_registra
 
     let ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn = ep.connect_ticket(&ticket).await.unwrap();
-    run_identity_handshake_with_caps(&conn, ep.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
+    run_identity_handshake_with_caps(
+        &conn,
+        ep.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
 
     // Open 0x04 and pause so Bob passes the pre-decode trust check and waits for Offer bytes.
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut send, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
+    write_stream_kind(&mut send, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(80)).await;
 
     // Revoke Alice's trust BEFORE Alice sends TransferOffer!
-    assert!(core_b.send(1, CoreCommand::RevokeTrust { device_id: dev_a }).await.accepted);
+    assert!(
+        core_b
+            .send(1, CoreCommand::RevokeTrust { device_id: dev_a })
+            .await
+            .accepted
+    );
 
     write_cbor_frame(
         &mut send,
@@ -91,7 +112,9 @@ async fn test_p1_01_revocation_between_pre_decode_trust_check_and_offer_registra
     .await
     .unwrap();
 
-    let reply: TransferMessage = read_cbor_frame(&mut recv, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    let reply: TransferMessage = read_cbor_frame(&mut recv, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     assert!(
         matches!(reply, TransferMessage::Reject(ref r) if r.reason == TransferRejectReason::NotTrusted)
             || matches!(reply, TransferMessage::Error(ref e) if e.code == ErrorCode::NotTrusted),
@@ -110,7 +133,10 @@ async fn test_p1_02_concurrent_offers_and_shrinking_space_cannot_overcommit_stor
     let recv_dir = tempfile::tempdir().unwrap();
     let id_a = LocalIdentity::generate("alice").unwrap();
     let id_b = LocalIdentity::generate("bob").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
 
     // 10_000 available, 1_000 floor => max 9_000 usable. Two 7_000-byte offers = 14_000 > 9_000!
@@ -138,10 +164,20 @@ async fn test_p1_02_concurrent_offers_and_shrinking_space_cannot_overcommit_stor
 
     let ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn = ep.connect_ticket(&ticket).await.unwrap();
-    run_identity_handshake_with_caps(&conn, ep.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
+    run_identity_handshake_with_caps(
+        &conn,
+        ep.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
 
     let (mut s1, mut r1) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut s1, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
+    write_stream_kind(&mut s1, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
     write_cbor_frame(
         &mut s1,
         &TransferMessage::Offer(TransferOffer {
@@ -158,7 +194,9 @@ async fn test_p1_02_concurrent_offers_and_shrinking_space_cannot_overcommit_stor
     let lid1 = wait_offer_id(&mut ev_b).await;
 
     let (mut s2, mut r2) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut s2, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
+    write_stream_kind(&mut s2, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
     write_cbor_frame(
         &mut s2,
         &TransferMessage::Offer(TransferOffer {
@@ -174,12 +212,38 @@ async fn test_p1_02_concurrent_offers_and_shrinking_space_cannot_overcommit_stor
     .unwrap();
     let lid2 = wait_offer_id(&mut ev_b).await;
 
-    assert!(core_b.send(1, CoreCommand::RespondToTransferOffer { local_id: lid1, accept: true }).await.accepted);
-    let rep1: TransferMessage = read_cbor_frame(&mut r1, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    assert!(
+        core_b
+            .send(
+                1,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid1,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
+    let rep1: TransferMessage = read_cbor_frame(&mut r1, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     assert!(matches!(rep1, TransferMessage::Accept(_)));
 
-    assert!(core_b.send(2, CoreCommand::RespondToTransferOffer { local_id: lid2, accept: true }).await.accepted);
-    let rep2: TransferMessage = read_cbor_frame(&mut r2, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    assert!(
+        core_b
+            .send(
+                2,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid2,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
+    let rep2: TransferMessage = read_cbor_frame(&mut r2, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     assert!(
         matches!(rep2, TransferMessage::Reject(ref r) if r.reason == TransferRejectReason::InsufficientStorage),
         "second offer must not overcommit storage, got {rep2:?}"
@@ -188,7 +252,9 @@ async fn test_p1_02_concurrent_offers_and_shrinking_space_cannot_overcommit_stor
 
     // 3rd offer fits preflight (1_500 + 7_000 + 1_000 = 9_500 <= 10_000), then disk shrinks before accept!
     let (mut s3, mut r3) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut s3, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
+    write_stream_kind(&mut s3, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
     write_cbor_frame(
         &mut s3,
         &TransferMessage::Offer(TransferOffer {
@@ -204,8 +270,21 @@ async fn test_p1_02_concurrent_offers_and_shrinking_space_cannot_overcommit_stor
     .unwrap();
     let lid3 = wait_offer_id(&mut ev_b).await;
     mock_fs.set_available_bytes(8_000);
-    assert!(core_b.send(3, CoreCommand::RespondToTransferOffer { local_id: lid3, accept: true }).await.accepted);
-    let rep3: TransferMessage = read_cbor_frame(&mut r3, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    assert!(
+        core_b
+            .send(
+                3,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid3,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
+    let rep3: TransferMessage = read_cbor_frame(&mut r3, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     assert!(
         matches!(rep3, TransferMessage::Reject(ref r) if r.reason == TransferRejectReason::InsufficientStorage),
         "shrunk free space must reject at accept, got {rep3:?}"
@@ -221,7 +300,10 @@ async fn test_p1_02_concurrent_offers_and_shrinking_space_cannot_overcommit_stor
 async fn test_p1_03_stalled_control_streams_stay_within_admission_budget() {
     let id_a = LocalIdentity::generate("alice").unwrap();
     let id_b = LocalIdentity::generate("bob").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
 
     let core_b = start_core_with_config(
@@ -244,12 +326,22 @@ async fn test_p1_03_stalled_control_streams_stay_within_admission_budget() {
 
     let ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn = ep.connect_ticket(&ticket).await.unwrap();
-    run_identity_handshake_with_caps(&conn, ep.local_principal(), &id_a, HandshakeRole::Initiator, false).await.unwrap();
+    run_identity_handshake_with_caps(
+        &conn,
+        ep.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        false,
+    )
+    .await
+    .unwrap();
 
     let mut stalled = Vec::new();
     for _ in 0..2 {
         let (mut s, r) = conn.open_bi().await.unwrap();
-        write_stream_kind(&mut s, STREAM_KIND_CONTROL).await.unwrap();
+        write_stream_kind(&mut s, STREAM_KIND_CONTROL)
+            .await
+            .unwrap();
         stalled.push((s, r));
     }
     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -257,7 +349,12 @@ async fn test_p1_03_stalled_control_streams_stay_within_admission_budget() {
     // A 3rd control stream MUST be stopped rather than answered with Pong while 2 are stalled!
     let (mut s3, mut r3) = conn.open_bi().await.unwrap();
     let _ = write_stream_kind(&mut s3, STREAM_KIND_CONTROL).await;
-    let _ = write_cbor_frame(&mut s3, &ControlMessage::Ping { seq: 99 }, MAX_CONTROL_FRAME_BYTES).await;
+    let _ = write_cbor_frame(
+        &mut s3,
+        &ControlMessage::Ping { seq: 99 },
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await;
     let _ = s3.finish();
     let reply = tokio::time::timeout(
         Duration::from_millis(250),

@@ -28,12 +28,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: spikes
           key: spikes-desktop-iced
           cache-on-failure: "true"
+      - name: Check desktop spike formatting
+        run: cargo fmt --manifest-path spikes/Cargo.toml --all -- --check
       - name: Clippy desktop spike
         run: cargo clippy --locked --manifest-path spikes/Cargo.toml --all-targets -- -D warnings
       - name: Check desktop spike compiles

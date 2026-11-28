@@ -34,14 +34,22 @@ pub(crate) async fn receive_and_decode_manifest(
     let setup_timeout = shared.config.stream_setup_timeout;
     let idle_timeout = shared.config.transfer_idle_timeout;
     let tid = validated.transfer_id;
-    let overall_deadline =
-        Instant::now() + Duration::from_secs(manifest_phase_deadline_secs(validated.manifest_bytes));
+    let overall_deadline = Instant::now()
+        + Duration::from_secs(manifest_phase_deadline_secs(validated.manifest_bytes));
 
     let mut decoder = match StreamingManifestDecoder::new(validated, shared.budgets.clone()) {
         Ok(d) => Some(d),
         Err(e) => {
-            send_folder_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
-            return Err(TransferState::Cancelled { reason: format!("ManifestMemoryLimit: {e}") });
+            send_folder_cancel(
+                send,
+                tid,
+                TransferCancelReason::ResourceLimit,
+                setup_timeout,
+            )
+            .await;
+            return Err(TransferState::Cancelled {
+                reason: format!("ManifestMemoryLimit: {e}"),
+            });
         }
     };
 
@@ -50,7 +58,9 @@ pub(crate) async fn receive_and_decode_manifest(
         let now = Instant::now();
         if now >= overall_deadline {
             send_folder_cancel(send, tid, TransferCancelReason::TimedOut, setup_timeout).await;
-            return Err(TransferState::Failed { reason: "manifest phase deadline exceeded".into() });
+            return Err(TransferState::Failed {
+                reason: "manifest phase deadline exceeded".into(),
+            });
         }
         let step_wait = idle_timeout.min(overall_deadline.saturating_duration_since(now));
         let timer = tokio::time::sleep(step_wait);

@@ -57,7 +57,11 @@ fn test_p1_17_concurrent_recovery_during_staging_init_preserves_initializing_tra
         report.outcomes
     );
     assert!(
-        recv_path.join(STAGING_DIR_NAME).join(key).join(STAGED_PAYLOAD_NAME).exists(),
+        recv_path
+            .join(STAGING_DIR_NAME)
+            .join(key)
+            .join(STAGED_PAYLOAD_NAME)
+            .exists(),
         "initializing transfer payload.part was deleted by concurrent recovery"
     );
     staged.cleanup(&root).unwrap();
@@ -81,7 +85,10 @@ fn test_p1_17_concurrent_recovery_during_owned_cleanup_has_no_race_errors() {
                 budgets.try_acquire_open_file().unwrap(),
             )
             .unwrap();
-        staged.payload_file.write_all(b"cleanup-race-payload").unwrap();
+        staged
+            .payload_file
+            .write_all(b"cleanup-race-payload")
+            .unwrap();
 
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let rec_root = root.clone();
@@ -94,7 +101,11 @@ fn test_p1_17_concurrent_recovery_during_owned_cleanup_has_no_race_errors() {
         barrier.wait();
         staged.cleanup(&root).unwrap();
         let report = rec_handle.join().unwrap();
-        assert!(report.errors.is_empty(), "iteration {i} recovery errors: {:?}", report.errors);
+        assert!(
+            report.errors.is_empty(),
+            "iteration {i} recovery errors: {:?}",
+            report.errors
+        );
         for (k, outcome) in &report.outcomes {
             if k == &key {
                 assert_eq!(
@@ -126,7 +137,10 @@ fn test_p1_17_pre_commit_cancel_and_post_commit_surface_staging_cleanup_failures
         )
         .unwrap();
     st_cancel.payload_file.write_all(b"cancel-me").unwrap();
-    let blocker_cancel = recv_path.join(STAGING_DIR_NAME).join(k_cancel).join("unexpected.extra");
+    let blocker_cancel = recv_path
+        .join(STAGING_DIR_NAME)
+        .join(k_cancel)
+        .join("unexpected.extra");
     std::fs::write(&blocker_cancel, b"blocks-rmdir").unwrap();
 
     let res = finalize_transfer_durable(
@@ -155,7 +169,10 @@ fn test_p1_17_pre_commit_cancel_and_post_commit_surface_staging_cleanup_failures
         )
         .unwrap();
     st_done.payload_file.write_all(b"committed-ok").unwrap();
-    let blocker_done = recv_path.join(STAGING_DIR_NAME).join(k_done).join("unexpected.extra");
+    let blocker_done = recv_path
+        .join(STAGING_DIR_NAME)
+        .join(k_done)
+        .join("unexpected.extra");
     std::fs::write(&blocker_done, b"blocks-rmdir").unwrap();
 
     let out = finalize_transfer_durable(
@@ -183,7 +200,10 @@ fn test_p1_17_pre_commit_cancel_and_post_commit_surface_staging_cleanup_failures
         ),
         "post-commit completion must surface cleanup_error diagnostic, got {out:?}"
     );
-    assert_eq!(std::fs::read(recv_path.join("done.bin")).unwrap(), b"committed-ok");
+    assert_eq!(
+        std::fs::read(recv_path.join("done.bin")).unwrap(),
+        b"committed-ok"
+    );
     assert_eq!(budgets.snapshot().active_open_files, 0);
 }
 

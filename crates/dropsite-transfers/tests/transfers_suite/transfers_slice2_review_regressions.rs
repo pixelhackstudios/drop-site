@@ -24,7 +24,12 @@ fn build_and_stage(
     folder_name: &str,
     rel_file: &str,
     data: &[u8],
-) -> (StagedFolderTransfer, BudgetedFolderManifest, [u8; 32], Vec<[u8; 32]>) {
+) -> (
+    StagedFolderTransfer,
+    BudgetedFolderManifest,
+    [u8; 32],
+    Vec<[u8; 32]>,
+) {
     let cfg = budgets.config().clone();
     let root_name = ValidatedFileName::parse(folder_name).unwrap();
     let dirs = vec![ValidatedRelPath::parse("sub", cfg.max_folder_depth).unwrap()];
@@ -35,16 +40,26 @@ fn build_and_stage(
     }];
     let (m_bytes, m_hash) = compute_manifest_digest(&root_name, &dirs, &m_files, budgets).unwrap();
     let offer = FolderOffer {
-        version: PROTOCOL_VERSION_V2, transfer_id: TransferId([0x41; 16]),
-        root_name: folder_name.into(), file_count: 1, dir_count: 1,
-        total_bytes: data.len() as u64, manifest_bytes: m_bytes,
-        manifest_hash: m_hash, chunk_group_log: BAO_CHUNK_GROUP_LOG,
+        version: PROTOCOL_VERSION_V2,
+        transfer_id: TransferId([0x41; 16]),
+        root_name: folder_name.into(),
+        file_count: 1,
+        dir_count: 1,
+        total_bytes: data.len() as u64,
+        manifest_bytes: m_bytes,
+        manifest_hash: m_hash,
+        chunk_group_log: BAO_CHUNK_GROUP_LOG,
     };
     let val = ValidatedFolderOffer::validate(&[0x42; 32], &offer, &cfg).unwrap();
     let mut dec = StreamingManifestDecoder::new(val, budgets.clone()).unwrap();
     let mut enc = CanonicalManifestEncoder::new(
-        &root_name, &dirs, &m_files, budgets.clone(), MAX_MANIFEST_CHUNK_BYTES,
-    ).unwrap();
+        &root_name,
+        &dirs,
+        &m_files,
+        budgets.clone(),
+        MAX_MANIFEST_CHUNK_BYTES,
+    )
+    .unwrap();
     while let Some(c) = enc.next_chunk().unwrap() {
         dec.push_chunk(c.data()).unwrap();
     }
@@ -58,7 +73,9 @@ fn build_and_stage(
         )
         .unwrap();
     let cancel = AtomicBool::new(false);
-    staged.create_manifest_dirs(&manifest, budgets, &cancel, |_| {}).unwrap();
+    staged
+        .create_manifest_dirs(&manifest, budgets, &cancel, |_| {})
+        .unwrap();
     let mut cache = dropsite_transfers::DirHandleCache::new();
     let (mut f, p) = staged
         .create_staged_file_exclusive(&manifest.files()[0].path, &mut cache, budgets)
@@ -77,7 +94,11 @@ fn test_p1_01_wide_directory_enumeration_enforces_entry_and_memory_budgets() {
     let wide = tmp.path().join("WideDir");
     fs::create_dir_all(&wide).unwrap();
     for i in 0..1_200u32 {
-        fs::write(wide.join(format!("entry_with_longer_filename_{i:05}.dat")), b"x").unwrap();
+        fs::write(
+            wide.join(format!("entry_with_longer_filename_{i:05}.dat")),
+            b"x",
+        )
+        .unwrap();
     }
     let cancel = AtomicBool::new(false);
 
@@ -117,18 +138,39 @@ fn test_p1_03_tampered_recovery_manifest_filename_roots_and_journal_rejected() {
     // 1. Rename published file AND rewrite manifest.cbor with matching new name while leaving
     //    finalize.cbor's manifest_hash unchanged -> MUST fail commitment verification!
     let key = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
-    let (staged, manifest, tree_root, file_roots) =
-        build_and_stage(&root, &budgets, key, "CommitCheck", "sub/original.txt", b"unchanged");
+    let (staged, manifest, tree_root, file_roots) = build_and_stage(
+        &root,
+        &budgets,
+        key,
+        "CommitCheck",
+        "sub/original.txt",
+        b"unchanged",
+    );
     let _ = finalize_folder_durable_with_hooks(
-        &root, staged, &manifest, tree_root, &file_roots, DurabilityLevel::FullDirectoryAndFileSync,
-        &budgets, &cancel, FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+        &root,
+        staged,
+        &manifest,
+        tree_root,
+        &file_roots,
+        DurabilityLevel::FullDirectoryAndFileSync,
+        &budgets,
+        &cancel,
+        FinalizeFaultHooks {
+            simulate_crash_after_rename: true,
+            ..Default::default()
+        },
         |_| {},
-    ).unwrap();
+    )
+    .unwrap();
     fs::rename(
         recv_dir.join("CommitCheck/sub/original.txt"),
         recv_dir.join("CommitCheck/sub/renammed.txt"),
-    ).unwrap();
-    let man_path = recv_dir.join(STAGING_DIR_NAME).join(key).join("manifest.cbor");
+    )
+    .unwrap();
+    let man_path = recv_dir
+        .join(STAGING_DIR_NAME)
+        .join(key)
+        .join("manifest.cbor");
     let mut raw = fs::read(&man_path).unwrap();
     let needle = b"original.txt";
     let pos = raw.windows(needle.len()).position(|w| w == needle).unwrap();
@@ -141,10 +183,25 @@ fn test_p1_03_tampered_recovery_manifest_filename_roots_and_journal_rejected() {
     let (s2, m2, tr2, fr2) =
         build_and_stage(&root, &budgets, key2, "RootCheck", "sub/a.txt", b"payload");
     let _ = finalize_folder_durable_with_hooks(
-        &root, s2, &m2, tr2, &fr2, DurabilityLevel::FullDirectoryAndFileSync, &budgets, &cancel,
-        FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() }, |_| {},
-    ).unwrap();
-    let man2 = recv_dir.join(STAGING_DIR_NAME).join(key2).join("manifest.cbor");
+        &root,
+        s2,
+        &m2,
+        tr2,
+        &fr2,
+        DurabilityLevel::FullDirectoryAndFileSync,
+        &budgets,
+        &cancel,
+        FinalizeFaultHooks {
+            simulate_crash_after_rename: true,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .unwrap();
+    let man2 = recv_dir
+        .join(STAGING_DIR_NAME)
+        .join(key2)
+        .join("manifest.cbor");
     let mut raw2 = fs::read(&man2).unwrap();
     let last = raw2.len() - 1;
     raw2[last] ^= 0x01;
@@ -153,13 +210,34 @@ fn test_p1_03_tampered_recovery_manifest_filename_roots_and_journal_rejected() {
 
     // 3. Tamper finalize.cbor attempted_name traversal AND staging_key -> rejected before FS access!
     let key3 = "a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3";
-    let (s3, m3, tr3, fr3) =
-        build_and_stage(&root, &budgets, key3, "JournalCheck", "sub/a.txt", b"payload");
+    let (s3, m3, tr3, fr3) = build_and_stage(
+        &root,
+        &budgets,
+        key3,
+        "JournalCheck",
+        "sub/a.txt",
+        b"payload",
+    );
     let _ = finalize_folder_durable_with_hooks(
-        &root, s3, &m3, tr3, &fr3, DurabilityLevel::FullDirectoryAndFileSync, &budgets, &cancel,
-        FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() }, |_| {},
-    ).unwrap();
-    let fin3 = recv_dir.join(STAGING_DIR_NAME).join(key3).join("finalize.cbor");
+        &root,
+        s3,
+        &m3,
+        tr3,
+        &fr3,
+        DurabilityLevel::FullDirectoryAndFileSync,
+        &budgets,
+        &cancel,
+        FinalizeFaultHooks {
+            simulate_crash_after_rename: true,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .unwrap();
+    let fin3 = recv_dir
+        .join(STAGING_DIR_NAME)
+        .join(key3)
+        .join("finalize.cbor");
     let mut rec3: FolderFinalizationRecord =
         ciborium::from_reader(fs::read(&fin3).unwrap().as_slice()).unwrap();
     rec3.attempted_name = "../escape".into();
@@ -183,14 +261,38 @@ fn test_p1_04_pre_commit_abandonment_crash_at_every_cleanup_boundary() {
     let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
 
     let boundaries = [
-        ("c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1", CleanupFaultHooks { crash_after_tree_delete: true, ..Default::default() }),
-        ("c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2", CleanupFaultHooks { crash_after_manifest_delete: true, ..Default::default() }),
-        ("c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3", CleanupFaultHooks { crash_after_journal_delete: true, ..Default::default() }),
+        (
+            "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+            CleanupFaultHooks {
+                crash_after_tree_delete: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+            CleanupFaultHooks {
+                crash_after_manifest_delete: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+            CleanupFaultHooks {
+                crash_after_journal_delete: true,
+                ..Default::default()
+            },
+        ),
     ];
     for (idx, (key, cleanup_hooks)) in boundaries.iter().enumerate() {
         let folder_name = format!("AbortCase{idx}");
-        let (staged, manifest, tree_root, file_roots) =
-            build_and_stage(&root, &budgets, key, &folder_name, "sub/f.txt", b"cancel-me");
+        let (staged, manifest, tree_root, file_roots) = build_and_stage(
+            &root,
+            &budgets,
+            key,
+            &folder_name,
+            "sub/f.txt",
+            b"cancel-me",
+        );
         let cancel_ref = Arc::new(AtomicBool::new(false));
         let cancel_bg = cancel_ref.clone();
         std::thread::spawn(move || {
@@ -198,8 +300,14 @@ fn test_p1_04_pre_commit_abandonment_crash_at_every_cleanup_boundary() {
             cancel_bg.store(true, Ordering::SeqCst);
         });
         let res = finalize_folder_durable_with_hooks(
-            &root, staged, &manifest, tree_root, &file_roots,
-            DurabilityLevel::FullDirectoryAndFileSync, &budgets, &cancel_ref,
+            &root,
+            staged,
+            &manifest,
+            tree_root,
+            &file_roots,
+            DurabilityLevel::FullDirectoryAndFileSync,
+            &budgets,
+            &cancel_ref,
             FinalizeFaultHooks {
                 pre_rename_delay_ms: 150,
                 pre_commit_cleanup_hooks: *cleanup_hooks,
@@ -207,8 +315,14 @@ fn test_p1_04_pre_commit_abandonment_crash_at_every_cleanup_boundary() {
             },
             |_| {},
         );
-        assert!(res.is_err(), "expected simulated cleanup crash for boundary {idx}");
-        assert_eq!(recover_post_finalization_crash(&root, key).unwrap(), RecoveryOutcome::CleanedAbandonedStaging);
+        assert!(
+            res.is_err(),
+            "expected simulated cleanup crash for boundary {idx}"
+        );
+        assert_eq!(
+            recover_post_finalization_crash(&root, key).unwrap(),
+            RecoveryOutcome::CleanedAbandonedStaging
+        );
         assert!(!recv_dir.join(STAGING_DIR_NAME).join(key).exists());
         assert!(!recv_dir.join(&folder_name).exists());
     }
@@ -217,27 +331,69 @@ fn test_p1_04_pre_commit_abandonment_crash_at_every_cleanup_boundary() {
     // crashes after phase persist, then crashes after tree delete, then after manifest delete,
     // and finally converges cleanly to CleanedAbandonedStaging!
     let key4 = "c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4";
-    let (s4, m4, tr4, fr4) = build_and_stage(&root, &budgets, key4, "RecoverAbort", "sub/f.txt", b"data");
+    let (s4, m4, tr4, fr4) =
+        build_and_stage(&root, &budgets, key4, "RecoverAbort", "sub/f.txt", b"data");
     let no_cancel = AtomicBool::new(false);
-    assert!(finalize_folder_durable_with_hooks(
-        &root, s4, &m4, tr4, &fr4, DurabilityLevel::FullDirectoryAndFileSync, &budgets, &no_cancel,
-        FinalizeFaultHooks { simulate_crash_before_rename: true, ..Default::default() }, |_| {},
-    ).is_err());
-    assert!(recover_post_finalization_crash_with_hooks(
-        &root, key4, RecoveryFaultHooks { simulate_crash_after_phase_persist: true, ..Default::default() },
-    ).is_err());
-    assert!(recover_post_finalization_crash_with_hooks(
-        &root, key4, RecoveryFaultHooks {
-            cleanup_hooks: CleanupFaultHooks { crash_after_tree_delete: true, ..Default::default() },
-            ..Default::default()
-        },
-    ).is_err());
-    assert!(recover_post_finalization_crash_with_hooks(
-        &root, key4, RecoveryFaultHooks {
-            cleanup_hooks: CleanupFaultHooks { crash_after_manifest_delete: true, ..Default::default() },
-            ..Default::default()
-        },
-    ).is_err());
-    assert_eq!(recover_post_finalization_crash(&root, key4).unwrap(), RecoveryOutcome::CleanedAbandonedStaging);
+    assert!(
+        finalize_folder_durable_with_hooks(
+            &root,
+            s4,
+            &m4,
+            tr4,
+            &fr4,
+            DurabilityLevel::FullDirectoryAndFileSync,
+            &budgets,
+            &no_cancel,
+            FinalizeFaultHooks {
+                simulate_crash_before_rename: true,
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .is_err()
+    );
+    assert!(
+        recover_post_finalization_crash_with_hooks(
+            &root,
+            key4,
+            RecoveryFaultHooks {
+                simulate_crash_after_phase_persist: true,
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        recover_post_finalization_crash_with_hooks(
+            &root,
+            key4,
+            RecoveryFaultHooks {
+                cleanup_hooks: CleanupFaultHooks {
+                    crash_after_tree_delete: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+    assert!(
+        recover_post_finalization_crash_with_hooks(
+            &root,
+            key4,
+            RecoveryFaultHooks {
+                cleanup_hooks: CleanupFaultHooks {
+                    crash_after_manifest_delete: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
+    assert_eq!(
+        recover_post_finalization_crash(&root, key4).unwrap(),
+        RecoveryOutcome::CleanedAbandonedStaging
+    );
     assert!(!recv_dir.join(STAGING_DIR_NAME).join(key4).exists());
 }

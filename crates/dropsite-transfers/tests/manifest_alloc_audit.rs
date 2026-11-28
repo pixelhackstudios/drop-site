@@ -9,9 +9,9 @@ use dropsite_protocol::{
 };
 use dropsite_transfers::{
     CanonicalManifestEncoder, DEFAULT_MAX_MANIFEST_MEMORY_BYTES, ENCODER_SCRATCH_BYTES,
-    FIXED_DECODE_SCRATCH_BYTES, ManifestFileEntry, ResourceBudgetManager,
-    StreamingManifestDecoder, TransferBudgetConfig, ValidatedFileName, ValidatedFolderOffer,
-    ValidatedRelPath, compute_manifest_digest, normalized_collision_path,
+    FIXED_DECODE_SCRATCH_BYTES, ManifestFileEntry, ResourceBudgetManager, StreamingManifestDecoder,
+    TransferBudgetConfig, ValidatedFileName, ValidatedFolderOffer, ValidatedRelPath,
+    compute_manifest_digest, normalized_collision_path,
 };
 
 struct CountingAlloc;
@@ -257,7 +257,11 @@ fn test_p1_01_transient_rehash_and_realloc_overlap_enforced_by_tight_budget() {
     let full_mgr = ResourceBudgetManager::new(cfg);
     let mut dec = StreamingManifestDecoder::new(validated.clone(), full_mgr.clone()).unwrap();
     let mut enc = CanonicalManifestEncoder::new(
-        &root_name, &dirs, &files, enc_mgr.clone(), MAX_MANIFEST_CHUNK_BYTES,
+        &root_name,
+        &dirs,
+        &files,
+        enc_mgr.clone(),
+        MAX_MANIFEST_CHUNK_BYTES,
     )
     .unwrap();
     while let Some(chunk) = enc.next_chunk().unwrap() {
@@ -287,7 +291,10 @@ fn test_p1_01_transient_rehash_and_realloc_overlap_enforced_by_tight_budget() {
             break;
         }
     }
-    assert!(rejected, "cap below transient overlap peak must reject before allocating");
+    assert!(
+        rejected,
+        "cap below transient overlap peak must reject before allocating"
+    );
     drop(dec2);
     assert_eq!(cap_mgr.snapshot().reserved_manifest_memory_bytes, 0);
 }

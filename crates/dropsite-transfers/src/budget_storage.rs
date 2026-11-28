@@ -1,16 +1,21 @@
+use crate::TransferError;
 use crate::budget::ResourceBudgetManager;
 use crate::budget_config::{OUTBOARD_TEMP_INODES, SINGLE_FILE_STAGING_OVERHEAD_INODES};
 use crate::budget_permits::{OutboardSpacePermit, StagingSpacePermit};
-use crate::TransferError;
 
 impl ResourceBudgetManager {
-    pub fn try_reserve_staging_bytes(&self, bytes: u64) -> Result<StagingSpacePermit, TransferError> {
+    pub fn try_reserve_staging_bytes(
+        &self,
+        bytes: u64,
+    ) -> Result<StagingSpacePermit, TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
         let next = c.staging_bytes.checked_add(bytes).ok_or_else(|| {
             TransferError::BudgetExceeded("staging byte reservation overflow".into())
         })?;
         if self.inner.cfg.max_staging_bytes > 0 && next > self.inner.cfg.max_staging_bytes {
-            return Err(TransferError::BudgetExceeded("max_staging_bytes limit reached".into()));
+            return Err(TransferError::BudgetExceeded(
+                "max_staging_bytes limit reached".into(),
+            ));
         }
         let next_inodes = c
             .staging_inodes
@@ -82,7 +87,9 @@ impl ResourceBudgetManager {
             TransferError::BudgetExceeded("staging byte reservation overflow".into())
         })?;
         if self.inner.cfg.max_staging_bytes > 0 && next_bytes > self.inner.cfg.max_staging_bytes {
-            return Err(TransferError::BudgetExceeded("max_staging_bytes limit reached".into()));
+            return Err(TransferError::BudgetExceeded(
+                "max_staging_bytes limit reached".into(),
+            ));
         }
         let next_inodes = c.staging_inodes.checked_add(inodes).ok_or_else(|| {
             TransferError::BudgetExceeded("staging inode reservation overflow".into())
@@ -143,12 +150,7 @@ impl ResourceBudgetManager {
             } else {
                 c.outboard_bytes
             };
-            crate::check_space_budget(
-                avail,
-                bytes,
-                existing,
-                self.inner.cfg.min_free_space_bytes,
-            )?;
+            crate::check_space_budget(avail, bytes, existing, self.inner.cfg.min_free_space_bytes)?;
         }
         if let Some(avail_inodes) = available_inodes {
             let existing_inodes = if share_fs_with_staging {
@@ -167,7 +169,9 @@ impl ResourceBudgetManager {
             TransferError::BudgetExceeded("outboard byte reservation overflow".into())
         })?;
         if self.inner.cfg.max_outboard_bytes > 0 && next > self.inner.cfg.max_outboard_bytes {
-            return Err(TransferError::BudgetExceeded("max_outboard_bytes limit reached".into()));
+            return Err(TransferError::BudgetExceeded(
+                "max_outboard_bytes limit reached".into(),
+            ));
         }
         let next_inodes = c
             .outboard_inodes

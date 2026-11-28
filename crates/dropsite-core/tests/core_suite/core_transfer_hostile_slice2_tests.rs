@@ -14,7 +14,8 @@ use dropsite_protocol::{
     BAO_CHUNK_GROUP_LOG, ErrorCode, HandshakeRole, MAX_CONTROL_FRAME_BYTES,
     MAX_TRANSFER_DATA_HEADER_BYTES, PROTOCOL_VERSION_V1, STREAM_KIND_TRANSFER_CONTROL,
     STREAM_KIND_TRANSFER_DATA, TransferAccept, TransferDataHeader, TransferId, TransferMessage,
-    TransferOffer, TransferPrepareProgress, TransferReady, TransferStart, transfer_offer_commitment,
+    TransferOffer, TransferPrepareProgress, TransferReady, TransferStart,
+    transfer_offer_commitment,
 };
 use dropsite_transfers::{STAGING_COORD_LOCK_NAME, STAGING_DIR_NAME};
 use dropsite_transport::{ConnectionTicket, InterfacePolicy, IrohEndpoint, LanTransportConfig};
@@ -49,7 +50,10 @@ async fn test_tampered_bao_stream_and_prepare_progress_flood_rejected() {
     let recv_dir = tempfile::tempdir().unwrap();
     let id_a = LocalIdentity::generate("hostile-trusted").unwrap();
     let id_b = LocalIdentity::generate("receiver").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
 
     let core_b = start_core_with_config(
@@ -58,7 +62,10 @@ async fn test_tampered_bao_stream_and_prepare_progress_flood_rejected() {
         CoreConfig {
             transport: loopback_cfg(),
             receive_dir: Some(recv_dir.path().to_path_buf()),
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
@@ -69,7 +76,15 @@ async fn test_tampered_bao_stream_and_prepare_progress_flood_rejected() {
 
     let ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn = ep.connect_ticket(&ticket).await.unwrap();
-    let v = run_identity_handshake_with_caps(&conn, ep.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
+    let v = run_identity_handshake_with_caps(
+        &conn,
+        ep.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
 
     // 1. Tampered Bao payload over real QUIC uni stream -> IntegrityFailed, zero file, clean staging!
     let tid1 = TransferId([0x41; 16]);
@@ -84,27 +99,85 @@ async fn test_tampered_bao_stream_and_prepare_progress_flood_rejected() {
     };
     let comm1 = transfer_offer_commitment(&v.h_id, &offer1).unwrap();
     let (mut s1, mut r1) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut s1, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
-    write_cbor_frame(&mut s1, &TransferMessage::Offer(offer1), MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    write_stream_kind(&mut s1, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
+    write_cbor_frame(
+        &mut s1,
+        &TransferMessage::Offer(offer1),
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
     let lid1 = wait_offer_id(&mut ev_b).await;
-    assert!(core_b.send(1, CoreCommand::RespondToTransferOffer { local_id: lid1, accept: true }).await.accepted);
-    assert!(matches!(read_cbor_frame::<TransferMessage>(&mut r1, MAX_CONTROL_FRAME_BYTES).await.unwrap(), TransferMessage::Accept(_)));
-    write_cbor_frame(&mut s1, &TransferMessage::Ready(TransferReady {
-        transfer_id: tid1, offer_commitment: comm1, bao_root: root, total_bytes: payload.len() as u64,
-    }), MAX_CONTROL_FRAME_BYTES).await.unwrap();
-    assert!(matches!(read_cbor_frame::<TransferMessage>(&mut r1, MAX_CONTROL_FRAME_BYTES).await.unwrap(), TransferMessage::Start(_)));
+    assert!(
+        core_b
+            .send(
+                1,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid1,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
+    assert!(matches!(
+        read_cbor_frame::<TransferMessage>(&mut r1, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap(),
+        TransferMessage::Accept(_)
+    ));
+    write_cbor_frame(
+        &mut s1,
+        &TransferMessage::Ready(TransferReady {
+            transfer_id: tid1,
+            offer_commitment: comm1,
+            bao_root: root,
+            total_bytes: payload.len() as u64,
+        }),
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        read_cbor_frame::<TransferMessage>(&mut r1, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap(),
+        TransferMessage::Start(_)
+    ));
 
     let mut uni = conn.open_uni().await.unwrap();
-    write_stream_kind(&mut uni, STREAM_KIND_TRANSFER_DATA).await.unwrap();
-    write_cbor_frame(&mut uni, &TransferDataHeader { version: PROTOCOL_VERSION_V1, transfer_id: tid1 }, MAX_TRANSFER_DATA_HEADER_BYTES).await.unwrap();
+    write_stream_kind(&mut uni, STREAM_KIND_TRANSFER_DATA)
+        .await
+        .unwrap();
+    write_cbor_frame(
+        &mut uni,
+        &TransferDataHeader {
+            version: PROTOCOL_VERSION_V1,
+            transfer_id: tid1,
+        },
+        MAX_TRANSFER_DATA_HEADER_BYTES,
+    )
+    .await
+    .unwrap();
     // Send garbage bytes instead of valid Bao-encoded blocks -> immediate hash failure.
     let _ = uni.write_all(&vec![0xFFu8; 32 * 1024]).await;
     let _ = uni.finish();
 
     let term1 = wait_terminal(&mut ev_b).await;
-    assert!(matches!(term1, TransferState::Failed { ref reason } if reason.contains("IntegrityFailed")), "got {term1:?}");
+    assert!(
+        matches!(term1, TransferState::Failed { ref reason } if reason.contains("IntegrityFailed")),
+        "got {term1:?}"
+    );
     assert!(!recv_dir.path().join("corrupt.bin").exists());
-    assert_eq!(std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME)).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(), 0);
+    assert_eq!(
+        std::fs::read_dir(recv_dir.path().join(STAGING_DIR_NAME))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME)
+            .count(),
+        0
+    );
 
     // 2. Hostile PrepareProgress flood (4 frames in < 10ms) -> ProtocolViolation!
     let tid2 = TransferId([0x42; 16]);
@@ -116,20 +189,49 @@ async fn test_tampered_bao_stream_and_prepare_progress_flood_rejected() {
         chunk_group_log: BAO_CHUNK_GROUP_LOG,
     };
     let (mut s2, mut r2) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut s2, STREAM_KIND_TRANSFER_CONTROL).await.unwrap();
-    write_cbor_frame(&mut s2, &TransferMessage::Offer(offer2), MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    write_stream_kind(&mut s2, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
+    write_cbor_frame(
+        &mut s2,
+        &TransferMessage::Offer(offer2),
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
     let lid2 = wait_offer_id(&mut ev_b).await;
-    assert!(core_b.send(2, CoreCommand::RespondToTransferOffer { local_id: lid2, accept: true }).await.accepted);
-    assert!(matches!(read_cbor_frame::<TransferMessage>(&mut r2, MAX_CONTROL_FRAME_BYTES).await.unwrap(), TransferMessage::Accept(_)));
+    assert!(
+        core_b
+            .send(
+                2,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid2,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
+    assert!(matches!(
+        read_cbor_frame::<TransferMessage>(&mut r2, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap(),
+        TransferMessage::Accept(_)
+    ));
     for step in 1..=4u64 {
         let _ = write_cbor_frame(
             &mut s2,
-            &TransferMessage::PrepareProgress(TransferPrepareProgress { transfer_id: tid2, hashed_bytes: step * 64 * 1024 }),
+            &TransferMessage::PrepareProgress(TransferPrepareProgress {
+                transfer_id: tid2,
+                hashed_bytes: step * 64 * 1024,
+            }),
             MAX_CONTROL_FRAME_BYTES,
         )
         .await;
     }
-    let err_rep: TransferMessage = read_cbor_frame(&mut r2, MAX_CONTROL_FRAME_BYTES).await.unwrap();
+    let err_rep: TransferMessage = read_cbor_frame(&mut r2, MAX_CONTROL_FRAME_BYTES)
+        .await
+        .unwrap();
     assert!(matches!(err_rep, TransferMessage::Error(e) if e.code == ErrorCode::ProtocolViolation));
     let term2 = wait_terminal(&mut ev_b).await;
     assert!(matches!(term2, TransferState::Failed { ref reason } if reason.contains("rate limit")));
@@ -148,7 +250,10 @@ async fn test_lost_complete_yields_completion_uncertain_and_midstream_cancel_cle
 
     let id_s = LocalIdentity::generate("sender").unwrap();
     let id_r = LocalIdentity::generate("drop-receiver").unwrap();
-    let (trust_s, trust_r) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_s, trust_r) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_s, &trust_s, &id_r, &trust_r);
 
     // 1. Custom receiver drains full payload stream to EOF then closes WITHOUT sending TransferComplete!
@@ -158,19 +263,63 @@ async fn test_lost_complete_yields_completion_uncertain_and_midstream_cancel_cle
         let ep = ep_r.clone();
         async move {
             let conn = ep.accept().await.unwrap().unwrap();
-            run_identity_handshake_with_caps(&conn, ep.local_principal(), &id_r, HandshakeRole::Responder, true).await.unwrap();
+            run_identity_handshake_with_caps(
+                &conn,
+                ep.local_principal(),
+                &id_r,
+                HandshakeRole::Responder,
+                true,
+            )
+            .await
+            .unwrap();
             let (mut s, mut r) = conn.accept_bi().await.unwrap();
-            assert_eq!(read_stream_kind(&mut r).await.unwrap(), STREAM_KIND_TRANSFER_CONTROL);
-            let TransferMessage::Offer(o) = read_cbor_frame(&mut r, MAX_CONTROL_FRAME_BYTES).await.unwrap() else { panic!() };
-            write_cbor_frame(&mut s, &TransferMessage::Accept(TransferAccept { transfer_id: o.transfer_id }), MAX_CONTROL_FRAME_BYTES).await.unwrap();
-            let TransferMessage::Ready(_) = read_cbor_frame(&mut r, MAX_CONTROL_FRAME_BYTES).await.unwrap() else { panic!() };
-            write_cbor_frame(&mut s, &TransferMessage::Start(TransferStart { transfer_id: o.transfer_id }), MAX_CONTROL_FRAME_BYTES).await.unwrap();
+            assert_eq!(
+                read_stream_kind(&mut r).await.unwrap(),
+                STREAM_KIND_TRANSFER_CONTROL
+            );
+            let TransferMessage::Offer(o) = read_cbor_frame(&mut r, MAX_CONTROL_FRAME_BYTES)
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            write_cbor_frame(
+                &mut s,
+                &TransferMessage::Accept(TransferAccept {
+                    transfer_id: o.transfer_id,
+                }),
+                MAX_CONTROL_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
+            let TransferMessage::Ready(_) = read_cbor_frame(&mut r, MAX_CONTROL_FRAME_BYTES)
+                .await
+                .unwrap()
+            else {
+                panic!()
+            };
+            write_cbor_frame(
+                &mut s,
+                &TransferMessage::Start(TransferStart {
+                    transfer_id: o.transfer_id,
+                }),
+                MAX_CONTROL_FRAME_BYTES,
+            )
+            .await
+            .unwrap();
             let mut uni = conn.accept_uni().await.unwrap();
-            assert_eq!(read_stream_kind(&mut uni).await.unwrap(), STREAM_KIND_TRANSFER_DATA);
-            let _: TransferDataHeader = read_cbor_frame(&mut uni, MAX_TRANSFER_DATA_HEADER_BYTES).await.unwrap();
+            assert_eq!(
+                read_stream_kind(&mut uni).await.unwrap(),
+                STREAM_KIND_TRANSFER_DATA
+            );
+            let _: TransferDataHeader = read_cbor_frame(&mut uni, MAX_TRANSFER_DATA_HEADER_BYTES)
+                .await
+                .unwrap();
             let mut buf = [0u8; 8192];
             while let Ok(Some(n)) = uni.read(&mut buf).await {
-                if n == 0 { break; }
+                if n == 0 {
+                    break;
+                }
             }
             // Drop link AFTER sender FIN without ever sending TransferComplete!
             conn.close(0, b"simulated-power-loss");
@@ -183,14 +332,28 @@ async fn test_lost_complete_yields_completion_uncertain_and_midstream_cancel_cle
         CoreConfig {
             transport: loopback_cfg(),
             finalize_ack_timeout: Duration::from_secs(2),
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
     .await
     .unwrap();
     let mut ev_s = core_s.subscribe();
-    assert!(core_s.send(1, CoreCommand::SendFile { ticket: ticket_r, source_path: src_file }).await.accepted);
+    assert!(
+        core_s
+            .send(
+                1,
+                CoreCommand::SendFile {
+                    ticket: ticket_r,
+                    source_path: src_file
+                }
+            )
+            .await
+            .accepted
+    );
     let term = wait_terminal(&mut ev_s).await;
     assert!(
         matches!(term, TransferState::CompletionUncertain { .. }),
@@ -208,44 +371,119 @@ async fn test_lost_complete_yields_completion_uncertain_and_midstream_cancel_cle
     std::fs::write(&big_file, vec![0x77u8; 16 * 1024 * 1024]).unwrap();
     let id_a = LocalIdentity::generate("mid-sender").unwrap();
     let id_b = LocalIdentity::generate("mid-receiver").unwrap();
-    let (ta, tb) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (ta, tb) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &ta, &id_b, &tb);
     let core_a = start_core_with_config(
         id_a,
         ta,
-        CoreConfig { transport: loopback_cfg(), transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() }, ..CoreConfig::default() },
-    ).await.unwrap();
+        CoreConfig {
+            transport: loopback_cfg(),
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
+            ..CoreConfig::default()
+        },
+    )
+    .await
+    .unwrap();
     let core_b = start_core_with_config(
         id_b,
         tb,
-        CoreConfig { transport: loopback_cfg(), receive_dir: Some(recv_dir.path().to_path_buf()), transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() }, ..CoreConfig::default() },
-    ).await.unwrap();
+        CoreConfig {
+            transport: loopback_cfg(),
+            receive_dir: Some(recv_dir.path().to_path_buf()),
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
+            ..CoreConfig::default()
+        },
+    )
+    .await
+    .unwrap();
     let (mut ev_a, mut ev_b) = (core_a.subscribe(), core_b.subscribe());
     let tb_ticket = core_b.snapshot().connection_ticket;
-    assert!(core_a.send(1, CoreCommand::SendFile { ticket: tb_ticket, source_path: big_file }).await.accepted);
+    assert!(
+        core_a
+            .send(
+                1,
+                CoreCommand::SendFile {
+                    ticket: tb_ticket,
+                    source_path: big_file
+                }
+            )
+            .await
+            .accepted
+    );
     let lid_b = wait_offer_id(&mut ev_b).await;
-    assert!(core_b.send(2, CoreCommand::RespondToTransferOffer { local_id: lid_b, accept: true }).await.accepted);
+    assert!(
+        core_b
+            .send(
+                2,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid_b,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
     // Wait until Streaming starts on receiver, then immediately cancel!
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if let Ok(CoreEvent::TransferStateChanged { local_id, state: TransferState::Streaming, .. }) = ev_b.recv().await
+            if let Ok(CoreEvent::TransferStateChanged {
+                local_id,
+                state: TransferState::Streaming,
+                ..
+            }) = ev_b.recv().await
                 && local_id == lid_b
             {
                 return;
             }
         }
-    }).await.unwrap();
-    assert!(core_b.send(3, CoreCommand::CancelTransfer { local_id: lid_b }).await.accepted);
+    })
+    .await
+    .unwrap();
+    assert!(
+        core_b
+            .send(3, CoreCommand::CancelTransfer { local_id: lid_b })
+            .await
+            .accepted
+    );
     let term_b = wait_terminal(&mut ev_b).await;
     let term_a = wait_terminal(&mut ev_a).await;
-    assert!(matches!(term_b, TransferState::Cancelled { .. } | TransferState::Completed { .. }), "got {term_b:?}");
-    assert!(matches!(term_a, TransferState::Cancelled { .. } | TransferState::Completed { .. } | TransferState::CompletionUncertain { .. }), "got {term_a:?}");
+    assert!(
+        matches!(
+            term_b,
+            TransferState::Cancelled { .. } | TransferState::Completed { .. }
+        ),
+        "got {term_b:?}"
+    );
+    assert!(
+        matches!(
+            term_a,
+            TransferState::Cancelled { .. }
+                | TransferState::Completed { .. }
+                | TransferState::CompletionUncertain { .. }
+        ),
+        "got {term_a:?}"
+    );
     if matches!(term_b, TransferState::Cancelled { .. }) {
         assert!(!recv_dir.path().join("midcancel_16m.bin").exists());
     }
     let stg = recv_dir.path().join(STAGING_DIR_NAME);
     if stg.exists() {
-        assert_eq!(std::fs::read_dir(&stg).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(), 0);
+        assert_eq!(
+            std::fs::read_dir(&stg)
+                .unwrap()
+                .filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME)
+                .count(),
+            0
+        );
     }
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(core_a.budget_snapshot(), BudgetSnapshot::default());

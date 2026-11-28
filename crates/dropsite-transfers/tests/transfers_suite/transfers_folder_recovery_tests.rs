@@ -55,7 +55,11 @@ fn stage_verified_folder(
     let val = ValidatedFolderOffer::validate(&[0x33; 32], &offer, &cfg).unwrap();
     let mut dec = StreamingManifestDecoder::new(val, budgets.clone()).unwrap();
     let mut enc = CanonicalManifestEncoder::new(
-        &root_name, &dirs, &m_files, budgets.clone(), MAX_MANIFEST_CHUNK_BYTES,
+        &root_name,
+        &dirs,
+        &m_files,
+        budgets.clone(),
+        MAX_MANIFEST_CHUNK_BYTES,
     )
     .unwrap();
     while let Some(c) = enc.next_chunk().unwrap() {
@@ -72,10 +76,14 @@ fn stage_verified_folder(
         )
         .unwrap();
     let cancel = AtomicBool::new(false);
-    staged.create_manifest_dirs(&manifest, budgets, &cancel, |_| {}).unwrap();
+    staged
+        .create_manifest_dirs(&manifest, budgets, &cancel, |_| {})
+        .unwrap();
     let mut cache = dropsite_transfers::DirHandleCache::new();
     for (entry, (_, data)) in manifest.files().iter().zip(files.iter()) {
-        let (mut f, permit) = staged.create_staged_file_exclusive(&entry.path, &mut cache, budgets).unwrap();
+        let (mut f, permit) = staged
+            .create_staged_file_exclusive(&entry.path, &mut cache, budgets)
+            .unwrap();
         use std::io::Write;
         f.write_all(data).unwrap();
         f.sync_all().unwrap();
@@ -99,8 +107,13 @@ fn test_folder_crash_recovery_pre_rename_post_rename_and_live_lock() {
 
     // 1. Pre-rename abandoned folder staging -> CleanedAbandonedStaging.
     let key_pre = "11111111111111111111111111111111";
-    let (staged_pre, _man_pre, _, _) =
-        stage_verified_folder(&root, &budgets, key_pre, "Abandoned", &[("sub/a.txt", b"abandoned")]);
+    let (staged_pre, _man_pre, _, _) = stage_verified_folder(
+        &root,
+        &budgets,
+        key_pre,
+        "Abandoned",
+        &[("sub/a.txt", b"abandoned")],
+    );
     drop(staged_pre); // Drop without cleanup to simulate pre-rename crash.
     assert_eq!(
         recover_post_finalization_crash(&root, key_pre).unwrap(),
@@ -110,16 +123,33 @@ fn test_folder_crash_recovery_pre_rename_post_rename_and_live_lock() {
 
     // 2. Post-rename crash -> RecoveredCompleted (or RecoveredIdentityUncertain on no-btime FS).
     let key_post = "22222222222222222222222222222222";
-    let (staged_post, man_post, tree_root, file_roots) =
-        stage_verified_folder(&root, &budgets, key_post, "Recovered", &[("sub/a.txt", b"hello-world")]);
+    let (staged_post, man_post, tree_root, file_roots) = stage_verified_folder(
+        &root,
+        &budgets,
+        key_post,
+        "Recovered",
+        &[("sub/a.txt", b"hello-world")],
+    );
     let fin = finalize_folder_durable_with_hooks(
-        &root, staged_post, &man_post, tree_root, &file_roots,
-        DurabilityLevel::FullDirectoryAndFileSync, &budgets, &cancel,
-        FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+        &root,
+        staged_post,
+        &man_post,
+        tree_root,
+        &file_roots,
+        DurabilityLevel::FullDirectoryAndFileSync,
+        &budgets,
+        &cancel,
+        FinalizeFaultHooks {
+            simulate_crash_after_rename: true,
+            ..Default::default()
+        },
         |_| {},
     )
     .unwrap();
-    assert!(matches!(fin, FinalizeOutcome::FinalizedDurabilityUncertain { .. }));
+    assert!(matches!(
+        fin,
+        FinalizeOutcome::FinalizedDurabilityUncertain { .. }
+    ));
     let rec = recover_post_finalization_crash(&root, key_post).unwrap();
     assert!(matches!(
         rec,
@@ -127,13 +157,21 @@ fn test_folder_crash_recovery_pre_rename_post_rename_and_live_lock() {
             | RecoveryOutcome::RecoveredIdentityUncertain { ref final_name, .. }
             if final_name == "Recovered"
     ));
-    assert_eq!(fs::read(recv_dir.join("Recovered/sub/a.txt")).unwrap(), b"hello-world");
+    assert_eq!(
+        fs::read(recv_dir.join("Recovered/sub/a.txt")).unwrap(),
+        b"hello-world"
+    );
     assert!(!recv_dir.join(STAGING_DIR_NAME).join(key_post).exists());
 
     // 3. Live locked sibling staging dir -> SkippedLiveTransfer untouched.
     let key_live = "33333333333333333333333333333333";
-    let (live, _man_live, _, _) =
-        stage_verified_folder(&root, &budgets, key_live, "LiveDir", &[("sub/x.txt", b"live")]);
+    let (live, _man_live, _, _) = stage_verified_folder(
+        &root,
+        &budgets,
+        key_live,
+        "LiveDir",
+        &[("sub/x.txt", b"live")],
+    );
     assert_eq!(
         recover_post_finalization_crash(&root, key_live).unwrap(),
         RecoveryOutcome::SkippedLiveTransfer
@@ -152,15 +190,33 @@ fn test_p1_10_persistent_uncertainty_survives_second_crash_and_isolates_corrupt_
     // 1. Strip `btime_nanos` from finalize.cbor -> first recovery persists CompletedIdentityUncertain
     //    and simulates a SECOND crash before cleanup -> second recovery MUST NOT upgrade to Completed!
     let key_nb = "44444444444444444444444444444444";
-    let (staged_nb, man_nb, tr_nb, fr_nb) =
-        stage_verified_folder(&root, &budgets, key_nb, "NoBtimeDir", &[("sub/f.txt", b"payload")]);
+    let (staged_nb, man_nb, tr_nb, fr_nb) = stage_verified_folder(
+        &root,
+        &budgets,
+        key_nb,
+        "NoBtimeDir",
+        &[("sub/f.txt", b"payload")],
+    );
     let _ = finalize_folder_durable_with_hooks(
-        &root, staged_nb, &man_nb, tr_nb, &fr_nb, DurabilityLevel::FullDirectoryAndFileSync,
-        &budgets, &cancel, FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+        &root,
+        staged_nb,
+        &man_nb,
+        tr_nb,
+        &fr_nb,
+        DurabilityLevel::FullDirectoryAndFileSync,
+        &budgets,
+        &cancel,
+        FinalizeFaultHooks {
+            simulate_crash_after_rename: true,
+            ..Default::default()
+        },
         |_| {},
     )
     .unwrap();
-    let fin_path = recv_dir.join(STAGING_DIR_NAME).join(key_nb).join("finalize.cbor");
+    let fin_path = recv_dir
+        .join(STAGING_DIR_NAME)
+        .join(key_nb)
+        .join("finalize.cbor");
     let mut rec: FolderFinalizationRecord =
         ciborium::from_reader(fs::read(&fin_path).unwrap().as_slice()).unwrap();
     rec.staged_evidence.btime_nanos = None;
@@ -170,7 +226,12 @@ fn test_p1_10_persistent_uncertainty_survives_second_crash_and_isolates_corrupt_
 
     // First recovery crashes right AFTER persisting CompletedIdentityUncertain.
     let err_second_crash = recover_post_finalization_crash_with_hooks(
-        &root, key_nb, RecoveryFaultHooks { simulate_crash_after_phase_persist: true, ..Default::default() },
+        &root,
+        key_nb,
+        RecoveryFaultHooks {
+            simulate_crash_after_phase_persist: true,
+            ..Default::default()
+        },
     );
     assert!(err_second_crash.is_err());
     // Second recovery after crash MUST still report RecoveredIdentityUncertain (never Completed!).
@@ -183,17 +244,41 @@ fn test_p1_10_persistent_uncertainty_survives_second_crash_and_isolates_corrupt_
     // 2. Diverged published tree (root identity matches, file modified after rename):
     //    persists PublishedContentUncertain, preserves destination untouched, survives second crash!
     let key_div = "55555555555555555555555555555555";
-    let (staged_div, man_div, tr_div, fr_div) =
-        stage_verified_folder(&root, &budgets, key_div, "DivergedDir", &[("sub/f.txt", b"original")]);
+    let (staged_div, man_div, tr_div, fr_div) = stage_verified_folder(
+        &root,
+        &budgets,
+        key_div,
+        "DivergedDir",
+        &[("sub/f.txt", b"original")],
+    );
     let _ = finalize_folder_durable_with_hooks(
-        &root, staged_div, &man_div, tr_div, &fr_div, DurabilityLevel::FullDirectoryAndFileSync,
-        &budgets, &cancel, FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+        &root,
+        staged_div,
+        &man_div,
+        tr_div,
+        &fr_div,
+        DurabilityLevel::FullDirectoryAndFileSync,
+        &budgets,
+        &cancel,
+        FinalizeFaultHooks {
+            simulate_crash_after_rename: true,
+            ..Default::default()
+        },
         |_| {},
     )
     .unwrap();
-    fs::write(recv_dir.join("DivergedDir/sub/f.txt"), b"user-edited-after-publish").unwrap();
+    fs::write(
+        recv_dir.join("DivergedDir/sub/f.txt"),
+        b"user-edited-after-publish",
+    )
+    .unwrap();
     let _ = recover_post_finalization_crash_with_hooks(
-        &root, key_div, RecoveryFaultHooks { simulate_crash_after_phase_persist: true, ..Default::default() },
+        &root,
+        key_div,
+        RecoveryFaultHooks {
+            simulate_crash_after_phase_persist: true,
+            ..Default::default()
+        },
     );
     let outcome_div = recover_post_finalization_crash(&root, key_div).unwrap();
     assert!(matches!(
@@ -208,11 +293,26 @@ fn test_p1_10_persistent_uncertainty_survives_second_crash_and_isolates_corrupt_
 
     // 3. Unrelated decoy directory (different identity) + corrupt finalize.cbor -> isolated errors.
     let key_decoy = "66666666666666666666666666666666";
-    let (staged_dec, man_dec, tr_dec, fr_dec) =
-        stage_verified_folder(&root, &budgets, key_decoy, "DecoyDir", &[("sub/f.txt", b"real")]);
+    let (staged_dec, man_dec, tr_dec, fr_dec) = stage_verified_folder(
+        &root,
+        &budgets,
+        key_decoy,
+        "DecoyDir",
+        &[("sub/f.txt", b"real")],
+    );
     let _ = finalize_folder_durable_with_hooks(
-        &root, staged_dec, &man_dec, tr_dec, &fr_dec, DurabilityLevel::FullDirectoryAndFileSync,
-        &budgets, &cancel, FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+        &root,
+        staged_dec,
+        &man_dec,
+        tr_dec,
+        &fr_dec,
+        DurabilityLevel::FullDirectoryAndFileSync,
+        &budgets,
+        &cancel,
+        FinalizeFaultHooks {
+            simulate_crash_after_rename: true,
+            ..Default::default()
+        },
         |_| {},
     )
     .unwrap();
@@ -222,11 +322,21 @@ fn test_p1_10_persistent_uncertainty_survives_second_crash_and_isolates_corrupt_
 
     let key_corrupt = "77777777777777777777777777777777";
     fs::create_dir_all(recv_dir.join(STAGING_DIR_NAME).join(key_corrupt)).unwrap();
-    fs::write(recv_dir.join(STAGING_DIR_NAME).join(key_corrupt).join("finalize.cbor"), b"\xff\xff").unwrap();
+    fs::write(
+        recv_dir
+            .join(STAGING_DIR_NAME)
+            .join(key_corrupt)
+            .join("finalize.cbor"),
+        b"\xff\xff",
+    )
+    .unwrap();
 
     let report = recover_all_finalizing(&root).unwrap();
     assert!(report.errors.iter().any(|(k, _)| k == key_decoy));
     assert!(report.errors.iter().any(|(k, _)| k == key_corrupt));
     // Decoy destination preserved untouched!
-    assert_eq!(fs::read(recv_dir.join("DecoyDir/sub/f.txt")).unwrap(), b"real");
+    assert_eq!(
+        fs::read(recv_dir.join("DecoyDir/sub/f.txt")).unwrap(),
+        b"real"
+    );
 }

@@ -11,7 +11,11 @@ use rustix::process::geteuid;
 use crate::platform::{DurabilityLevel, RenameOutcome, StagedFileEvidence, system_time_to_nanos};
 use crate::{FileIdentity, TransferError};
 
-fn verify_entry_identity(dir: &Dir, name: &str, expected_id: FileIdentity) -> Result<(), TransferError> {
+fn verify_entry_identity(
+    dir: &Dir,
+    name: &str,
+    expected_id: FileIdentity,
+) -> Result<(), TransferError> {
     let fd = openat(
         dir,
         name,
@@ -77,7 +81,9 @@ fn fullfsync_fd(fd: std::os::fd::RawFd) -> Result<bool, TransferError> {
             std::io::Error::last_os_error()
         )));
     }
-    Err(TransferError::Io(format!("macOS F_FULLFSYNC failed: {err}")))
+    Err(TransferError::Io(format!(
+        "macOS F_FULLFSYNC failed: {err}"
+    )))
 }
 
 pub(crate) fn sync_dir_handle(dir: &Dir) -> Result<DurabilityLevel, TransferError> {
@@ -133,7 +139,13 @@ pub(crate) fn atomic_rename_noreplace(
     // SAFETY: `src_fd` and `dst_fd` are live directory FDs (`cap_std::fs::Dir`), and
     // `src_c`/`dst_c` are NUL-terminated C strings. `RENAME_EXCL` enforces atomic no-clobber.
     let rc = unsafe {
-        libc::renameatx_np(src_fd, src_c.as_ptr(), dst_fd, dst_c.as_ptr(), libc::RENAME_EXCL)
+        libc::renameatx_np(
+            src_fd,
+            src_c.as_ptr(),
+            dst_fd,
+            dst_c.as_ptr(),
+            libc::RENAME_EXCL,
+        )
     };
     if rc == 0 {
         // P1-14: Commit boundary crossed! Post-rename verification failure MUST preserve recovery evidence.
@@ -168,12 +180,18 @@ fn verify_dir_entry_identity(
         Mode::empty(),
     )
     .map_err(|e| TransferError::Io(format!("verify confined dir `{name}` failed: {e}")))?;
-    let st = fstat(&fd).map_err(|e| TransferError::Io(format!("fstat dir `{name}` failed: {e}")))?;
+    let st =
+        fstat(&fd).map_err(|e| TransferError::Io(format!("fstat dir `{name}` failed: {e}")))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
-        return Err(TransferError::Io(format!("confined entry `{name}` is not a directory")));
+        return Err(TransferError::Io(format!(
+            "confined entry `{name}` is not a directory"
+        )));
     }
     #[allow(clippy::unnecessary_cast)]
-    let actual = FileIdentity::Unix { dev: st.st_dev as u64, ino: st.st_ino as u64 };
+    let actual = FileIdentity::Unix {
+        dev: st.st_dev as u64,
+        ino: st.st_ino as u64,
+    };
     if actual != expected_id {
         return Err(TransferError::Io(format!(
             "staged directory identity mismatch on `{name}`"
@@ -216,12 +234,15 @@ pub(crate) fn atomic_rename_dir_noreplace(
     let err = std::io::Error::last_os_error();
     match err.raw_os_error() {
         Some(libc::EEXIST) => Ok(RenameOutcome::AlreadyExists),
-        Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL) => Err(
-            TransferError::UnsupportedPlatform(
-                "filesystem does not support macOS renameatx_np(RENAME_EXCL) for directories".into(),
-            ),
-        ),
-        _ => Err(TransferError::Io(format!("renameatx_np(RENAME_EXCL) dir failed: {err}"))),
+        Some(libc::ENOTSUP | libc::ENOSYS | libc::EINVAL) => {
+            Err(TransferError::UnsupportedPlatform(
+                "filesystem does not support macOS renameatx_np(RENAME_EXCL) for directories"
+                    .into(),
+            ))
+        }
+        _ => Err(TransferError::Io(format!(
+            "renameatx_np(RENAME_EXCL) dir failed: {err}"
+        ))),
     }
 }
 

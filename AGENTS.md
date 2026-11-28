@@ -42,7 +42,7 @@ Every change must uphold:
 - **Single ownership:** Never create competing implementations or duplicate authoritative state. UI state is a projection of `CoreSnapshot`.
 - **Resource ownership follows actual resource lifetime:** Cancellation of an awaiting task does not establish termination of the underlying operation.
 - **Regression-first fixes:** Reproduce defects with a failing automated test before applying a fix wherever practical.
-- **Source-size guardrails:** Keep source files ≤ 300 lines; 301–500 lines requires an explicit justification comment or allowlist entry in `scripts/check_repo.py`; > 500 lines requires explicit user approval.
+- **Formatting & source-size guardrails:** Standard Rust formatting (`cargo fmt --all -- --check` with stock `rustfmt` defaults) is mandatory and enforced before source-size checks. Never compress code onto long lines or add custom formatter settings to circumvent line-count thresholds. Decompose modules by responsibility, not arithmetic: ≤ 300 lines is preferred (not mandatory); 301–500 lines is acceptable where the module remains cohesive and readable, with explicit justification in `scripts/check_repo.py`; > 500 lines requires explicit project-owner approval or responsibility-based decomposition.
 - **Dependency & license governance:** All transitive dependencies must remain commercially compatible (`deny.toml`). Audit new dependencies for licensing, advisories, size, and `unsafe` usage.
 - **Observability redaction:** Use structured `tracing` events. Never log private keys, TLS exporter material, SAS codes, file contents, or sensitive paths.
 

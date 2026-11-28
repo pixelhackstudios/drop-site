@@ -63,7 +63,11 @@ pub(crate) async fn handle_command(
             session_id_hex,
             accept,
         } => {
-            let sender = shared.pending_decisions.lock().await.remove(&session_id_hex);
+            let sender = shared
+                .pending_decisions
+                .lock()
+                .await
+                .remove(&session_id_hex);
             match sender {
                 Some(tx) => {
                     if accept {
@@ -140,47 +144,80 @@ pub(crate) async fn handle_command(
                 },
             }
         }
-        CoreCommand::PingTrustedPeer { ticket, seq: ping_seq } => {
-            match ConnectionTicket::decode_string(&ticket) {
-                Ok(t) => match run_trusted_ping(&shared, &t, ping_seq).await {
-                    Ok(msg) => CommandResult {
-                        command_id: id,
-                        accepted: true,
-                        message: msg,
-                    },
-                    Err(e) => CommandResult {
-                        command_id: id,
-                        accepted: false,
-                        message: e.to_string(),
-                    },
+        CoreCommand::PingTrustedPeer {
+            ticket,
+            seq: ping_seq,
+        } => match ConnectionTicket::decode_string(&ticket) {
+            Ok(t) => match run_trusted_ping(&shared, &t, ping_seq).await {
+                Ok(msg) => CommandResult {
+                    command_id: id,
+                    accepted: true,
+                    message: msg,
                 },
                 Err(e) => CommandResult {
                     command_id: id,
                     accepted: false,
                     message: e.to_string(),
                 },
-            }
-        }
-        CoreCommand::SendFile { ticket, source_path } => {
+            },
+            Err(e) => CommandResult {
+                command_id: id,
+                accepted: false,
+                message: e.to_string(),
+            },
+        },
+        CoreCommand::SendFile {
+            ticket,
+            source_path,
+        } => {
             if !shared.config.advertise_single_file_transfer {
-                return CommandResult { command_id: id, accepted: false, message: "single-file transfer capability is disabled in CoreConfig".into() };
+                return CommandResult {
+                    command_id: id,
+                    accepted: false,
+                    message: "single-file transfer capability is disabled in CoreConfig".into(),
+                };
             }
             let t = match ConnectionTicket::decode_string(&ticket) {
                 Ok(t) => t,
-                Err(e) => return CommandResult { command_id: id, accepted: false, message: e.to_string() },
+                Err(e) => {
+                    return CommandResult {
+                        command_id: id,
+                        accepted: false,
+                        message: e.to_string(),
+                    };
+                }
             };
             let prep_permit = match shared.budgets.try_acquire_outbound_preparation() {
                 Ok(p) => p,
-                Err(e) => return CommandResult { command_id: id, accepted: false, message: e.to_string() },
+                Err(e) => {
+                    return CommandResult {
+                        command_id: id,
+                        accepted: false,
+                        message: e.to_string(),
+                    };
+                }
             };
             // Pin source handle off async worker threads BEFORE dialing (INV-FS-05, P2).
             let s_pin = shared.clone();
             let path_pin = source_path.clone();
-            let pin_res = tokio::task::spawn_blocking(move || pin_source_for_send(&s_pin, &path_pin)).await;
+            let pin_res =
+                tokio::task::spawn_blocking(move || pin_source_for_send(&s_pin, &path_pin)).await;
             let (pinned, outboard_bytes) = match pin_res {
                 Ok(Ok(p)) => p,
-                Ok(Err(e)) => return CommandResult { command_id: id, accepted: false, message: e.to_string() },
-                Err(e) => return CommandResult { command_id: id, accepted: false, message: format!("source pin worker failed: {e}") },
+                Ok(Err(e)) => {
+                    return CommandResult {
+                        command_id: id,
+                        accepted: false,
+                        message: e.to_string(),
+                    };
+                }
+                Err(e) => {
+                    return CommandResult {
+                        command_id: id,
+                        accepted: false,
+                        message: format!("source pin worker failed: {e}"),
+                    };
+                }
             };
             // P1-05: Immediately establish Core-owned local_id, snapshot visibility, and
             // cancellation ownership BEFORE spawning network setup or returning CommandResult.
@@ -230,7 +267,18 @@ pub(crate) async fn handle_command(
 
             let s = shared.clone();
             tokio::spawn(async move {
-                run_outbound_transfer(s, t, source_path, pinned, outboard_bytes, transfer_id, view, prep_permit, cancel_rx).await;
+                run_outbound_transfer(
+                    s,
+                    t,
+                    source_path,
+                    pinned,
+                    outboard_bytes,
+                    transfer_id,
+                    view,
+                    prep_permit,
+                    cancel_rx,
+                )
+                .await;
             });
             CommandResult {
                 command_id: id,
@@ -238,9 +286,10 @@ pub(crate) async fn handle_command(
                 message: format!("transfer {local_id} started"),
             }
         }
-        CoreCommand::SendFolder { ticket, source_path } => {
-            handle_send_folder_command(shared, id, ticket, source_path).await
-        }
+        CoreCommand::SendFolder {
+            ticket,
+            source_path,
+        } => handle_send_folder_command(shared, id, ticket, source_path).await,
         CoreCommand::RespondToTransferOffer { local_id, accept } => {
             let ok = shared
                 .transfer_registry

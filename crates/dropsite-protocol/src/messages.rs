@@ -60,10 +60,11 @@ impl ExtCapabilitiesV2 {
                     cap.len()
                 )));
             }
-            if !cap
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_' | b'/'))
-            {
+            if !cap.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'.' | b'-' | b'_' | b'/')
+            }) {
                 return Err(ProtocolError::Violation(
                     "ExtCapabilitiesV2 contains disallowed character".into(),
                 ));

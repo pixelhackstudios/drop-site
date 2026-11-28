@@ -9,13 +9,10 @@ use crate::dir_enum::{
     BoundedChildNames, compute_children_digest, read_sorted_child_names_bounded,
 };
 use crate::platform::{
-    StagedFileEvidence, open_child_dir_nofollow, open_child_file_nofollow,
-    verify_dir_path_identity,
+    StagedFileEvidence, open_child_dir_nofollow, open_child_file_nofollow, verify_dir_path_identity,
 };
 use crate::source_dir_pin::ScannedFolderPlan;
-use crate::{
-    FileIdentity, OpenFilePermit, ResourceBudgetManager, TransferError, ValidatedRelPath,
-};
+use crate::{FileIdentity, OpenFilePermit, ResourceBudgetManager, TransferError, ValidatedRelPath};
 
 /// Single-entry cached parent directory handle bounded to at most 1 retained directory FD + permit
 /// (`Rev 2 Plan §4.3`), dropping the prior handle before opening any replacement so hand-over-hand
@@ -42,7 +39,10 @@ impl DirHandleCache {
     where
         F: FnOnce() -> Result<(Dir, OpenFilePermit), TransferError>,
     {
-        let hit = self.cached.as_ref().is_some_and(|(k, _, _)| k == parent_key);
+        let hit = self
+            .cached
+            .as_ref()
+            .is_some_and(|(k, _, _)| k == parent_key);
         if !hit {
             self.cached = None;
             let (dir, permit) = opener()?;
@@ -187,10 +187,17 @@ impl ScannedFolderPlan {
         let file_strs: usize = self.files.iter().map(|f| f.path.capacity_bytes()).sum();
         let idx_keys: usize = self.dir_identity_index.keys().map(|k| k.capacity()).sum();
         let cap = self.dir_identity_index.capacity();
-        let idx_table = if cap == 0 { 0 } else {
-            ((cap * 8) / 7).next_power_of_two().max(4) * (size_of::<(String, FileIdentity)>() + 1) + 16
+        let idx_table = if cap == 0 {
+            0
+        } else {
+            ((cap * 8) / 7).next_power_of_two().max(4) * (size_of::<(String, FileIdentity)>() + 1)
+                + 16
         };
-        self.root_name.capacity_bytes() + dir_strs + file_strs + idx_keys + idx_table
+        self.root_name.capacity_bytes()
+            + dir_strs
+            + file_strs
+            + idx_keys
+            + idx_table
             + self.dirs.capacity() * size_of::<ValidatedRelPath>()
             + self.dir_meta.capacity() * size_of::<crate::ScannedDirMeta>()
             + self.files.capacity() * size_of::<crate::ManifestFileEntry>()
@@ -239,8 +246,10 @@ pub(crate) fn open_verified_dir_path(
         prefix.push_str(seg);
         let next_permit = budgets.try_acquire_open_file()?;
         let parent_ref = current.as_ref().map_or(pinned_root, |(d, _)| d);
-        let (next_dir, ev) = open_child_dir_nofollow(parent_ref, seg, Some(root_id))
-            .map_err(|e| TransferError::SourceMutated(format!("ancestor dir `{prefix}` invalid: {e}")))?;
+        let (next_dir, ev) =
+            open_child_dir_nofollow(parent_ref, seg, Some(root_id)).map_err(|e| {
+                TransferError::SourceMutated(format!("ancestor dir `{prefix}` invalid: {e}"))
+            })?;
         if let Some(expected_id) = dir_ids.get(&prefix)
             && ev.identity != *expected_id
         {
@@ -259,19 +268,31 @@ fn verify_source_file_unchanged(
     rel: &str,
 ) -> Result<(), TransferError> {
     if actual.identity != expected.identity {
-        return Err(TransferError::SourceMutated(format!("source file `{rel}` replaced (identity changed)")));
+        return Err(TransferError::SourceMutated(format!(
+            "source file `{rel}` replaced (identity changed)"
+        )));
     }
     if actual.nlink != 1 {
-        return Err(TransferError::SourceMutated(format!("source file `{rel}` link count changed (nlink={})", actual.nlink)));
+        return Err(TransferError::SourceMutated(format!(
+            "source file `{rel}` link count changed (nlink={})",
+            actual.nlink
+        )));
     }
     if actual.size != expected.size {
-        return Err(TransferError::SourceMutated(format!("source file `{rel}` size mutated ({} -> {})", expected.size, actual.size)));
+        return Err(TransferError::SourceMutated(format!(
+            "source file `{rel}` size mutated ({} -> {})",
+            expected.size, actual.size
+        )));
     }
     if actual.mtime_nanos != expected.mtime_nanos {
-        return Err(TransferError::SourceMutated(format!("source file `{rel}` mtime changed")));
+        return Err(TransferError::SourceMutated(format!(
+            "source file `{rel}` mtime changed"
+        )));
     }
     if expected.btime_nanos.is_some() && actual.btime_nanos != expected.btime_nanos {
-        return Err(TransferError::SourceMutated(format!("source file `{rel}` birth time changed")));
+        return Err(TransferError::SourceMutated(format!(
+            "source file `{rel}` birth time changed"
+        )));
     }
     Ok(())
 }

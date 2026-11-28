@@ -47,14 +47,20 @@ impl RuntimeShared {
     pub(crate) async fn get_or_open_receive_root(
         &self,
     ) -> Result<Option<Arc<ConfinedReceiveRoot>>, CoreError> {
-        let Some(dir) = self.config.receive_dir.clone() else { return Ok(None); };
+        let Some(dir) = self.config.receive_dir.clone() else {
+            return Ok(None);
+        };
         let mut guard = self.receive_root.lock().await;
         if let Some(root) = guard.as_ref() {
             return Ok(Some(root.clone()));
         }
         let opened = tokio::task::spawn_blocking(move || ConfinedReceiveRoot::open(&dir))
             .await
-            .map_err(|e| CoreError::Transfer(dropsite_transfers::TransferError::Io(format!("open receive root worker panicked: {e}"))))??;
+            .map_err(|e| {
+                CoreError::Transfer(dropsite_transfers::TransferError::Io(format!(
+                    "open receive root worker panicked: {e}"
+                )))
+            })??;
         let arc = Arc::new(opened);
         *guard = Some(arc.clone());
         Ok(Some(arc))
@@ -69,38 +75,70 @@ pub struct CoreHandle {
 }
 
 impl CoreHandle {
-    pub fn snapshot(&self) -> CoreSnapshot { self.shared.snapshot_tx.borrow().clone() }
-    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> { self.shared.event_tx.subscribe() }
-    pub async fn active_pairing_count(&self) -> usize { self.shared.rate_limiter.lock().await.active_count() }
-    pub fn budget_snapshot(&self) -> BudgetSnapshot { self.shared.budgets.snapshot() }
-    pub fn peak_manifest_memory_bytes(&self) -> usize { self.shared.budgets.peak_manifest_memory_bytes() }
+    pub fn snapshot(&self) -> CoreSnapshot {
+        self.shared.snapshot_tx.borrow().clone()
+    }
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
+        self.shared.event_tx.subscribe()
+    }
+    pub async fn active_pairing_count(&self) -> usize {
+        self.shared.rate_limiter.lock().await.active_count()
+    }
+    pub fn budget_snapshot(&self) -> BudgetSnapshot {
+        self.shared.budgets.snapshot()
+    }
+    pub fn peak_manifest_memory_bytes(&self) -> usize {
+        self.shared.budgets.peak_manifest_memory_bytes()
+    }
 
     #[doc(hidden)]
     pub async fn receive_root_cleanup_stats(&self) -> Option<(usize, usize)> {
-        self.shared.receive_root.lock().await.as_ref().map(|r| (r.active_cleanup_handles(), r.peak_cleanup_handles()))
+        self.shared
+            .receive_root
+            .lock()
+            .await
+            .as_ref()
+            .map(|r| (r.active_cleanup_handles(), r.peak_cleanup_handles()))
     }
 
     pub async fn recover_receive_dir(&self) -> Result<RecoveryReport, CoreError> {
         let existing = self.shared.receive_root.lock().await.clone();
         let root_opt = if existing.is_some() {
             existing
-        } else if self.shared.config.receive_dir.as_deref().is_some_and(|d| d.join(STAGING_DIR_NAME).is_dir()) {
+        } else if self
+            .shared
+            .config
+            .receive_dir
+            .as_deref()
+            .is_some_and(|d| d.join(STAGING_DIR_NAME).is_dir())
+        {
             self.shared.get_or_open_receive_root().await?
         } else {
             return Ok(RecoveryReport::default());
         };
         let (report, _) = crate::transfer_io::run_startup_recovery(
-            self.shared.config.receive_dir.clone(), self.shared.budgets.clone(), root_opt,
-        ).await?;
+            self.shared.config.receive_dir.clone(),
+            self.shared.budgets.clone(),
+            root_opt,
+        )
+        .await?;
         Ok(report)
     }
 
     pub async fn send(&self, command_id: u64, cmd: CoreCommand) -> CommandResult {
         let (tx, rx) = oneshot::channel();
         if self.cmd_tx.send((command_id, cmd, tx)).await.is_err() {
-            return CommandResult { command_id, accepted: false, message: "core runtime shut down".into() };
+            return CommandResult {
+                command_id,
+                accepted: false,
+                message: "core runtime shut down".into(),
+            };
         }
-        rx.await.unwrap_or(CommandResult { command_id, accepted: false, message: "core command channel dropped".into() })
+        rx.await.unwrap_or(CommandResult {
+            command_id,
+            accepted: false,
+            message: "core command channel dropped".into(),
+        })
     }
 
     pub async fn shutdown(&self) {
@@ -154,7 +192,10 @@ pub async fn start_core_with_config(
                     }
                     _ => {}
                 }
-                startup_recovery_outcomes.push(StartupRecoveryItem { staging_key, outcome });
+                startup_recovery_outcomes.push(StartupRecoveryItem {
+                    staging_key,
+                    outcome,
+                });
             }
             for (key, err) in report.errors {
                 tracing::warn!(staging_key = %key, error = %err, "startup recovery entry failed");
@@ -169,13 +210,23 @@ pub async fn start_core_with_config(
     let ticket_str = endpoint.connection_ticket()?.encode_string()?;
     let trusted_devices = trust.list_trusted()?;
     let initial = CoreSnapshot {
-        seq: 1, user_id: identity.user_id(), device_id: identity.device_id(),
-        device_label: identity.certificate().device_label.clone(), connection_ticket: ticket_str,
-        discovered_peers: BTreeMap::new(), trusted_devices, pending_pairings: BTreeMap::new(),
-        pending_transfer_offers: BTreeMap::new(), active_transfers: BTreeMap::new(),
-        terminal_transfers: VecDeque::new(), latest_terminal_seq: 0,
-        oldest_retained_terminal_seq: None, evicted_terminal_count: 0,
-        startup_recovery_outcomes, startup_recovery_errors, staging_cleanup_errors: VecDeque::new(),
+        seq: 1,
+        user_id: identity.user_id(),
+        device_id: identity.device_id(),
+        device_label: identity.certificate().device_label.clone(),
+        connection_ticket: ticket_str,
+        discovered_peers: BTreeMap::new(),
+        trusted_devices,
+        pending_pairings: BTreeMap::new(),
+        pending_transfer_offers: BTreeMap::new(),
+        active_transfers: BTreeMap::new(),
+        terminal_transfers: VecDeque::new(),
+        latest_terminal_seq: 0,
+        oldest_retained_terminal_seq: None,
+        evicted_terminal_count: 0,
+        startup_recovery_outcomes,
+        startup_recovery_errors,
+        staging_cleanup_errors: VecDeque::new(),
     };
 
     let free_space = config
@@ -233,12 +284,22 @@ pub async fn start_core_with_config(
                 match ev {
                     DiscoveryEvent::Discovered(ann) => {
                         let p = ann.principal;
-                        let seq = mutate_snapshot(&disc_shared, |st| { st.discovered_peers.insert(p, ann); }).await;
-                        let _ = disc_shared.event_tx.send(CoreEvent::PeerDiscovered { seq, principal: p });
+                        let seq = mutate_snapshot(&disc_shared, |st| {
+                            st.discovered_peers.insert(p, ann);
+                        })
+                        .await;
+                        let _ = disc_shared
+                            .event_tx
+                            .send(CoreEvent::PeerDiscovered { seq, principal: p });
                     }
                     DiscoveryEvent::Expired(p) => {
-                        let seq = mutate_snapshot(&disc_shared, |st| { st.discovered_peers.remove(&p); }).await;
-                        let _ = disc_shared.event_tx.send(CoreEvent::PeerExpired { seq, principal: p });
+                        let seq = mutate_snapshot(&disc_shared, |st| {
+                            st.discovered_peers.remove(&p);
+                        })
+                        .await;
+                        let _ = disc_shared
+                            .event_tx
+                            .send(CoreEvent::PeerExpired { seq, principal: p });
                     }
                 }
             }
@@ -258,7 +319,9 @@ pub async fn start_core_with_config(
                     | CoreCommand::SendFolder { .. }
             ) {
                 let s = cmd_shared.clone();
-                tokio::spawn(async move { let _ = reply.send(handle_command(s, id, cmd).await); });
+                tokio::spawn(async move {
+                    let _ = reply.send(handle_command(s, id, cmd).await);
+                });
                 continue;
             }
             let _ = reply.send(handle_command(cmd_shared.clone(), id, cmd).await);

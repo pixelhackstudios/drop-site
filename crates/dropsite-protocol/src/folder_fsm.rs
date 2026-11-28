@@ -70,8 +70,12 @@ impl ReceiverFolderFsm {
         }
     }
 
-    pub fn phase(&self) -> FolderWirePhase { self.phase }
-    pub fn offer_commitment(&self) -> Option<[u8; 32]> { self.offer_commitment }
+    pub fn phase(&self) -> FolderWirePhase {
+        self.phase
+    }
+    pub fn offer_commitment(&self) -> Option<[u8; 32]> {
+        self.offer_commitment
+    }
 
     pub fn on_offer(&mut self, offer: FolderOffer) -> Result<[u8; 32], ProtocolError> {
         self.expect_phase(FolderWirePhase::AwaitingOffer, "FolderOffer")?;
@@ -96,11 +100,17 @@ impl ReceiverFolderFsm {
         self.expect_phase(FolderWirePhase::AwaitingConsent, "local reject")?;
         let transfer_id = self.require_offer()?.transfer_id;
         self.phase = FolderWirePhase::Rejected;
-        Ok(FolderReject { transfer_id, reason })
+        Ok(FolderReject {
+            transfer_id,
+            reason,
+        })
     }
 
     /// Validate a sequential, non-empty manifest chunk. Returns `true` when the terminal chunk arrives.
-    pub fn on_manifest_chunk(&mut self, chunk: &FolderManifestChunk) -> Result<bool, ProtocolError> {
+    pub fn on_manifest_chunk(
+        &mut self,
+        chunk: &FolderManifestChunk,
+    ) -> Result<bool, ProtocolError> {
         self.expect_phase(FolderWirePhase::AwaitingManifest, "FolderManifestChunk")?;
         let offer = self.require_offer()?;
         check_id(offer.transfer_id, chunk.transfer_id)?;
@@ -121,7 +131,9 @@ impl ReceiverFolderFsm {
             .checked_add(chunk.data.len() as u64)
             .ok_or_else(|| ProtocolError::Violation("manifest byte count overflow".into()))?;
         if next_total > offer.manifest_bytes {
-            return Err(ProtocolError::Violation("manifest chunks exceed declared manifest_bytes".into()));
+            return Err(ProtocolError::Violation(
+                "manifest chunks exceed declared manifest_bytes".into(),
+            ));
         }
         if chunk.is_last != (next_total == offer.manifest_bytes) {
             return Err(ProtocolError::Violation(
@@ -136,27 +148,38 @@ impl ReceiverFolderFsm {
         Ok(chunk.is_last)
     }
 
-    pub fn on_local_stage_progress(&mut self, dirs_created: u64) -> Result<FolderStageProgress, ProtocolError> {
+    pub fn on_local_stage_progress(
+        &mut self,
+        dirs_created: u64,
+    ) -> Result<FolderStageProgress, ProtocolError> {
         self.expect_phase(FolderWirePhase::StagingDirs, "local stage progress")?;
         let (transfer_id, dir_count) = {
             let offer = self.require_offer()?;
             (offer.transfer_id, offer.dir_count)
         };
         if dirs_created <= self.last_dirs_created || dirs_created > dir_count {
-            return Err(ProtocolError::Violation("invalid FolderStageProgress dirs_created".into()));
+            return Err(ProtocolError::Violation(
+                "invalid FolderStageProgress dirs_created".into(),
+            ));
         }
         self.last_dirs_created = dirs_created;
-        Ok(FolderStageProgress { transfer_id, dirs_created })
+        Ok(FolderStageProgress {
+            transfer_id,
+            dirs_created,
+        })
     }
 
     pub fn on_local_start(&mut self) -> Result<FolderStart, ProtocolError> {
         self.expect_phase(FolderWirePhase::StagingDirs, "local start")?;
         let transfer_id = self.require_offer()?.transfer_id;
-        let offer_commitment = self.offer_commitment.ok_or_else(|| {
-            ProtocolError::Violation("missing offer_commitment at start".into())
-        })?;
+        let offer_commitment = self
+            .offer_commitment
+            .ok_or_else(|| ProtocolError::Violation("missing offer_commitment at start".into()))?;
         self.phase = FolderWirePhase::Streaming;
-        Ok(FolderStart { transfer_id, offer_commitment })
+        Ok(FolderStart {
+            transfer_id,
+            offer_commitment,
+        })
     }
 
     /// Validate sender lazy per-file preparation liveness against declared `file_size`.
@@ -169,26 +192,39 @@ impl ReceiverFolderFsm {
         let offer = self.require_offer()?;
         check_id(offer.transfer_id, msg.transfer_id)?;
         if self.last_entries_audited > 0 {
-            return Err(ProtocolError::Violation("PrepareProgress forbidden after AuditProgress".into()));
+            return Err(ProtocolError::Violation(
+                "PrepareProgress forbidden after AuditProgress".into(),
+            ));
         }
         if msg.entry_index >= offer.file_count || msg.file_hashed_bytes > file_size {
-            return Err(ProtocolError::Violation("FolderPrepareProgress out of bounds".into()));
+            return Err(ProtocolError::Violation(
+                "FolderPrepareProgress out of bounds".into(),
+            ));
         }
         let step_ok = match self.last_prep {
             Some((prev_idx, _)) if msg.entry_index < prev_idx => {
-                return Err(ProtocolError::Violation("PrepareProgress entry_index moved backwards".into()));
+                return Err(ProtocolError::Violation(
+                    "PrepareProgress entry_index moved backwards".into(),
+                ));
             }
             Some((prev_idx, prev_bytes)) if msg.entry_index == prev_idx => {
                 if msg.file_hashed_bytes <= prev_bytes {
-                    return Err(ProtocolError::Violation("PrepareProgress must strictly increase".into()));
+                    return Err(ProtocolError::Violation(
+                        "PrepareProgress must strictly increase".into(),
+                    ));
                 }
                 let delta = msg.file_hashed_bytes - prev_bytes;
                 delta >= MIN_PREPARE_PROGRESS_STEP_BYTES || msg.file_hashed_bytes == file_size
             }
-            _ => msg.file_hashed_bytes >= MIN_PREPARE_PROGRESS_STEP_BYTES || msg.file_hashed_bytes == file_size,
+            _ => {
+                msg.file_hashed_bytes >= MIN_PREPARE_PROGRESS_STEP_BYTES
+                    || msg.file_hashed_bytes == file_size
+            }
         };
         if !step_ok {
-            return Err(ProtocolError::Violation("PrepareProgress step below 16 KiB minimum".into()));
+            return Err(ProtocolError::Violation(
+                "PrepareProgress step below 16 KiB minimum".into(),
+            ));
         }
         self.last_prep = Some((msg.entry_index, msg.file_hashed_bytes));
         Ok(())
@@ -202,7 +238,8 @@ impl ReceiverFolderFsm {
         let max_entries = offer.total_entries()?;
         if msg.entries_audited <= self.last_entries_audited || msg.entries_audited > max_entries {
             return Err(ProtocolError::Violation(
-                "FolderAuditProgress entries_audited must strictly increase within total entries".into(),
+                "FolderAuditProgress entries_audited must strictly increase within total entries"
+                    .into(),
             ));
         }
         self.last_entries_audited = msg.entries_audited;
@@ -216,17 +253,25 @@ impl ReceiverFolderFsm {
         Ok(())
     }
 
-    pub fn on_local_finalize_progress(&mut self, dirs_synced: u64) -> Result<FolderFinalizeProgress, ProtocolError> {
+    pub fn on_local_finalize_progress(
+        &mut self,
+        dirs_synced: u64,
+    ) -> Result<FolderFinalizeProgress, ProtocolError> {
         self.expect_phase(FolderWirePhase::Finalizing, "local finalize progress")?;
         let (transfer_id, max_dirs) = {
             let offer = self.require_offer()?;
             (offer.transfer_id, offer.dir_count.saturating_add(1))
         };
         if dirs_synced <= self.last_dirs_synced || dirs_synced > max_dirs {
-            return Err(ProtocolError::Violation("invalid FolderFinalizeProgress dirs_synced".into()));
+            return Err(ProtocolError::Violation(
+                "invalid FolderFinalizeProgress dirs_synced".into(),
+            ));
         }
         self.last_dirs_synced = dirs_synced;
-        Ok(FolderFinalizeProgress { transfer_id, dirs_synced })
+        Ok(FolderFinalizeProgress {
+            transfer_id,
+            dirs_synced,
+        })
     }
 
     pub fn on_durably_finalized(
@@ -256,25 +301,37 @@ impl ReceiverFolderFsm {
 
     pub fn on_remote_cancel(&mut self, msg: &FolderCancel) -> Result<(), ProtocolError> {
         if self.phase.is_terminal() {
-            return Err(ProtocolError::Violation("received FolderCancel in terminal state".into()));
+            return Err(ProtocolError::Violation(
+                "received FolderCancel in terminal state".into(),
+            ));
         }
         check_id(self.require_offer()?.transfer_id, msg.transfer_id)?;
         self.phase = FolderWirePhase::Cancelled;
         Ok(())
     }
 
-    pub fn on_local_cancel(&mut self, reason: TransferCancelReason) -> Result<FolderCancel, ProtocolError> {
+    pub fn on_local_cancel(
+        &mut self,
+        reason: TransferCancelReason,
+    ) -> Result<FolderCancel, ProtocolError> {
         if self.phase.is_terminal() {
-            return Err(ProtocolError::Violation("cannot cancel folder transfer in terminal state".into()));
+            return Err(ProtocolError::Violation(
+                "cannot cancel folder transfer in terminal state".into(),
+            ));
         }
         let transfer_id = self.require_offer()?.transfer_id;
         self.phase = FolderWirePhase::Cancelled;
-        Ok(FolderCancel { transfer_id, reason })
+        Ok(FolderCancel {
+            transfer_id,
+            reason,
+        })
     }
 
     pub fn on_remote_error(&mut self, msg: &FolderErrorFrame) -> Result<(), ProtocolError> {
         if self.phase.is_terminal() {
-            return Err(ProtocolError::Violation("received FolderError in terminal state".into()));
+            return Err(ProtocolError::Violation(
+                "received FolderError in terminal state".into(),
+            ));
         }
         if let (Some(offer), Some(id)) = (&self.offer, msg.transfer_id) {
             check_id(offer.transfer_id, id)?;
@@ -284,7 +341,9 @@ impl ReceiverFolderFsm {
     }
 
     fn require_offer(&self) -> Result<&FolderOffer, ProtocolError> {
-        self.offer.as_ref().ok_or_else(|| ProtocolError::Violation("no FolderOffer recorded".into()))
+        self.offer
+            .as_ref()
+            .ok_or_else(|| ProtocolError::Violation("no FolderOffer recorded".into()))
     }
 
     fn expect_phase(&self, expected: FolderWirePhase, action: &str) -> Result<(), ProtocolError> {

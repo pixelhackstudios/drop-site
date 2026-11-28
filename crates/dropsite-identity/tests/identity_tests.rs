@@ -88,12 +88,20 @@ fn test_trust_store_device_specific_persistence_and_revocation() {
             .expect("trust");
         assert!(store.is_trusted(&id_a.device_id()).expect("trusted"));
         // INV-SEC-04: another DeviceId claiming same UserId is NOT automatically trusted.
-        assert!(!store.is_trusted(&other_device_same_user).expect("untrusted"));
+        assert!(
+            !store
+                .is_trusted(&other_device_same_user)
+                .expect("untrusted")
+        );
     }
 
     // Reopen from disk and verify persistence + revocation.
     let reopened = FileTrustStore::open(&path).expect("reopen");
-    assert!(reopened.is_trusted(&id_a.device_id()).expect("still trusted"));
+    assert!(
+        reopened
+            .is_trusted(&id_a.device_id())
+            .expect("still trusted")
+    );
     assert!(reopened.revoke_device(&id_a.device_id()).expect("revoke"));
     assert!(!reopened.is_trusted(&id_a.device_id()).expect("revoked"));
 }

@@ -1,7 +1,9 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dropsite_core::wire::{read_cbor_frame, run_identity_handshake, write_cbor_frame, write_stream_kind};
+use dropsite_core::wire::{
+    read_cbor_frame, run_identity_handshake, write_cbor_frame, write_stream_kind,
+};
 use dropsite_core::{CoreCommand, CoreEvent, PairingRateLimiter, start_core};
 use dropsite_identity::{
     DeviceId, EncryptedFileSecretStore, FileTrustStore, LocalIdentity, SecretBytes, SecretStore,
@@ -69,42 +71,97 @@ async fn test_mutual_pairing_grants_durable_trust_and_survives_restart() {
     let trust_a = Arc::new(FileTrustStore::open(dir_a.path().join("trust.cbor")).unwrap());
     let trust_b = Arc::new(FileTrustStore::open(dir_b.path().join("trust.cbor")).unwrap());
 
-    let core_a = start_core(ks_a.load_identity().unwrap().unwrap(), trust_a.clone(), test_transport_cfg())
-        .await
-        .unwrap();
-    let core_b = start_core(ks_b.load_identity().unwrap().unwrap(), trust_b.clone(), test_transport_cfg())
-        .await
-        .unwrap();
+    let core_a = start_core(
+        ks_a.load_identity().unwrap().unwrap(),
+        trust_a.clone(),
+        test_transport_cfg(),
+    )
+    .await
+    .unwrap();
+    let core_b = start_core(
+        ks_b.load_identity().unwrap().unwrap(),
+        trust_b.clone(),
+        test_transport_cfg(),
+    )
+    .await
+    .unwrap();
 
     // Untrusted peer cannot pass trusted control ping before pairing.
     let ticket_b = core_b.snapshot().connection_ticket;
-    let pre_ping = core_a.send(1, CoreCommand::PingTrustedPeer { ticket: ticket_b.clone(), seq: 1 }).await;
+    let pre_ping = core_a
+        .send(
+            1,
+            CoreCommand::PingTrustedPeer {
+                ticket: ticket_b.clone(),
+                seq: 1,
+            },
+        )
+        .await;
     assert!(!pre_ping.accepted);
 
     let mut ev_a = core_a.subscribe();
     let mut ev_b = core_b.subscribe();
-    let start_res = core_a.send(2, CoreCommand::PairWithTicket { ticket: ticket_b.clone() }).await;
+    let start_res = core_a
+        .send(
+            2,
+            CoreCommand::PairWithTicket {
+                ticket: ticket_b.clone(),
+            },
+        )
+        .await;
     assert!(start_res.accepted);
 
-    let ((sid_a, sas_a), (sid_b, sas_b)) =
-        tokio::join!(next_pairing_prompt(&mut ev_a), next_pairing_prompt(&mut ev_b));
-    assert_eq!(sas_a, sas_b, "both peers must compute identical 6-digit SAS");
+    let ((sid_a, sas_a), (sid_b, sas_b)) = tokio::join!(
+        next_pairing_prompt(&mut ev_a),
+        next_pairing_prompt(&mut ev_b)
+    );
+    assert_eq!(
+        sas_a, sas_b,
+        "both peers must compute identical 6-digit SAS"
+    );
     assert_eq!(sid_a, sid_b);
 
     // Confirm on BOTH peers -> durable trust granted.
     let (r_a, r_b) = tokio::join!(
-        core_a.send(3, CoreCommand::RespondToPairing { session_id_hex: sid_a, accept: true }),
-        core_b.send(4, CoreCommand::RespondToPairing { session_id_hex: sid_b, accept: true }),
+        core_a.send(
+            3,
+            CoreCommand::RespondToPairing {
+                session_id_hex: sid_a,
+                accept: true
+            }
+        ),
+        core_b.send(
+            4,
+            CoreCommand::RespondToPairing {
+                session_id_hex: sid_b,
+                accept: true
+            }
+        ),
     );
     assert!(r_a.accepted && r_b.accepted);
-    let (done_a, done_b) = tokio::join!(wait_for_pairing_done(&mut ev_a), wait_for_pairing_done(&mut ev_b));
+    let (done_a, done_b) = tokio::join!(
+        wait_for_pairing_done(&mut ev_a),
+        wait_for_pairing_done(&mut ev_b)
+    );
     assert!(done_a && done_b);
 
     assert!(trust_a.is_trusted(&id_b.device_id()).unwrap());
     assert!(trust_b.is_trusted(&id_a.device_id()).unwrap());
 
-    let ping_ok = core_a.send(5, CoreCommand::PingTrustedPeer { ticket: ticket_b, seq: 42 }).await;
-    assert!(ping_ok.accepted, "trusted ping should succeed: {}", ping_ok.message);
+    let ping_ok = core_a
+        .send(
+            5,
+            CoreCommand::PingTrustedPeer {
+                ticket: ticket_b,
+                seq: 42,
+            },
+        )
+        .await;
+    assert!(
+        ping_ok.accepted,
+        "trusted ping should succeed: {}",
+        ping_ok.message
+    );
 
     core_a.shutdown().await;
     core_b.shutdown().await;
@@ -123,33 +180,76 @@ async fn test_rejection_and_interrupted_confirmation_grant_no_trust() {
     let trust_a = Arc::new(FileTrustStore::ephemeral());
     let trust_b = Arc::new(FileTrustStore::ephemeral());
 
-    let core_a = start_core(id_a, trust_a.clone(), test_transport_cfg()).await.unwrap();
-    let core_b = start_core(id_b, trust_b.clone(), test_transport_cfg()).await.unwrap();
+    let core_a = start_core(id_a, trust_a.clone(), test_transport_cfg())
+        .await
+        .unwrap();
+    let core_b = start_core(id_b, trust_b.clone(), test_transport_cfg())
+        .await
+        .unwrap();
     let ticket_b = core_b.snapshot().connection_ticket;
 
     // Case 1: Alice accepts, Bob rejects -> NEITHER grants durable trust.
     let mut ev_a = core_a.subscribe();
     let mut ev_b = core_b.subscribe();
-    core_a.send(1, CoreCommand::PairWithTicket { ticket: ticket_b.clone() }).await;
-    let ((sid_a, _), (sid_b, _)) =
-        tokio::join!(next_pairing_prompt(&mut ev_a), next_pairing_prompt(&mut ev_b));
-    let _ = tokio::join!(
-        core_a.send(2, CoreCommand::RespondToPairing { session_id_hex: sid_a, accept: true }),
-        core_b.send(3, CoreCommand::RespondToPairing { session_id_hex: sid_b, accept: false }),
+    core_a
+        .send(
+            1,
+            CoreCommand::PairWithTicket {
+                ticket: ticket_b.clone(),
+            },
+        )
+        .await;
+    let ((sid_a, _), (sid_b, _)) = tokio::join!(
+        next_pairing_prompt(&mut ev_a),
+        next_pairing_prompt(&mut ev_b)
     );
-    let (done_a, done_b) = tokio::join!(wait_for_pairing_done(&mut ev_a), wait_for_pairing_done(&mut ev_b));
+    let _ = tokio::join!(
+        core_a.send(
+            2,
+            CoreCommand::RespondToPairing {
+                session_id_hex: sid_a,
+                accept: true
+            }
+        ),
+        core_b.send(
+            3,
+            CoreCommand::RespondToPairing {
+                session_id_hex: sid_b,
+                accept: false
+            }
+        ),
+    );
+    let (done_a, done_b) = tokio::join!(
+        wait_for_pairing_done(&mut ev_a),
+        wait_for_pairing_done(&mut ev_b)
+    );
     assert!(!done_a && !done_b);
     assert!(trust_a.list_trusted().unwrap().is_empty());
     assert!(trust_b.list_trusted().unwrap().is_empty());
 
     // Case 2: Alice accepts locally, Bob shuts down before responding -> Alice gets CommitUncertain, NO durable trust!
-    core_a.send(4, CoreCommand::PairWithTicket { ticket: ticket_b }).await;
-    let ((sid_a2, _), _) =
-        tokio::join!(next_pairing_prompt(&mut ev_a), next_pairing_prompt(&mut ev_b));
-    core_a.send(5, CoreCommand::RespondToPairing { session_id_hex: sid_a2, accept: true }).await;
+    core_a
+        .send(4, CoreCommand::PairWithTicket { ticket: ticket_b })
+        .await;
+    let ((sid_a2, _), _) = tokio::join!(
+        next_pairing_prompt(&mut ev_a),
+        next_pairing_prompt(&mut ev_b)
+    );
+    core_a
+        .send(
+            5,
+            CoreCommand::RespondToPairing {
+                session_id_hex: sid_a2,
+                accept: true,
+            },
+        )
+        .await;
     core_b.shutdown().await;
     let done_a2 = wait_for_pairing_done(&mut ev_a).await;
-    assert!(!done_a2, "interrupted confirmation must NOT grant durable trust");
+    assert!(
+        !done_a2,
+        "interrupted confirmation must NOT grant durable trust"
+    );
     assert!(trust_a.list_trusted().unwrap().is_empty());
     core_a.shutdown().await;
 }
@@ -162,38 +262,128 @@ async fn test_asymmetric_trust_detection_and_repair_recovery() {
     let trust_a = Arc::new(FileTrustStore::ephemeral());
     let trust_b = Arc::new(FileTrustStore::ephemeral());
 
-    let core_a = start_core(id_a, trust_a.clone(), test_transport_cfg()).await.unwrap();
-    let core_b = start_core(id_b, trust_b.clone(), test_transport_cfg()).await.unwrap();
+    let core_a = start_core(id_a, trust_a.clone(), test_transport_cfg())
+        .await
+        .unwrap();
+    let core_b = start_core(id_b, trust_b.clone(), test_transport_cfg())
+        .await
+        .unwrap();
     let ticket_b = core_b.snapshot().connection_ticket;
 
     // Pair initially.
     let mut ev_a = core_a.subscribe();
     let mut ev_b = core_b.subscribe();
-    core_a.send(1, CoreCommand::PairWithTicket { ticket: ticket_b.clone() }).await;
-    let ((sa, _), (sb, _)) = tokio::join!(next_pairing_prompt(&mut ev_a), next_pairing_prompt(&mut ev_b));
-    let _ = tokio::join!(
-        core_a.send(2, CoreCommand::RespondToPairing { session_id_hex: sa, accept: true }),
-        core_b.send(3, CoreCommand::RespondToPairing { session_id_hex: sb, accept: true }),
+    core_a
+        .send(
+            1,
+            CoreCommand::PairWithTicket {
+                ticket: ticket_b.clone(),
+            },
+        )
+        .await;
+    let ((sa, _), (sb, _)) = tokio::join!(
+        next_pairing_prompt(&mut ev_a),
+        next_pairing_prompt(&mut ev_b)
     );
-    assert!(tokio::join!(wait_for_pairing_done(&mut ev_a), wait_for_pairing_done(&mut ev_b)) == (true, true));
+    let _ = tokio::join!(
+        core_a.send(
+            2,
+            CoreCommand::RespondToPairing {
+                session_id_hex: sa,
+                accept: true
+            }
+        ),
+        core_b.send(
+            3,
+            CoreCommand::RespondToPairing {
+                session_id_hex: sb,
+                accept: true
+            }
+        ),
+    );
+    assert!(
+        tokio::join!(
+            wait_for_pairing_done(&mut ev_a),
+            wait_for_pairing_done(&mut ev_b)
+        ) == (true, true)
+    );
 
     // Simulate asymmetric trust: Bob revokes Alice while Alice still trusts Bob.
-    assert!(core_b.send(4, CoreCommand::RevokeTrust { device_id: dev_a_id }).await.accepted);
-    let ping = core_a.send(5, CoreCommand::PingTrustedPeer { ticket: ticket_b.clone(), seq: 7 }).await;
+    assert!(
+        core_b
+            .send(
+                4,
+                CoreCommand::RevokeTrust {
+                    device_id: dev_a_id
+                }
+            )
+            .await
+            .accepted
+    );
+    let ping = core_a
+        .send(
+            5,
+            CoreCommand::PingTrustedPeer {
+                ticket: ticket_b.clone(),
+                seq: 7,
+            },
+        )
+        .await;
     assert!(!ping.accepted);
-    assert!(ping.message.contains("does not trust"), "got: {}", ping.message);
+    assert!(
+        ping.message.contains("does not trust"),
+        "got: {}",
+        ping.message
+    );
 
     // Re-pair recovers mutual trust cleanly.
-    core_a.send(6, CoreCommand::PairWithTicket { ticket: ticket_b.clone() }).await;
-    let ((sa2, sas1), (sb2, sas2)) =
-        tokio::join!(next_pairing_prompt(&mut ev_a), next_pairing_prompt(&mut ev_b));
+    core_a
+        .send(
+            6,
+            CoreCommand::PairWithTicket {
+                ticket: ticket_b.clone(),
+            },
+        )
+        .await;
+    let ((sa2, sas1), (sb2, sas2)) = tokio::join!(
+        next_pairing_prompt(&mut ev_a),
+        next_pairing_prompt(&mut ev_b)
+    );
     assert_eq!(sas1, sas2);
     let _ = tokio::join!(
-        core_a.send(7, CoreCommand::RespondToPairing { session_id_hex: sa2, accept: true }),
-        core_b.send(8, CoreCommand::RespondToPairing { session_id_hex: sb2, accept: true }),
+        core_a.send(
+            7,
+            CoreCommand::RespondToPairing {
+                session_id_hex: sa2,
+                accept: true
+            }
+        ),
+        core_b.send(
+            8,
+            CoreCommand::RespondToPairing {
+                session_id_hex: sb2,
+                accept: true
+            }
+        ),
     );
-    assert!(tokio::join!(wait_for_pairing_done(&mut ev_a), wait_for_pairing_done(&mut ev_b)) == (true, true));
-    assert!(core_a.send(9, CoreCommand::PingTrustedPeer { ticket: ticket_b, seq: 8 }).await.accepted);
+    assert!(
+        tokio::join!(
+            wait_for_pairing_done(&mut ev_a),
+            wait_for_pairing_done(&mut ev_b)
+        ) == (true, true)
+    );
+    assert!(
+        core_a
+            .send(
+                9,
+                CoreCommand::PingTrustedPeer {
+                    ticket: ticket_b,
+                    seq: 8
+                }
+            )
+            .await
+            .accepted
+    );
 
     core_a.shutdown().await;
     core_b.shutdown().await;
@@ -203,34 +393,60 @@ async fn test_asymmetric_trust_detection_and_repair_recovery() {
 async fn test_hostile_peer_commitment_tampering_and_rate_limiting() {
     let victim_id = LocalIdentity::generate("victim").unwrap();
     let victim_trust = Arc::new(FileTrustStore::ephemeral());
-    let victim_core = start_core(victim_id, victim_trust.clone(), test_transport_cfg()).await.unwrap();
-    let ticket = ConnectionTicket::decode_string(&victim_core.snapshot().connection_ticket).unwrap();
+    let victim_core = start_core(victim_id, victim_trust.clone(), test_transport_cfg())
+        .await
+        .unwrap();
+    let ticket =
+        ConnectionTicket::decode_string(&victim_core.snapshot().connection_ticket).unwrap();
 
     // Hostile peer completes IdentityHandshake, sends valid PairCommit, reads PairChallenge,
     // then sends a TAMPERED r_i in PairReveal attempting to grind the SAS!
     let attacker_ep = IrohEndpoint::bind(test_transport_cfg()).await.unwrap();
     let attacker_id = LocalIdentity::generate("hostile").unwrap();
     let conn = attacker_ep.connect_ticket(&ticket).await.unwrap();
-    let verified = run_identity_handshake(&conn, attacker_ep.local_principal(), &attacker_id, HandshakeRole::Initiator)
-        .await
-        .unwrap();
+    let verified = run_identity_handshake(
+        &conn,
+        attacker_ep.local_principal(),
+        &attacker_id,
+        HandshakeRole::Initiator,
+    )
+    .await
+    .unwrap();
 
     let (mut send, mut recv) = conn.open_bi().await.unwrap();
-    write_stream_kind(&mut send, STREAM_KIND_PAIRING).await.unwrap();
+    write_stream_kind(&mut send, STREAM_KIND_PAIRING)
+        .await
+        .unwrap();
     let sid = [0x99u8; 16];
     let r_i = [0x11u8; 32];
     let commit_i = pair_commit_hash(&verified.h_id, &sid, &r_i).unwrap();
-    write_cbor_frame(&mut send, &PairCommit { pair_session_id: sid, commit_i }, MAX_HANDSHAKE_FRAME_BYTES)
+    write_cbor_frame(
+        &mut send,
+        &PairCommit {
+            pair_session_id: sid,
+            commit_i,
+        },
+        MAX_HANDSHAKE_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
+    let _challenge: PairChallenge = read_cbor_frame(&mut recv, MAX_HANDSHAKE_FRAME_BYTES)
         .await
         .unwrap();
-    let _challenge: PairChallenge = read_cbor_frame(&mut recv, MAX_HANDSHAKE_FRAME_BYTES).await.unwrap();
 
     // Substitute tampered r_i' -> Responder MUST reject and never prompt or trust.
     let mut tampered_r_i = r_i;
     tampered_r_i[0] ^= 0xFF;
-    write_cbor_frame(&mut send, &PairReveal { pair_session_id: sid, r_i: tampered_r_i }, MAX_HANDSHAKE_FRAME_BYTES)
-        .await
-        .unwrap();
+    write_cbor_frame(
+        &mut send,
+        &PairReveal {
+            pair_session_id: sid,
+            r_i: tampered_r_i,
+        },
+        MAX_HANDSHAKE_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
     let _ = send.finish();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(victim_trust.list_trusted().unwrap().is_empty());
@@ -271,27 +487,65 @@ async fn test_tracing_redacts_secrets_and_sas_codes() {
         let b = buf.clone();
         move || b.clone()
     };
-    let subscriber = tracing_subscriber::fmt().with_writer(make).with_ansi(false).finish();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(make)
+        .with_ansi(false)
+        .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
 
     let id_a = LocalIdentity::generate("log-a").unwrap();
     let id_b = LocalIdentity::generate("log-b").unwrap();
-    let core_a = start_core(id_a, Arc::new(FileTrustStore::ephemeral()), test_transport_cfg()).await.unwrap();
-    let core_b = start_core(id_b, Arc::new(FileTrustStore::ephemeral()), test_transport_cfg()).await.unwrap();
+    let core_a = start_core(
+        id_a,
+        Arc::new(FileTrustStore::ephemeral()),
+        test_transport_cfg(),
+    )
+    .await
+    .unwrap();
+    let core_b = start_core(
+        id_b,
+        Arc::new(FileTrustStore::ephemeral()),
+        test_transport_cfg(),
+    )
+    .await
+    .unwrap();
     let ticket_b = core_b.snapshot().connection_ticket;
 
     let mut ev_a = core_a.subscribe();
     let mut ev_b = core_b.subscribe();
-    core_a.send(1, CoreCommand::PairWithTicket { ticket: ticket_b }).await;
-    let ((sa, sas_a), (sb, _)) = tokio::join!(next_pairing_prompt(&mut ev_a), next_pairing_prompt(&mut ev_b));
-    let _ = tokio::join!(
-        core_a.send(2, CoreCommand::RespondToPairing { session_id_hex: sa, accept: true }),
-        core_b.send(3, CoreCommand::RespondToPairing { session_id_hex: sb, accept: true }),
+    core_a
+        .send(1, CoreCommand::PairWithTicket { ticket: ticket_b })
+        .await;
+    let ((sa, sas_a), (sb, _)) = tokio::join!(
+        next_pairing_prompt(&mut ev_a),
+        next_pairing_prompt(&mut ev_b)
     );
-    let _ = tokio::join!(wait_for_pairing_done(&mut ev_a), wait_for_pairing_done(&mut ev_b));
+    let _ = tokio::join!(
+        core_a.send(
+            2,
+            CoreCommand::RespondToPairing {
+                session_id_hex: sa,
+                accept: true
+            }
+        ),
+        core_b.send(
+            3,
+            CoreCommand::RespondToPairing {
+                session_id_hex: sb,
+                accept: true
+            }
+        ),
+    );
+    let _ = tokio::join!(
+        wait_for_pairing_done(&mut ev_a),
+        wait_for_pairing_done(&mut ev_b)
+    );
     core_a.shutdown().await;
     core_b.shutdown().await;
 
     let logs = String::from_utf8_lossy(&buf.0.lock().unwrap()).to_string();
-    assert!(!logs.contains(&sas_a), "INV-OBS-01 violation: SAS code leaked into tracing logs: {logs}");
+    assert!(
+        !logs.contains(&sas_a),
+        "INV-OBS-01 violation: SAS code leaked into tracing logs: {logs}"
+    );
 }

@@ -12,9 +12,7 @@ use crate::platform::{
     open_child_file_rw_nofollow, sync_dir_handle, verify_staging_dir_security,
 };
 use crate::source_dir_pin::DirHandleCache;
-use crate::{
-    FileIdentity, OpenFilePermit, ResourceBudgetManager, TransferError, ValidatedRelPath,
-};
+use crate::{FileIdentity, OpenFilePermit, ResourceBudgetManager, TransferError, ValidatedRelPath};
 
 pub use crate::folder_recovery_manifest::persist_recovery_manifest;
 
@@ -94,9 +92,9 @@ impl ConfinedReceiveRoot {
                     ));
                 }
             };
-            lock_file
-                .try_lock()
-                .map_err(|e| TransferError::Io(format!("acquire folder staging lock failed: {e}")))?;
+            lock_file.try_lock().map_err(|e| {
+                TransferError::Io(format!("acquire folder staging lock failed: {e}"))
+            })?;
 
             create_dir_restricted(&transfer_dir, STAGED_FOLDER_TREE_NAME)?;
             let (tree_dir, tree_ev) = open_child_dir_nofollow(
@@ -148,10 +146,16 @@ impl ConfinedReceiveRoot {
             match self.root_dir().symlink_metadata(&cand) {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((attempt, cand)),
                 Ok(_) => continue,
-                Err(e) => return Err(TransferError::Io(format!("probe dir candidate failed: {e}"))),
+                Err(e) => {
+                    return Err(TransferError::Io(format!(
+                        "probe dir candidate failed: {e}"
+                    )));
+                }
             }
         }
-        Err(TransferError::Io("exhausted non-clobber directory candidates".into()))
+        Err(TransferError::Io(
+            "exhausted non-clobber directory candidates".into(),
+        ))
     }
 
     /// Atomically move staged folder `src_name` from pinned `transfer_dir` into pinned `root_dir`.
@@ -274,9 +278,8 @@ pub(crate) fn open_staged_subdir(
     for seg in rel_dir.segments() {
         let next_permit = budgets.try_acquire_open_file()?;
         let parent = cur.as_ref().map_or(tree_dir, |(d, _)| d);
-        let (next, _) = open_child_dir_nofollow(parent, seg, Some(expected_root)).map_err(|e| {
-            TransferError::Io(format!("open staged subdir `{seg}` failed: {e}"))
-        })?;
+        let (next, _) = open_child_dir_nofollow(parent, seg, Some(expected_root))
+            .map_err(|e| TransferError::Io(format!("open staged subdir `{seg}` failed: {e}")))?;
         cur = Some((next, next_permit));
     }
     cur.ok_or_else(|| TransferError::InvalidFileName("empty staged subdir path".into()))

@@ -47,17 +47,36 @@ pub(crate) async fn run_folder_sender_streaming(
     let dir_count = plan.dirs().len() as u64;
     let total_entries = (plan.files().len() as u64).saturating_add(dir_count);
 
-    let Ok(buf_permit) = shared.budgets.try_reserve_buffer_bytes(SENDER_STREAM_BUFFER_BYTES) else {
-        send_folder_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
-        return TransferState::Cancelled { reason: "StreamResourceLimit".into() };
+    let Ok(buf_permit) = shared
+        .budgets
+        .try_reserve_buffer_bytes(SENDER_STREAM_BUFFER_BYTES)
+    else {
+        send_folder_cancel(
+            send,
+            tid,
+            TransferCancelReason::ResourceLimit,
+            setup_timeout,
+        )
+        .await;
+        return TransferState::Cancelled {
+            reason: "StreamResourceLimit".into(),
+        };
     };
     let mut data_send = match open_uni_with_timeout(conn, setup_timeout).await {
         Ok(s) => s,
-        Err(e) => return TransferState::Failed { reason: format!("open folder data stream failed: {e}") },
+        Err(e) => {
+            return TransferState::Failed {
+                reason: format!("open folder data stream failed: {e}"),
+            };
+        }
     };
-    if let Err(e) = write_stream_kind_with_timeout(&mut data_send, STREAM_KIND_FOLDER_DATA, setup_timeout).await {
+    if let Err(e) =
+        write_stream_kind_with_timeout(&mut data_send, STREAM_KIND_FOLDER_DATA, setup_timeout).await
+    {
         let _ = data_send.reset(5);
-        return TransferState::Failed { reason: format!("write folder stream kind failed: {e}") };
+        return TransferState::Failed {
+            reason: format!("write folder stream kind failed: {e}"),
+        };
     }
 
     publish_transfer_state(shared, view, TransferState::Streaming).await;
@@ -214,12 +233,17 @@ pub(crate) async fn run_folder_sender_streaming(
     };
 
     io_tracker.wait_idle().await;
-    await_folder_sender_complete(shared, dir_count, tree_root, fsm, view, tid, send, ctrl_rx, cancel_rx).await
+    await_folder_sender_complete(
+        shared, dir_count, tree_root, fsm, view, tid, send, ctrl_rx, cancel_rx,
+    )
+    .await
 }
 
 fn map_write_abort(abort: ControlWriteAbort, label: &str) -> TransferState {
     match abort {
-        ControlWriteAbort::Cancelled(r) => TransferState::Cancelled { reason: format!("{r:?}") },
+        ControlWriteAbort::Cancelled(r) => TransferState::Cancelled {
+            reason: format!("{r:?}"),
+        },
         ControlWriteAbort::Error(e) => TransferState::Failed {
             reason: format!("send Folder{label} failed: {e}"),
         },

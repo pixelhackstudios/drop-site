@@ -37,7 +37,12 @@ async fn test_core_snapshot_monotonic_and_event_lag_resync() {
                 trusted_at_unix: 1,
             })
             .unwrap();
-        let _ = core.send(u64::from(i) + 1, CoreCommand::RevokeTrust { device_id: dev }).await;
+        let _ = core
+            .send(
+                u64::from(i) + 1,
+                CoreCommand::RevokeTrust { device_id: dev },
+            )
+            .await;
     }
 
     // Lagged subscriber MUST observe RecvError::Lagged and recover authoritative state from CoreSnapshot.
@@ -52,7 +57,10 @@ async fn test_core_snapshot_monotonic_and_event_lag_resync() {
             Err(_) => break,
         }
     }
-    assert!(saw_lag, "expected lagged event notification after channel overflow");
+    assert!(
+        saw_lag,
+        "expected lagged event notification after channel overflow"
+    );
 
     let snap: CoreSnapshot = core.snapshot();
     assert!(snap.seq > seq0 + 100);

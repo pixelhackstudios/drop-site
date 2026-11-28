@@ -30,9 +30,9 @@ pub use crypto::{
 pub use folder_fsm::{FolderWirePhase, ReceiverFolderFsm, SenderFolderFsm};
 pub use folder_transfer::{
     FileStreamHeader, FolderAccept, FolderAuditProgress, FolderCancel, FolderComplete,
-    FolderDataHeader, FolderErrorFrame, FolderFinalizeProgress, FolderManifestChunk,
-    FolderMessage, FolderOffer, FolderPrepareProgress, FolderReject, FolderStageProgress,
-    FolderStart, FolderTreeRootHasher, MAX_FILE_STREAM_HEADER_BYTES, MAX_FOLDER_DATA_HEADER_BYTES,
+    FolderDataHeader, FolderErrorFrame, FolderFinalizeProgress, FolderManifestChunk, FolderMessage,
+    FolderOffer, FolderPrepareProgress, FolderReject, FolderStageProgress, FolderStart,
+    FolderTreeRootHasher, MAX_FILE_STREAM_HEADER_BYTES, MAX_FOLDER_DATA_HEADER_BYTES,
     MAX_HEAVY_PHASE_DEADLINE_SECS, MAX_MANIFEST_CHUNK_BYTES, MAX_MANIFEST_DEADLINE_SECS,
     MAX_MANIFEST_RECORD_BYTES, MIN_PHASE_DEADLINE_SECS, ManifestDirRecord, ManifestFileRecord,
     ManifestHeader, audit_phase_deadline_secs, finalize_phase_deadline_secs,

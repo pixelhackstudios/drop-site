@@ -40,12 +40,26 @@ pub(crate) async fn run_outbound_transfer(
 ) {
     let initial_cancel = *cancel_rx.borrow();
     if let Some(reason) = initial_cancel {
-        finalize_transfer_record(&shared, view, TransferState::Cancelled { reason: format!("{reason:?}") }).await;
+        finalize_transfer_record(
+            &shared,
+            view,
+            TransferState::Cancelled {
+                reason: format!("{reason:?}"),
+            },
+        )
+        .await;
         return;
     }
 
     let Ok(_conn_permit) = shared.budgets.try_acquire_connection() else {
-        finalize_transfer_record(&shared, view, TransferState::Failed { reason: "max_connections reached".into() }).await;
+        finalize_transfer_record(
+            &shared,
+            view,
+            TransferState::Failed {
+                reason: "max_connections reached".into(),
+            },
+        )
+        .await;
         return;
     };
 
@@ -110,16 +124,37 @@ pub(crate) async fn run_outbound_transfer(
         Ok(()) => {}
         Err(RegisterError::NotTrusted) => {
             conn.close(6, b"local-not-trusted");
-            finalize_transfer_record(&shared, view, TransferState::Failed { reason: "remote peer is not locally trusted".into() }).await;
+            finalize_transfer_record(
+                &shared,
+                view,
+                TransferState::Failed {
+                    reason: "remote peer is not locally trusted".into(),
+                },
+            )
+            .await;
             return;
         }
         Err(RegisterError::Cancelled(reason)) => {
             conn.close(5, b"transfer-cancelled");
-            finalize_transfer_record(&shared, view, TransferState::Cancelled { reason: format!("{reason:?}") }).await;
+            finalize_transfer_record(
+                &shared,
+                view,
+                TransferState::Cancelled {
+                    reason: format!("{reason:?}"),
+                },
+            )
+            .await;
             return;
         }
         Err(_) => {
-            finalize_transfer_record(&shared, view, TransferState::Failed { reason: "failed to bind outbound transfer".into() }).await;
+            finalize_transfer_record(
+                &shared,
+                view,
+                TransferState::Failed {
+                    reason: "failed to bind outbound transfer".into(),
+                },
+            )
+            .await;
             return;
         }
     }
@@ -129,8 +164,18 @@ pub(crate) async fn run_outbound_transfer(
     })
     .await;
 
-    if !verified.remote_caps.contains(&Capability::SingleFileTransferV1) {
-        finalize_transfer_record(&shared, view, TransferState::Rejected { reason: "UnsupportedCapability".into() }).await;
+    if !verified
+        .remote_caps
+        .contains(&Capability::SingleFileTransferV1)
+    {
+        finalize_transfer_record(
+            &shared,
+            view,
+            TransferState::Rejected {
+                reason: "UnsupportedCapability".into(),
+            },
+        )
+        .await;
         return;
     }
 
@@ -151,8 +196,17 @@ pub(crate) async fn run_outbound_transfer(
             }
         }
     };
-    if let Err(e) = write_stream_kind_with_timeout(&mut send, STREAM_KIND_TRANSFER_CONTROL, setup_timeout).await {
-        finalize_transfer_record(&shared, view, TransferState::Failed { reason: e.to_string() }).await;
+    if let Err(e) =
+        write_stream_kind_with_timeout(&mut send, STREAM_KIND_TRANSFER_CONTROL, setup_timeout).await
+    {
+        finalize_transfer_record(
+            &shared,
+            view,
+            TransferState::Failed {
+                reason: e.to_string(),
+            },
+        )
+        .await;
         return;
     }
 
@@ -164,12 +218,33 @@ pub(crate) async fn run_outbound_transfer(
         chunk_group_log: BAO_CHUNK_GROUP_LOG,
     };
     let Ok(mut fsm) = SenderTransferFsm::new(verified.h_id, offer.clone()) else {
-        finalize_transfer_record(&shared, view, TransferState::Failed { reason: "failed to construct offer FSM".into() }).await;
+        finalize_transfer_record(
+            &shared,
+            view,
+            TransferState::Failed {
+                reason: "failed to construct offer FSM".into(),
+            },
+        )
+        .await;
         return;
     };
 
-    if let Err(e) = write_cbor_frame_with_timeout(&mut send, &TransferMessage::Offer(offer), MAX_CONTROL_FRAME_BYTES, setup_timeout).await {
-        finalize_transfer_record(&shared, view, TransferState::Failed { reason: e.to_string() }).await;
+    if let Err(e) = write_cbor_frame_with_timeout(
+        &mut send,
+        &TransferMessage::Offer(offer),
+        MAX_CONTROL_FRAME_BYTES,
+        setup_timeout,
+    )
+    .await
+    {
+        finalize_transfer_record(
+            &shared,
+            view,
+            TransferState::Failed {
+                reason: e.to_string(),
+            },
+        )
+        .await;
         return;
     }
 

@@ -64,15 +64,26 @@ async fn test_p2_zero_byte_tampered_root_and_large_file_intermediate_progress() 
     let (m_bytes, m_hash) = compute_manifest_digest(&root_name, &[], &files, &budgets).unwrap();
     let tid = TransferId([0x55; 16]);
     let offer = FolderOffer {
-        version: PROTOCOL_VERSION_V2, transfer_id: tid, root_name: "ZeroCheck".into(),
-        file_count: 1, dir_count: 0, total_bytes: 0, manifest_bytes: m_bytes,
-        manifest_hash: m_hash, chunk_group_log: BAO_CHUNK_GROUP_LOG,
+        version: PROTOCOL_VERSION_V2,
+        transfer_id: tid,
+        root_name: "ZeroCheck".into(),
+        file_count: 1,
+        dir_count: 0,
+        total_bytes: 0,
+        manifest_bytes: m_bytes,
+        manifest_hash: m_hash,
+        chunk_group_log: BAO_CHUNK_GROUP_LOG,
     };
     let val = ValidatedFolderOffer::validate(&[0x56; 32], &offer, &cfg).unwrap();
     let mut dec = StreamingManifestDecoder::new(val, budgets.clone()).unwrap();
     let mut enc = CanonicalManifestEncoder::new(
-        &root_name, &[], &files, budgets.clone(), MAX_MANIFEST_CHUNK_BYTES,
-    ).unwrap();
+        &root_name,
+        &[],
+        &files,
+        budgets.clone(),
+        MAX_MANIFEST_CHUNK_BYTES,
+    )
+    .unwrap();
     while let Some(c) = enc.next_chunk().unwrap() {
         dec.push_chunk(c.data()).unwrap();
     }
@@ -80,32 +91,57 @@ async fn test_p2_zero_byte_tampered_root_and_large_file_intermediate_progress() 
 
     let mut wire = Vec::new();
     let dh = encode_cde_bounded(
-        &FolderDataHeader { version: PROTOCOL_VERSION_V2, transfer_id: tid },
+        &FolderDataHeader {
+            version: PROTOCOL_VERSION_V2,
+            transfer_id: tid,
+        },
         MAX_FOLDER_DATA_HEADER_BYTES,
-    ).unwrap();
+    )
+    .unwrap();
     wire.extend_from_slice(&(dh.len() as u32).to_be_bytes());
     wire.extend_from_slice(&dh);
     let fh = encode_cde_bounded(
-        &FileStreamHeader { entry_index: 0, size: 0, bao_root: [0xEE; 32] },
+        &FileStreamHeader {
+            entry_index: 0,
+            size: 0,
+            bao_root: [0xEE; 32],
+        },
         MAX_FILE_STREAM_HEADER_BYTES,
-    ).unwrap();
+    )
+    .unwrap();
     wire.extend_from_slice(&(fh.len() as u32).to_be_bytes());
     wire.extend_from_slice(&fh);
 
-    let staged = Arc::new(root.create_staged_folder_transfer(
-        "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
-        budgets.try_acquire_open_file().unwrap(),
-        budgets.try_acquire_open_file().unwrap(),
-        budgets.try_acquire_open_file().unwrap(),
-    ).unwrap());
+    let staged = Arc::new(
+        root.create_staged_folder_transfer(
+            "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+        )
+        .unwrap(),
+    );
     let mut src = BufSource { data: wire, pos: 0 };
     let res = stream_recv_folder_verified(
-        &mut src, tid, &manifest, staged.clone(), budgets.clone(),
-        budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES).unwrap(),
-        cancel.clone(), Arc::new(AtomicU64::new(0)), BlockingIoTracker::new(),
+        &mut src,
+        tid,
+        &manifest,
+        staged.clone(),
+        budgets.clone(),
+        budgets
+            .try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES)
+            .unwrap(),
+        cancel.clone(),
+        Arc::new(AtomicU64::new(0)),
+        BlockingIoTracker::new(),
         StreamIoFaultHooks::default(),
-    ).await;
-    Arc::try_unwrap(staged).ok().unwrap().cleanup(&root).unwrap();
+    )
+    .await;
+    Arc::try_unwrap(staged)
+        .ok()
+        .unwrap()
+        .cleanup(&root)
+        .unwrap();
     assert!(matches!(res, Err(TransferError::IntegrityMismatch(_))));
 
     // 2. Large individual file (1 MiB) emits intermediate logical payload progress BEFORE completion.
@@ -120,13 +156,27 @@ async fn test_p2_zero_byte_tampered_root_and_large_file_intermediate_progress() 
         observed: Vec::new(),
     };
     let _ = stream_send_folder_verified(
-        plan, tid, &mut obs_sink, budgets.clone(),
-        Arc::new(MockFreeSpaceProvider::with_inodes(10_000_000_000, 100_000)), None,
-        budgets.try_reserve_buffer_bytes(SENDER_STREAM_BUFFER_BYTES).unwrap(),
-        cancel, prog, BlockingIoTracker::new(), StreamIoFaultHooks::default(),
-    ).await.unwrap();
+        plan,
+        tid,
+        &mut obs_sink,
+        budgets.clone(),
+        Arc::new(MockFreeSpaceProvider::with_inodes(10_000_000_000, 100_000)),
+        None,
+        budgets
+            .try_reserve_buffer_bytes(SENDER_STREAM_BUFFER_BYTES)
+            .unwrap(),
+        cancel,
+        prog,
+        BlockingIoTracker::new(),
+        StreamIoFaultHooks::default(),
+    )
+    .await
+    .unwrap();
     assert!(
-        obs_sink.observed.iter().any(|&v| v > 0 && v < big_len as u64),
+        obs_sink
+            .observed
+            .iter()
+            .any(|&v| v > 0 && v < big_len as u64),
         "expected intermediate logical payload progress in (0..{big_len}), observed {:?}",
         obs_sink.observed
     );

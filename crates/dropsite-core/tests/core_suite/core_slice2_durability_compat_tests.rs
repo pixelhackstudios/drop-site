@@ -89,9 +89,14 @@ async fn test_p1_01_durability_wire_downgrade_on_v1_and_exact_on_v2() {
         transport: loopback_cfg(),
         receive_dir: Some(recv_dir.path().to_path_buf()),
         enable_protocol_v2: true,
-        transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+        transfer_budgets: TransferBudgetConfig {
+            min_free_space_bytes: 1024,
+            ..Default::default()
+        },
         finalize_fault_hooks: FinalizeFaultHooks {
-            force_durability_override: Some(DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier),
+            force_durability_override: Some(
+                DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier,
+            ),
             ..Default::default()
         },
         ..CoreConfig::default()
@@ -99,22 +104,37 @@ async fn test_p1_01_durability_wire_downgrade_on_v1_and_exact_on_v2() {
     let v1_cfg = CoreConfig {
         transport: loopback_cfg(),
         enable_protocol_v2: false,
-        transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+        transfer_budgets: TransferBudgetConfig {
+            min_free_space_bytes: 1024,
+            ..Default::default()
+        },
         ..CoreConfig::default()
     };
     let v2_cfg = CoreConfig {
         transport: loopback_cfg(),
         enable_protocol_v2: true,
-        transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+        transfer_budgets: TransferBudgetConfig {
+            min_free_space_bytes: 1024,
+            ..Default::default()
+        },
         ..CoreConfig::default()
     };
 
-    let core_rx = start_core_with_config(id_rx, trust_rx, rx_cfg).await.unwrap();
-    let core_v1 = start_core_with_config(id_v1, trust_v1, v1_cfg).await.unwrap();
-    let core_v2 = start_core_with_config(id_v2, trust_v2, v2_cfg).await.unwrap();
+    let core_rx = start_core_with_config(id_rx, trust_rx, rx_cfg)
+        .await
+        .unwrap();
+    let core_v1 = start_core_with_config(id_v1, trust_v1, v1_cfg)
+        .await
+        .unwrap();
+    let core_v2 = start_core_with_config(id_v2, trust_v2, v2_cfg)
+        .await
+        .unwrap();
     let ticket_rx = core_rx.snapshot().connection_ticket;
-    let (mut ev_rx, mut ev_v1, mut ev_v2) =
-        (core_rx.subscribe(), core_v1.subscribe(), core_v2.subscribe());
+    let (mut ev_rx, mut ev_v1, mut ev_v2) = (
+        core_rx.subscribe(),
+        core_v1.subscribe(),
+        core_v2.subscribe(),
+    );
 
     // On Linux/macOS, combining native directory sync with the override yields
     // `DirectoryAndFileSyncedWithoutFullBarrier`. On Windows, directory sync is natively
@@ -129,14 +149,26 @@ async fn test_p1_01_durability_wire_downgrade_on_v1_and_exact_on_v2() {
     //    receiver locally records its exact achieved durability (`expected_local`).
     assert!(
         core_v1
-            .send(1, CoreCommand::SendFile { ticket: ticket_rx.clone(), source_path: src_path.clone() })
+            .send(
+                1,
+                CoreCommand::SendFile {
+                    ticket: ticket_rx.clone(),
+                    source_path: src_path.clone()
+                }
+            )
             .await
             .accepted
     );
     let lid1 = wait_offer_id(&mut ev_rx).await;
     assert!(
         core_rx
-            .send(2, CoreCommand::RespondToTransferOffer { local_id: lid1, accept: true })
+            .send(
+                2,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid1,
+                    accept: true
+                }
+            )
             .await
             .accepted
     );
@@ -145,7 +177,10 @@ async fn test_p1_01_durability_wire_downgrade_on_v1_and_exact_on_v2() {
     assert!(
         matches!(
             term_v1,
-            TransferState::Completed { durability: DurabilityLevel::FileFlushedDirectorySyncUnavailable, .. }
+            TransferState::Completed {
+                durability: DurabilityLevel::FileFlushedDirectorySyncUnavailable,
+                ..
+            }
         ),
         "v1 sender must receive conservative M1.2 wire durability, got {term_v1:?}"
     );
@@ -157,14 +192,26 @@ async fn test_p1_01_durability_wire_downgrade_on_v1_and_exact_on_v2() {
     // 2. Modern v2 session: both sender and receiver see exact achieved durability (`expected_local`).
     assert!(
         core_v2
-            .send(3, CoreCommand::SendFile { ticket: ticket_rx, source_path: src_path })
+            .send(
+                3,
+                CoreCommand::SendFile {
+                    ticket: ticket_rx,
+                    source_path: src_path
+                }
+            )
             .await
             .accepted
     );
     let lid2 = wait_offer_id(&mut ev_rx).await;
     assert!(
         core_rx
-            .send(4, CoreCommand::RespondToTransferOffer { local_id: lid2, accept: true })
+            .send(
+                4,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid2,
+                    accept: true
+                }
+            )
             .await
             .accepted
     );
@@ -210,7 +257,9 @@ fn test_p1_01_single_file_finalization_combines_intermediate_durability_levels()
         hash,
         &cancel,
         FinalizeFaultHooks {
-            force_durability_override: Some(DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier),
+            force_durability_override: Some(
+                DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier,
+            ),
             ..Default::default()
         },
     )
@@ -218,9 +267,15 @@ fn test_p1_01_single_file_finalization_combines_intermediate_durability_levels()
     match out {
         FinalizeOutcome::DurablyCompleted { durability, .. } => {
             if cfg!(windows) {
-                assert_eq!(durability, DurabilityLevel::FileFlushedDirectorySyncUnavailable);
+                assert_eq!(
+                    durability,
+                    DurabilityLevel::FileFlushedDirectorySyncUnavailable
+                );
             } else {
-                assert_eq!(durability, DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier);
+                assert_eq!(
+                    durability,
+                    DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier
+                );
             }
         }
         other => panic!("expected DurablyCompleted, got {other:?}"),

@@ -44,7 +44,10 @@ async fn test_stream_admission_connection_budget_and_outbound_deadline() {
     let recv_dir = tempfile::tempdir().unwrap();
     let id_a = LocalIdentity::generate("flooder").unwrap();
     let id_b = LocalIdentity::generate("victim").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
 
     let core_b = start_core_with_config(
@@ -73,7 +76,15 @@ async fn test_stream_admission_connection_budget_and_outbound_deadline() {
     // 1. Single QUIC connection flooding 6 stalled pre-offer streams -> bounded at <= 2!
     let ep1 = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn1 = ep1.connect_ticket(&ticket_b).await.unwrap();
-    run_identity_handshake_with_caps(&conn1, ep1.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
+    run_identity_handshake_with_caps(
+        &conn1,
+        ep1.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
 
     let mut held = Vec::new();
     for _ in 0..6 {
@@ -86,7 +97,8 @@ async fn test_stream_admission_connection_budget_and_outbound_deadline() {
 
     // 2. Second concurrent connection refused before handshake (max_connections = 1).
     let ep2 = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
-    let second = tokio::time::timeout(Duration::from_millis(600), ep2.connect_ticket(&ticket_b)).await;
+    let second =
+        tokio::time::timeout(Duration::from_millis(600), ep2.connect_ticket(&ticket_b)).await;
     assert!(matches!(second, Err(_) | Ok(Err(_))));
 
     drop(held);
@@ -98,7 +110,11 @@ async fn test_stream_admission_connection_budget_and_outbound_deadline() {
 
     // 3. Outbound handshake deadline: stalled responder accepts QUIC but never answers handshake.
     let stalled_ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
-    let stalled_ticket = stalled_ep.connection_ticket().unwrap().encode_string().unwrap();
+    let stalled_ticket = stalled_ep
+        .connection_ticket()
+        .unwrap()
+        .encode_string()
+        .unwrap();
     let accept_task = tokio::spawn({
         let ep = stalled_ep.clone();
         async move {
@@ -118,8 +134,20 @@ async fn test_stream_admission_connection_budget_and_outbound_deadline() {
     )
     .await
     .unwrap();
-    let res = core_client.send(1, CoreCommand::PingTrustedPeer { ticket: stalled_ticket, seq: 1 }).await;
-    assert!(!res.accepted && res.message.contains("timed out"), "unexpected: {}", res.message);
+    let res = core_client
+        .send(
+            1,
+            CoreCommand::PingTrustedPeer {
+                ticket: stalled_ticket,
+                seq: 1,
+            },
+        )
+        .await;
+    assert!(
+        !res.accepted && res.message.contains("timed out"),
+        "unexpected: {}",
+        res.message
+    );
     assert_eq!(core_client.budget_snapshot(), BudgetSnapshot::default());
 
     accept_task.abort();
@@ -132,7 +160,10 @@ async fn test_unsolicited_data_stream_rejected_and_terminal_history_gap_detected
     let recv_dir = tempfile::tempdir().unwrap();
     let id_a = LocalIdentity::generate("alice").unwrap();
     let id_b = LocalIdentity::generate("bob").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
 
     let core_b = start_core_with_config(
@@ -142,7 +173,10 @@ async fn test_unsolicited_data_stream_rejected_and_terminal_history_gap_detected
             transport: loopback_cfg(),
             receive_dir: Some(recv_dir.path().to_path_buf()),
             advertise_single_file_transfer: true,
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
@@ -153,12 +187,25 @@ async fn test_unsolicited_data_stream_rejected_and_terminal_history_gap_detected
     // 1. Hostile trusted peer sends unsolicited STREAM_KIND_TRANSFER_DATA without consent.
     let ep = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn = ep.connect_ticket(&ticket).await.unwrap();
-    run_identity_handshake_with_caps(&conn, ep.local_principal(), &id_a, HandshakeRole::Initiator, true).await.unwrap();
+    run_identity_handshake_with_caps(
+        &conn,
+        ep.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
     let mut uni = conn.open_uni().await.unwrap();
-    write_stream_kind(&mut uni, STREAM_KIND_TRANSFER_DATA).await.unwrap();
+    write_stream_kind(&mut uni, STREAM_KIND_TRANSFER_DATA)
+        .await
+        .unwrap();
     write_cbor_frame(
         &mut uni,
-        &TransferDataHeader { version: PROTOCOL_VERSION_V1, transfer_id: TransferId([0xEE; 16]) },
+        &TransferDataHeader {
+            version: PROTOCOL_VERSION_V1,
+            transfer_id: TransferId([0xEE; 16]),
+        },
         MAX_TRANSFER_DATA_HEADER_BYTES,
     )
     .await
@@ -185,7 +232,11 @@ async fn test_unsolicited_data_stream_rejected_and_terminal_history_gap_detected
     let core_no_cap = start_core_with_config(
         LocalIdentity::generate("no-cap").unwrap(),
         Arc::new(FileTrustStore::ephemeral()),
-        CoreConfig { transport: loopback_cfg(), advertise_single_file_transfer: false, ..CoreConfig::default() },
+        CoreConfig {
+            transport: loopback_cfg(),
+            advertise_single_file_transfer: false,
+            ..CoreConfig::default()
+        },
     )
     .await
     .unwrap();
@@ -220,7 +271,18 @@ async fn test_unsolicited_data_stream_rejected_and_terminal_history_gap_detected
     let no_cap_ticket = core_no_cap.snapshot().connection_ticket;
 
     for i in 0..70u64 {
-        assert!(core_s.send(i + 1, CoreCommand::SendFile { ticket: no_cap_ticket.clone(), source_path: f.clone() }).await.accepted);
+        assert!(
+            core_s
+                .send(
+                    i + 1,
+                    CoreCommand::SendFile {
+                        ticket: no_cap_ticket.clone(),
+                        source_path: f.clone()
+                    }
+                )
+                .await
+                .accepted
+        );
         let target = i + 1;
         tokio::time::timeout(Duration::from_secs(3), async {
             while core_s.snapshot().latest_terminal_seq < target {
@@ -234,16 +296,25 @@ async fn test_unsolicited_data_stream_rejected_and_terminal_history_gap_detected
     let mut saw_lag = false;
     for _ in 0..300 {
         match lagged_rx.try_recv() {
-            Err(TryRecvError::Lagged(_)) => { saw_lag = true; break; }
+            Err(TryRecvError::Lagged(_)) => {
+                saw_lag = true;
+                break;
+            }
             Ok(_) => continue,
             Err(_) => break,
         }
     }
-    assert!(saw_lag, "expected subscriber lag over 70 terminal transfer transitions");
+    assert!(
+        saw_lag,
+        "expected subscriber lag over 70 terminal transfer transitions"
+    );
 
     let snap = core_s.snapshot();
     assert_eq!(snap.latest_terminal_seq, 70);
-    assert_eq!(snap.terminal_transfers.len(), MAX_RETAINED_TERMINAL_TRANSFERS);
+    assert_eq!(
+        snap.terminal_transfers.len(),
+        MAX_RETAINED_TERMINAL_TRANSFERS
+    );
     assert_eq!(snap.evicted_terminal_count, 6);
     assert_eq!(snap.oldest_retained_terminal_seq, Some(7));
     assert_eq!(snap.terminal_gap_since(0), 6);

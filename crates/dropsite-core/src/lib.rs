@@ -40,6 +40,7 @@ mod wire_io;
 
 use thiserror::Error;
 
+pub use config::FOLDER_TRANSFER_SUPPORTED;
 pub use dropsite_identity::{
     DeviceId, EncryptedFileSecretStore, FileTrustStore, LocalIdentity, SecretBytes, SecretStore,
     TrustStore, TrustedDeviceRecord, UserId,
@@ -51,7 +52,6 @@ pub use dropsite_transfers::{
     TransferError,
 };
 pub use dropsite_transport::{InterfacePolicy, LanTransportConfig};
-pub use config::FOLDER_TRANSFER_SUPPORTED;
 pub use engine::{CoreConfig, CoreHandle, start_core, start_core_with_config};
 pub use pairing::{
     InboundSlotAction, PAIRING_TIMEOUT, PairingOutcome, PairingRateLimiter, PairingSlotKind,

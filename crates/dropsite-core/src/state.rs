@@ -39,15 +39,38 @@ pub struct PendingPairingView {
 /// Expresses user or CLI intent to `dropsite-core`.
 #[derive(Debug, Clone)]
 pub enum CoreCommand {
-    PairWithTicket { ticket: String },
-    PairWithDiscovered { principal: TransportPrincipal },
-    RespondToPairing { session_id_hex: String, accept: bool },
-    PingTrustedPeer { ticket: String, seq: u64 },
-    RevokeTrust { device_id: DeviceId },
-    SendFile { ticket: String, source_path: PathBuf },
-    SendFolder { ticket: String, source_path: PathBuf },
-    RespondToTransferOffer { local_id: u64, accept: bool },
-    CancelTransfer { local_id: u64 },
+    PairWithTicket {
+        ticket: String,
+    },
+    PairWithDiscovered {
+        principal: TransportPrincipal,
+    },
+    RespondToPairing {
+        session_id_hex: String,
+        accept: bool,
+    },
+    PingTrustedPeer {
+        ticket: String,
+        seq: u64,
+    },
+    RevokeTrust {
+        device_id: DeviceId,
+    },
+    SendFile {
+        ticket: String,
+        source_path: PathBuf,
+    },
+    SendFolder {
+        ticket: String,
+        source_path: PathBuf,
+    },
+    RespondToTransferOffer {
+        local_id: u64,
+        accept: bool,
+    },
+    CancelTransfer {
+        local_id: u64,
+    },
     Shutdown,
 }
 

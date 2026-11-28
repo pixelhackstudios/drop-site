@@ -44,14 +44,25 @@ pub(crate) async fn handle_inbound_folder_control(
         FolderControlFrameReader::new(recv, MAX_CONTROL_FRAME_BYTES, shared.budgets.clone());
 
     if !shared.trust.is_trusted(&peer_id)? {
-        send_folder_protocol_error(&mut send, None, ErrorCode::NotTrusted, "peer device is not trusted", setup_timeout).await;
+        send_folder_protocol_error(
+            &mut send,
+            None,
+            ErrorCode::NotTrusted,
+            "peer device is not trusted",
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     }
     if !shared.config.advertise_folder_transfer || !verified.supports_folder_transfer() {
         send_folder_protocol_error(
-            &mut send, None, ErrorCode::UnsupportedCapability,
-            "folder transfer capability not mutually negotiated", setup_timeout,
-        ).await;
+            &mut send,
+            None,
+            ErrorCode::UnsupportedCapability,
+            "folder transfer capability not mutually negotiated",
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     }
 
@@ -63,39 +74,74 @@ pub(crate) async fn handle_inbound_folder_control(
         Err(e) => {
             if is_budget_error(&e) {
                 send_folder_protocol_error(
-                    &mut send, None, ErrorCode::TransferBusy,
-                    "manifest memory budget exceeded reading folder offer", setup_timeout,
-                ).await;
+                    &mut send,
+                    None,
+                    ErrorCode::TransferBusy,
+                    "manifest memory budget exceeded reading folder offer",
+                    setup_timeout,
+                )
+                .await;
                 return Ok(());
             }
             send_folder_protocol_error(
-                &mut send, None, ErrorCode::ProtocolViolation,
-                "invalid or timed-out folder offer frame", setup_timeout,
-            ).await;
+                &mut send,
+                None,
+                ErrorCode::ProtocolViolation,
+                "invalid or timed-out folder offer frame",
+                setup_timeout,
+            )
+            .await;
             return Err(e);
         }
     };
     if offer_frame.msg.validate_bounds().is_err() {
-        send_folder_protocol_error(&mut send, offer_frame.msg.transfer_id(), ErrorCode::ProtocolViolation, "folder frame bounds exceeded", setup_timeout).await;
+        send_folder_protocol_error(
+            &mut send,
+            offer_frame.msg.transfer_id(),
+            ErrorCode::ProtocolViolation,
+            "folder frame bounds exceeded",
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     }
     let FolderMessage::Offer(offer) = offer_frame.msg else {
-        send_folder_protocol_error(&mut send, offer_frame.msg.transfer_id(), ErrorCode::InvalidStateTransition, "expected FolderOffer as first frame", setup_timeout).await;
+        send_folder_protocol_error(
+            &mut send,
+            offer_frame.msg.transfer_id(),
+            ErrorCode::InvalidStateTransition,
+            "expected FolderOffer as first frame",
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     };
     let _offer_permit = offer_frame._permit;
 
-    let validated = match ValidatedFolderOffer::validate(&verified.h_id, &offer, shared.budgets.config()) {
-        Ok(v) => v,
-        Err(TransferError::BudgetExceeded(_)) => {
-            send_folder_reject(&mut send, offer.transfer_id, TransferRejectReason::ResourceLimit, setup_timeout).await;
-            return Ok(());
-        }
-        Err(_) => {
-            send_folder_reject(&mut send, offer.transfer_id, TransferRejectReason::InvalidOffer, setup_timeout).await;
-            return Ok(());
-        }
-    };
+    let validated =
+        match ValidatedFolderOffer::validate(&verified.h_id, &offer, shared.budgets.config()) {
+            Ok(v) => v,
+            Err(TransferError::BudgetExceeded(_)) => {
+                send_folder_reject(
+                    &mut send,
+                    offer.transfer_id,
+                    TransferRejectReason::ResourceLimit,
+                    setup_timeout,
+                )
+                .await;
+                return Ok(());
+            }
+            Err(_) => {
+                send_folder_reject(
+                    &mut send,
+                    offer.transfer_id,
+                    TransferRejectReason::InvalidOffer,
+                    setup_timeout,
+                )
+                .await;
+                return Ok(());
+            }
+        };
 
     if let Some(reject_reason) = preflight_folder_storage(&shared, &validated).await {
         send_folder_reject(&mut send, offer.transfer_id, reject_reason, setup_timeout).await;
@@ -103,33 +149,67 @@ pub(crate) async fn handle_inbound_folder_control(
     }
 
     let Ok(pending_permit) = shared.budgets.try_acquire_pending_offer(peer_id) else {
-        send_folder_reject(&mut send, offer.transfer_id, TransferRejectReason::ResourceLimit, setup_timeout).await;
+        send_folder_reject(
+            &mut send,
+            offer.transfer_id,
+            TransferRejectReason::ResourceLimit,
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     };
     let mut fsm = ReceiverFolderFsm::new(verified.h_id);
     if fsm.on_offer(offer).is_err() {
-        send_folder_reject(&mut send, validated.transfer_id, TransferRejectReason::InvalidOffer, setup_timeout).await;
+        send_folder_reject(
+            &mut send,
+            validated.transfer_id,
+            TransferRejectReason::InvalidOffer,
+            setup_timeout,
+        )
+        .await;
         return Ok(());
     }
     drop(_offer_permit);
 
-    let local_id = shared.next_transfer_local_id.fetch_add(1, Ordering::Relaxed);
-    let wire_key = WireTransferKey { peer_device_id: peer_id, session_h_id: verified.h_id, transfer_id: validated.transfer_id };
+    let local_id = shared
+        .next_transfer_local_id
+        .fetch_add(1, Ordering::Relaxed);
+    let wire_key = WireTransferKey {
+        peer_device_id: peer_id,
+        session_h_id: verified.h_id,
+        transfer_id: validated.transfer_id,
+    };
     let (consent_tx, consent_rx) = oneshot::channel();
     let reg_res = {
         let mut reg = shared.transfer_registry.lock().await;
-        reg.register_inbound_if_trusted(wire_key, TransferKind::Folder, local_id, consent_tx, || {
-            shared.trust.is_trusted(&peer_id).unwrap_or(false)
-        })
+        reg.register_inbound_if_trusted(
+            wire_key,
+            TransferKind::Folder,
+            local_id,
+            consent_tx,
+            || shared.trust.is_trusted(&peer_id).unwrap_or(false),
+        )
     };
     let mut cancel_rx = match reg_res {
         Ok(rx) => rx,
         Err(RegisterError::NotTrusted) => {
-            send_folder_reject(&mut send, validated.transfer_id, TransferRejectReason::NotTrusted, setup_timeout).await;
+            send_folder_reject(
+                &mut send,
+                validated.transfer_id,
+                TransferRejectReason::NotTrusted,
+                setup_timeout,
+            )
+            .await;
             return Ok(());
         }
         Err(_) => {
-            send_folder_reject(&mut send, validated.transfer_id, TransferRejectReason::DuplicateTransferId, setup_timeout).await;
+            send_folder_reject(
+                &mut send,
+                validated.transfer_id,
+                TransferRejectReason::DuplicateTransferId,
+                setup_timeout,
+            )
+            .await;
             return Ok(());
         }
     };
@@ -137,22 +217,44 @@ pub(crate) async fn handle_inbound_folder_control(
 
     let tid_hex = validated.transfer_id.to_hex();
     let mut view = TransferView {
-        local_id, transfer_id_hex: tid_hex.clone(), kind: TransferKind::Folder,
-        direction: TransferDirection::Inbound, peer_device_id: peer_id,
+        local_id,
+        transfer_id_hex: tid_hex.clone(),
+        kind: TransferKind::Folder,
+        direction: TransferDirection::Inbound,
+        peer_device_id: peer_id,
         peer_label: verified.remote_cert.device_label.clone(),
-        file_name: validated.root_name.as_str().to_owned(), total_bytes: validated.total_bytes,
-        file_count: Some(validated.file_count), dir_count: Some(validated.dir_count),
-        manifest_bytes: Some(validated.manifest_bytes), manifest_bytes_transferred: 0,
-        dirs_staged: 0, prep_entry_index: None, bytes_prepared: 0, bytes_transferred: 0,
-        entries_audited: 0, dirs_synced: 0, state: TransferState::PendingConsent,
-        bao_root_hex: None, durability: None,
+        file_name: validated.root_name.as_str().to_owned(),
+        total_bytes: validated.total_bytes,
+        file_count: Some(validated.file_count),
+        dir_count: Some(validated.dir_count),
+        manifest_bytes: Some(validated.manifest_bytes),
+        manifest_bytes_transferred: 0,
+        dirs_staged: 0,
+        prep_entry_index: None,
+        bytes_prepared: 0,
+        bytes_transferred: 0,
+        entries_audited: 0,
+        dirs_synced: 0,
+        state: TransferState::PendingConsent,
+        bao_root_hex: None,
+        durability: None,
     };
-    let seq = mutate_snapshot(&shared, |st| { st.pending_transfer_offers.insert(local_id, view.clone()); }).await;
+    let seq = mutate_snapshot(&shared, |st| {
+        st.pending_transfer_offers.insert(local_id, view.clone());
+    })
+    .await;
     let _ = shared.event_tx.send(CoreEvent::TransferOfferReceived {
-        seq, local_id, transfer_id_hex: tid_hex, kind: TransferKind::Folder,
-        peer_device_id: peer_id, peer_label: view.peer_label.clone(), file_name: view.file_name.clone(),
-        total_bytes: view.total_bytes, file_count: Some(validated.file_count),
-        dir_count: Some(validated.dir_count), manifest_bytes: Some(validated.manifest_bytes),
+        seq,
+        local_id,
+        transfer_id_hex: tid_hex,
+        kind: TransferKind::Folder,
+        peer_device_id: peer_id,
+        peer_label: view.peer_label.clone(),
+        file_name: view.file_name.clone(),
+        total_bytes: view.total_bytes,
+        file_count: Some(validated.file_count),
+        dir_count: Some(validated.dir_count),
+        manifest_bytes: Some(validated.manifest_bytes),
     });
 
     let consent_deadline = tokio::time::sleep(shared.config.transfer_consent_timeout);
@@ -202,7 +304,10 @@ async fn preflight_folder_storage(
 ) -> Option<TransferRejectReason> {
     let (Ok(est_bytes), Ok(req_inodes)) = (
         folder_estimated_staging_bytes(
-            validated.total_bytes, validated.file_count, validated.dir_count, validated.manifest_bytes,
+            validated.total_bytes,
+            validated.file_count,
+            validated.dir_count,
+            validated.manifest_bytes,
         ),
         folder_required_inodes(validated.file_count, validated.dir_count),
     ) else {
@@ -224,20 +329,38 @@ async fn preflight_folder_storage(
     };
     let bsnap = shared.budgets.snapshot();
     let reserved_bytes = if share_fs {
-        bsnap.reserved_staging_bytes.saturating_add(bsnap.reserved_outboard_bytes)
+        bsnap
+            .reserved_staging_bytes
+            .saturating_add(bsnap.reserved_outboard_bytes)
     } else {
         bsnap.reserved_staging_bytes
     };
-    if check_space_budget(avail, est_bytes, reserved_bytes, shared.budgets.config().min_free_space_bytes).is_err() {
+    if check_space_budget(
+        avail,
+        est_bytes,
+        reserved_bytes,
+        shared.budgets.config().min_free_space_bytes,
+    )
+    .is_err()
+    {
         return Some(TransferRejectReason::InsufficientStorage);
     }
     if let Some(ai) = avail_inodes {
         let reserved_inodes = if share_fs {
-            bsnap.reserved_staging_inodes.saturating_add(bsnap.reserved_outboard_inodes)
+            bsnap
+                .reserved_staging_inodes
+                .saturating_add(bsnap.reserved_outboard_inodes)
         } else {
             bsnap.reserved_staging_inodes
         };
-        if check_inode_budget(ai, req_inodes, reserved_inodes, shared.budgets.config().min_free_inodes).is_err() {
+        if check_inode_budget(
+            ai,
+            req_inodes,
+            reserved_inodes,
+            shared.budgets.config().min_free_inodes,
+        )
+        .is_err()
+        {
             return Some(TransferRejectReason::InsufficientStorage);
         }
     }

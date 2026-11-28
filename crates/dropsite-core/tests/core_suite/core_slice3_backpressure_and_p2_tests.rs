@@ -28,13 +28,19 @@ fn loopback_cfg() -> LanTransportConfig {
 
 fn trust_pair(a: &LocalIdentity, ta: &FileTrustStore, b: &LocalIdentity, tb: &FileTrustStore) {
     ta.trust_device(TrustedDeviceRecord {
-        device_id: b.device_id(), user_id: b.user_id(),
-        device_label: b.certificate().device_label.clone(), trusted_at_unix: 1,
-    }).unwrap();
+        device_id: b.device_id(),
+        user_id: b.user_id(),
+        device_label: b.certificate().device_label.clone(),
+        trusted_at_unix: 1,
+    })
+    .unwrap();
     tb.trust_device(TrustedDeviceRecord {
-        device_id: a.device_id(), user_id: a.user_id(),
-        device_label: a.certificate().device_label.clone(), trusted_at_unix: 1,
-    }).unwrap();
+        device_id: a.device_id(),
+        user_id: a.user_id(),
+        device_label: a.certificate().device_label.clone(),
+        trusted_at_unix: 1,
+    })
+    .unwrap();
 }
 
 async fn wait_terminal(rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>) -> TransferState {
@@ -44,7 +50,9 @@ async fn wait_terminal(rx: &mut tokio::sync::broadcast::Receiver<CoreEvent>) -> 
                 return state;
             }
         }
-    }).await.expect("terminal timeout")
+    })
+    .await
+    .expect("terminal timeout")
 }
 
 /// Build a folder with long valid relative paths (~6,000 files, ~2.8 MiB canonical manifest -> ~60
@@ -54,10 +62,19 @@ fn create_large_manifest_folder(base: &std::path::Path) -> std::path::PathBuf {
     let seg_a = "dir_segment_alpha_".to_owned() + &"a".repeat(120);
     let seg_b = "dir_segment_beta_".to_owned() + &"b".repeat(120);
     for d in 0..30u32 {
-        let dir = root.join(format!("{seg_a}_{d:02}")).join(format!("{seg_b}_{d:02}"));
+        let dir = root
+            .join(format!("{seg_a}_{d:02}"))
+            .join(format!("{seg_b}_{d:02}"));
         fs::create_dir_all(&dir).unwrap();
         for f in 0..200u32 {
-            fs::write(dir.join(format!("payload_entry_name_{d:02}_{f:04}_{}.dat", "x".repeat(100))), b"z").unwrap();
+            fs::write(
+                dir.join(format!(
+                    "payload_entry_name_{d:02}_{f:04}_{}.dat",
+                    "x".repeat(100)
+                )),
+                b"z",
+            )
+            .unwrap();
         }
     }
     root
@@ -74,11 +91,15 @@ async fn test_p1_05_interrupted_manifest_write_under_backpressure_never_corrupts
     for mode in ["remote_proto_error", "local_cancel", "write_timeout"] {
         let id_a = LocalIdentity::generate(&format!("p105-a-{mode}")).unwrap();
         let id_b = LocalIdentity::generate(&format!("p105-b-{mode}")).unwrap();
-        let (ta, tb) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+        let (ta, tb) = (
+            Arc::new(FileTrustStore::ephemeral()),
+            Arc::new(FileTrustStore::ephemeral()),
+        );
         trust_pair(&id_a, &ta, &id_b, &tb);
 
         let core_a = start_core_with_config(
-            id_a, ta,
+            id_a,
+            ta,
             CoreConfig {
                 transport: loopback_cfg(),
                 transfer_idle_timeout: if mode == "write_timeout" {
@@ -86,10 +107,15 @@ async fn test_p1_05_interrupted_manifest_write_under_backpressure_never_corrupts
                 } else {
                     Duration::from_secs(10)
                 },
-                transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+                transfer_budgets: TransferBudgetConfig {
+                    min_free_space_bytes: 1024,
+                    ..Default::default()
+                },
                 ..CoreConfig::default()
             },
-        ).await.unwrap();
+        )
+        .await
+        .unwrap();
         let mut ev_a = core_a.subscribe();
 
         let ep_b = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
@@ -102,25 +128,53 @@ async fn test_p1_05_interrupted_manifest_write_under_backpressure_never_corrupts
             async move {
                 let conn = tokio::time::timeout(Duration::from_secs(15), async {
                     ep.accept_incoming().await.unwrap().accept().await.unwrap()
-                }).await.expect("accept timeout");
+                })
+                .await
+                .expect("accept timeout");
                 let _v = run_identity_handshake_with_policy(
-                    &conn, ep.local_principal(), &id, HandshakeRole::Responder, HandshakePolicy::v2(true),
-                ).await.unwrap();
+                    &conn,
+                    ep.local_principal(),
+                    &id,
+                    HandshakeRole::Responder,
+                    HandshakePolicy::v2(true),
+                )
+                .await
+                .unwrap();
                 let (mut send, mut recv) = conn.accept_bi().await.unwrap();
-                assert_eq!(read_stream_kind(&mut recv).await.unwrap(), STREAM_KIND_FOLDER_CONTROL);
+                assert_eq!(
+                    read_stream_kind(&mut recv).await.unwrap(),
+                    STREAM_KIND_FOLDER_CONTROL
+                );
                 let r_mgr = ResourceBudgetManager::new(TransferBudgetConfig::default());
-                let mut reader = FolderControlFrameReader::new(recv, MAX_CONTROL_FRAME_BYTES, r_mgr);
-                let offer_f = reader.next_frame_with_timeout(Duration::from_secs(10)).await.unwrap();
-                let FolderMessage::Offer(offer) = offer_f.msg else { panic!("expected FolderOffer"); };
-                assert!(offer.manifest_bytes > 2 * 1024 * 1024, "manifest must exceed QUIC window: {}", offer.manifest_bytes);
+                let mut reader =
+                    FolderControlFrameReader::new(recv, MAX_CONTROL_FRAME_BYTES, r_mgr);
+                let offer_f = reader
+                    .next_frame_with_timeout(Duration::from_secs(10))
+                    .await
+                    .unwrap();
+                let FolderMessage::Offer(offer) = offer_f.msg else {
+                    panic!("expected FolderOffer");
+                };
+                assert!(
+                    offer.manifest_bytes > 2 * 1024 * 1024,
+                    "manifest must exceed QUIC window: {}",
+                    offer.manifest_bytes
+                );
                 write_cbor_frame(
                     &mut send,
-                    &FolderMessage::Accept(FolderAccept { transfer_id: offer.transfer_id }),
+                    &FolderMessage::Accept(FolderAccept {
+                        transfer_id: offer.transfer_id,
+                    }),
                     MAX_CONTROL_FRAME_BYTES,
-                ).await.unwrap();
+                )
+                .await
+                .unwrap();
 
                 // Read 1 chunk then STOP reading `0x06` so sender hits genuine QUIC backpressure!
-                let first = reader.next_frame_with_timeout(Duration::from_secs(5)).await.unwrap();
+                let first = reader
+                    .next_frame_with_timeout(Duration::from_secs(5))
+                    .await
+                    .unwrap();
                 assert!(matches!(first.msg, FolderMessage::ManifestChunk(c) if c.seq == 0));
                 let _ = chunk0_tx.send(());
 
@@ -134,7 +188,8 @@ async fn test_p1_05_interrupted_manifest_write_under_backpressure_never_corrupts
                                 offer_commitment: [0u8; 32],
                             }),
                             MAX_CONTROL_FRAME_BYTES,
-                        ).await;
+                        )
+                        .await;
                         tokio::time::sleep(Duration::from_millis(120)).await;
                     }
                     "local_cancel" => {
@@ -168,19 +223,41 @@ async fn test_p1_05_interrupted_manifest_write_under_backpressure_never_corrupts
             }
         });
 
-        assert!(core_a.send(1, CoreCommand::SendFolder { ticket: ticket_b, source_path: folder.clone() }).await.accepted);
+        assert!(
+            core_a
+                .send(
+                    1,
+                    CoreCommand::SendFolder {
+                        ticket: ticket_b,
+                        source_path: folder.clone()
+                    }
+                )
+                .await
+                .accepted
+        );
         chunk0_rx.await.expect("peer should receive chunk 0");
         if mode == "local_cancel" {
             tokio::time::sleep(Duration::from_millis(200)).await;
             let lid = *core_a.snapshot().active_transfers.keys().next().unwrap();
-            assert!(core_a.send(2, CoreCommand::CancelTransfer { local_id: lid }).await.accepted);
+            assert!(
+                core_a
+                    .send(2, CoreCommand::CancelTransfer { local_id: lid })
+                    .await
+                    .accepted
+            );
         }
 
         let term_a = wait_terminal(&mut ev_a).await;
         peer_task.await.unwrap();
         match mode {
-            "local_cancel" => assert!(matches!(term_a, TransferState::Cancelled { .. }), "got {term_a:?}"),
-            _ => assert!(matches!(term_a, TransferState::Failed { .. }), "{mode}: got {term_a:?}"),
+            "local_cancel" => assert!(
+                matches!(term_a, TransferState::Cancelled { .. }),
+                "got {term_a:?}"
+            ),
+            _ => assert!(
+                matches!(term_a, TransferState::Failed { .. }),
+                "{mode}: got {term_a:?}"
+            ),
         }
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(core_a.budget_snapshot(), BudgetSnapshot::default());
@@ -193,19 +270,31 @@ async fn test_p1_05_interrupted_manifest_write_under_backpressure_never_corrupts
     let ep1 = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let ep2 = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let t2 = ep2.connection_ticket().unwrap();
-    let acc = tokio::spawn({ let e = ep2.clone(); async move { e.accept_incoming().await.unwrap().accept().await.unwrap() } });
+    let acc = tokio::spawn({
+        let e = ep2.clone();
+        async move { e.accept_incoming().await.unwrap().accept().await.unwrap() }
+    });
     let c1 = ep1.connect_ticket(&t2).await.unwrap();
     let c2 = acc.await.unwrap();
     let (s1, _) = c1.open_bi().await.unwrap();
     let mut writer = FolderControlFrameWriter::new(s1, MAX_CONTROL_FRAME_BYTES);
     let big = vec![0xAAu8; 3 * 1024 * 1024]; // exceeds QUIC stream receive window
-    let err = writer.write_raw_frame(&big, Duration::from_millis(120)).await.unwrap_err();
+    let err = writer
+        .write_raw_frame(&big, Duration::from_millis(120))
+        .await
+        .unwrap_err();
     assert!(matches!(err, dropsite_core::CoreError::TimedOut(_)));
     assert!(writer.is_poisoned());
-    writer.write_terminal_and_finish(
-        &FolderMessage::Error(FolderErrorFrame { transfer_id: None, code: ErrorCode::ProtocolViolation, detail: "must-not-corrupt".into() }),
-        Duration::from_secs(1),
-    ).await;
+    writer
+        .write_terminal_and_finish(
+            &FolderMessage::Error(FolderErrorFrame {
+                transfer_id: None,
+                code: ErrorCode::ProtocolViolation,
+                detail: "must-not-corrupt".into(),
+            }),
+            Duration::from_secs(1),
+        )
+        .await;
     let (_, mut r2) = c2.accept_bi().await.unwrap();
     let mut drain = vec![0u8; 65536];
     let mut saw_reset = false;
@@ -219,7 +308,10 @@ async fn test_p1_05_interrupted_manifest_write_under_backpressure_never_corrupts
             }
         }
     }
-    assert!(saw_reset, "poisoned FolderControlFrameWriter must reset stream on interruption");
+    assert!(
+        saw_reset,
+        "poisoned FolderControlFrameWriter must reset stream on interruption"
+    );
     ep1.close().await;
     ep2.close().await;
 }
@@ -255,30 +347,84 @@ async fn test_p2_3_seqlock_prep_coherence_and_p2_4_phase_specific_progress_field
 
     let id_a = LocalIdentity::generate("p24-a").unwrap();
     let id_b = LocalIdentity::generate("p24-b").unwrap();
-    let (ta, tb) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (ta, tb) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &ta, &id_b, &tb);
 
     let core_a = start_core_with_config(
-        id_a, ta,
-        CoreConfig { transport: loopback_cfg(), transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() }, ..CoreConfig::default() },
-    ).await.unwrap();
+        id_a,
+        ta,
+        CoreConfig {
+            transport: loopback_cfg(),
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
+            ..CoreConfig::default()
+        },
+    )
+    .await
+    .unwrap();
     let core_b = start_core_with_config(
-        id_b, tb,
-        CoreConfig { transport: loopback_cfg(), receive_dir: Some(recv_dir.path().to_path_buf()), transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() }, ..CoreConfig::default() },
-    ).await.unwrap();
+        id_b,
+        tb,
+        CoreConfig {
+            transport: loopback_cfg(),
+            receive_dir: Some(recv_dir.path().to_path_buf()),
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
+            ..CoreConfig::default()
+        },
+    )
+    .await
+    .unwrap();
     let (mut ev_a, mut ev_b) = (core_a.subscribe(), core_b.subscribe());
 
-    assert!(core_a.send(1, CoreCommand::SendFolder { ticket: core_b.snapshot().connection_ticket, source_path: folder }).await.accepted);
+    assert!(
+        core_a
+            .send(
+                1,
+                CoreCommand::SendFolder {
+                    ticket: core_b.snapshot().connection_ticket,
+                    source_path: folder
+                }
+            )
+            .await
+            .accepted
+    );
     let lid_b = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let Ok(CoreEvent::TransferOfferReceived { local_id, .. }) = ev_b.recv().await {
                 return local_id;
             }
         }
-    }).await.unwrap();
-    assert!(core_b.send(2, CoreCommand::RespondToTransferOffer { local_id: lid_b, accept: true }).await.accepted);
-    assert!(matches!(wait_terminal(&mut ev_a).await, TransferState::Completed { .. }));
-    assert!(matches!(wait_terminal(&mut ev_b).await, TransferState::Completed { .. }));
+    })
+    .await
+    .unwrap();
+    assert!(
+        core_b
+            .send(
+                2,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid_b,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
+    assert!(matches!(
+        wait_terminal(&mut ev_a).await,
+        TransferState::Completed { .. }
+    ));
+    assert!(matches!(
+        wait_terminal(&mut ev_b).await,
+        TransferState::Completed { .. }
+    ));
 
     let snap_a = core_a.snapshot();
     let snap_b = core_b.snapshot();
@@ -288,8 +434,14 @@ async fn test_p2_3_seqlock_prep_coherence_and_p2_4_phase_specific_progress_field
     assert_eq!(vb.manifest_bytes_transferred, vb.manifest_bytes.unwrap());
     assert_eq!(vb.dirs_staged, 3);
     assert_eq!(vb.dirs_synced, 4);
-    assert_eq!(va.bytes_prepared, 0, "manifest bytes must not pollute bytes_prepared");
-    assert_eq!(vb.bytes_prepared, 0, "manifest bytes must not pollute bytes_prepared");
+    assert_eq!(
+        va.bytes_prepared, 0,
+        "manifest bytes must not pollute bytes_prepared"
+    );
+    assert_eq!(
+        vb.bytes_prepared, 0,
+        "manifest bytes must not pollute bytes_prepared"
+    );
     assert_eq!(va.bytes_transferred, 256 * 1024);
     assert_eq!(vb.bytes_transferred, 256 * 1024);
 

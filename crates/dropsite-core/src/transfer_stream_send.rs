@@ -50,12 +50,22 @@ pub(crate) async fn run_sender_streaming(
     // P1-13: Account for ALL preparation allocations & handles (512 KiB buffers + 2 FDs + hash worker).
     let (Ok(hash_permit), Ok(prep_buf_permit), Ok(ob_file_permit), Ok(prep_src_permit)) = (
         shared.budgets.try_acquire_hash_worker(),
-        shared.budgets.try_reserve_buffer_bytes(SENDER_PREP_BUFFER_BYTES),
+        shared
+            .budgets
+            .try_reserve_buffer_bytes(SENDER_PREP_BUFFER_BYTES),
         shared.budgets.try_acquire_open_file(),
         shared.budgets.try_acquire_open_file(),
     ) else {
-        send_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
-        return TransferState::Cancelled { reason: "PrepResourceLimit".into() };
+        send_cancel(
+            send,
+            tid,
+            TransferCancelReason::ResourceLimit,
+            setup_timeout,
+        )
+        .await;
+        return TransferState::Cancelled {
+            reason: "PrepResourceLimit".into(),
+        };
     };
 
     // Phase 1: Disk-backed Bao outboard preparation off async workers with liveness heartbeats.
@@ -68,8 +78,15 @@ pub(crate) async fn run_sender_streaming(
         let hb = hashed_bytes.clone();
         move || {
             DiskBackedOutboard::build(
-                &p, &sp, &cf, &hb, outboard_space_permit, ob_file_permit, prep_src_permit,
-                prep_buf_permit, hash_permit,
+                &p,
+                &sp,
+                &cf,
+                &hb,
+                outboard_space_permit,
+                ob_file_permit,
+                prep_src_permit,
+                prep_buf_permit,
+                hash_permit,
             )
         }
     });
@@ -136,16 +153,32 @@ pub(crate) async fn run_sender_streaming(
     };
 
     let Ok(ready) = fsm.on_local_ready(outboard.root()) else {
-        return TransferState::Failed { reason: "invalid sender ready transition".into() };
+        return TransferState::Failed {
+            reason: "invalid sender ready transition".into(),
+        };
     };
     view.bao_root_hex = Some(hex::encode(outboard.root()));
     view.bytes_prepared = view.total_bytes;
-    mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
+    mutate_snapshot(shared, |st| {
+        st.active_transfers.insert(view.local_id, view.clone());
+    })
+    .await;
 
-    if let Err(abort) = write_control_cancellable(send, &TransferMessage::Ready(ready), setup_timeout, cancel_rx).await {
+    if let Err(abort) = write_control_cancellable(
+        send,
+        &TransferMessage::Ready(ready),
+        setup_timeout,
+        cancel_rx,
+    )
+    .await
+    {
         return match abort {
-            ControlWriteAbort::Cancelled(r) => TransferState::Cancelled { reason: format!("{r:?}") },
-            ControlWriteAbort::Error(e) => TransferState::Failed { reason: format!("send TransferReady failed: {e}") },
+            ControlWriteAbort::Cancelled(r) => TransferState::Cancelled {
+                reason: format!("{r:?}"),
+            },
+            ControlWriteAbort::Error(e) => TransferState::Failed {
+                reason: format!("send TransferReady failed: {e}"),
+            },
         };
     }
 
@@ -172,39 +205,77 @@ pub(crate) async fn run_sender_streaming(
     let peer_id = view.peer_device_id;
     let auth = {
         let reg = shared.transfer_registry.lock().await;
-        reg.check_active_and_trusted(view.local_id, || shared.trust.is_trusted(&peer_id).unwrap_or(false))
+        reg.check_active_and_trusted(view.local_id, || {
+            shared.trust.is_trusted(&peer_id).unwrap_or(false)
+        })
     };
     match auth {
         Ok(()) => {}
         Err(RegisterError::NotTrusted) => {
             send_cancel(send, tid, TransferCancelReason::TrustRevoked, setup_timeout).await;
-            return TransferState::Cancelled { reason: "TrustRevoked".into() };
+            return TransferState::Cancelled {
+                reason: "TrustRevoked".into(),
+            };
         }
         Err(RegisterError::Cancelled(r)) => {
             send_cancel(send, tid, r, setup_timeout).await;
-            return TransferState::Cancelled { reason: format!("{r:?}") };
+            return TransferState::Cancelled {
+                reason: format!("{r:?}"),
+            };
         }
-        Err(_) => return TransferState::Cancelled { reason: "transfer unregistered".into() },
+        Err(_) => {
+            return TransferState::Cancelled {
+                reason: "transfer unregistered".into(),
+            };
+        }
     }
 
     // Phase 3: Open uni Bao stream with exact P1-13 permits (576 KiB buffers + cloned source FD).
     let (Ok(buf_permit), Ok(src_clone_permit)) = (
-        shared.budgets.try_reserve_buffer_bytes(SENDER_STREAM_BUFFER_BYTES),
+        shared
+            .budgets
+            .try_reserve_buffer_bytes(SENDER_STREAM_BUFFER_BYTES),
         shared.budgets.try_acquire_open_file(),
     ) else {
-        send_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
-        return TransferState::Cancelled { reason: "StreamResourceLimit".into() };
+        send_cancel(
+            send,
+            tid,
+            TransferCancelReason::ResourceLimit,
+            setup_timeout,
+        )
+        .await;
+        return TransferState::Cancelled {
+            reason: "StreamResourceLimit".into(),
+        };
     };
     let mut data_send = match open_uni_with_timeout(conn, setup_timeout).await {
         Ok(s) => s,
-        Err(e) => return TransferState::Failed { reason: format!("open data stream failed: {e}") },
+        Err(e) => {
+            return TransferState::Failed {
+                reason: format!("open data stream failed: {e}"),
+            };
+        }
     };
-    let hdr = TransferDataHeader { version: PROTOCOL_VERSION_V1, transfer_id: tid };
-    if write_stream_kind_with_timeout(&mut data_send, STREAM_KIND_TRANSFER_DATA, setup_timeout).await.is_err()
-        || write_cbor_frame_with_timeout(&mut data_send, &hdr, MAX_TRANSFER_DATA_HEADER_BYTES, setup_timeout).await.is_err()
+    let hdr = TransferDataHeader {
+        version: PROTOCOL_VERSION_V1,
+        transfer_id: tid,
+    };
+    if write_stream_kind_with_timeout(&mut data_send, STREAM_KIND_TRANSFER_DATA, setup_timeout)
+        .await
+        .is_err()
+        || write_cbor_frame_with_timeout(
+            &mut data_send,
+            &hdr,
+            MAX_TRANSFER_DATA_HEADER_BYTES,
+            setup_timeout,
+        )
+        .await
+        .is_err()
     {
         let _ = data_send.reset(5);
-        return TransferState::Failed { reason: "write data stream header failed".into() };
+        return TransferState::Failed {
+            reason: "write data stream header failed".into(),
+        };
     }
 
     publish_transfer_state(shared, view, TransferState::Streaming).await;
@@ -219,8 +290,16 @@ pub(crate) async fn run_sender_streaming(
     let stream_outcome: Result<(), TransferState> = {
         let mut sink = IrohTransferSink(&mut data_send);
         let send_fut = stream_send_verified_with_hooks(
-            &pinned, source_path, outboard, &mut sink, cancel_flag.clone(), bytes_sent.clone(),
-            src_clone_permit, buf_permit, io_tracker.clone(), shared.config.stream_io_fault_hooks,
+            &pinned,
+            source_path,
+            outboard,
+            &mut sink,
+            cancel_flag.clone(),
+            bytes_sent.clone(),
+            src_clone_permit,
+            buf_permit,
+            io_tracker.clone(),
+            shared.config.stream_io_fault_hooks,
         );
         tokio::pin!(send_fut);
         loop {

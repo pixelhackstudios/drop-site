@@ -64,8 +64,8 @@ fn os_available_inodes(_path: &Path) -> Option<u64> {
 
 #[cfg(unix)]
 fn os_available_bytes(path: &Path) -> Result<u64, TransferError> {
-    let stat = rustix::fs::statvfs(path)
-        .map_err(|e| TransferError::Io(format!("statvfs failed: {e}")))?;
+    let stat =
+        rustix::fs::statvfs(path).map_err(|e| TransferError::Io(format!("statvfs failed: {e}")))?;
     let frsize = if stat.f_frsize > 0 {
         stat.f_frsize
     } else {

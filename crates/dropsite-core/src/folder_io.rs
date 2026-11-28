@@ -31,7 +31,11 @@ pub(crate) struct PrefixedIrohTransferSource<'a> {
 
 impl<'a> PrefixedIrohTransferSource<'a> {
     pub fn new(prefix: Vec<u8>, recv: &'a mut IrohRecvStream) -> Self {
-        Self { prefix, pos: 0, recv }
+        Self {
+            prefix,
+            pos: 0,
+            recv,
+        }
     }
 }
 
@@ -56,7 +60,10 @@ pub(crate) async fn send_folder_reject(
     reason: TransferRejectReason,
     timeout: Duration,
 ) {
-    let msg = FolderMessage::Reject(FolderReject { transfer_id, reason });
+    let msg = FolderMessage::Reject(FolderReject {
+        transfer_id,
+        reason,
+    });
     send.write_terminal_and_finish(&msg, timeout).await;
 }
 
@@ -66,7 +73,10 @@ pub(crate) async fn send_folder_cancel(
     reason: TransferCancelReason,
     timeout: Duration,
 ) {
-    let msg = FolderMessage::Cancel(FolderCancel { transfer_id, reason });
+    let msg = FolderMessage::Cancel(FolderCancel {
+        transfer_id,
+        reason,
+    });
     send.write_terminal_and_finish(&msg, timeout).await;
 }
 
@@ -77,7 +87,11 @@ pub(crate) async fn send_folder_protocol_error(
     detail: &str,
     timeout: Duration,
 ) {
-    let err = FolderMessage::Error(FolderErrorFrame { transfer_id, code, detail: detail.into() });
+    let err = FolderMessage::Error(FolderErrorFrame {
+        transfer_id,
+        code,
+        detail: detail.into(),
+    });
     send.write_terminal_and_finish(&err, timeout).await;
 }
 
@@ -90,15 +104,30 @@ pub(crate) async fn classify_folder_read_error(
 ) -> TransferState {
     if is_budget_error(&err) {
         send_folder_cancel(send, tid, TransferCancelReason::ResourceLimit, timeout).await;
-        return TransferState::Cancelled { reason: format!("ResourceLimit during {context}: {err}") };
+        return TransferState::Cancelled {
+            reason: format!("ResourceLimit during {context}: {err}"),
+        };
     }
     match err {
         CoreError::Protocol(e) => {
-            send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "malformed folder control frame", timeout).await;
-            TransferState::Failed { reason: format!("ProtocolViolation during {context}: {e}") }
+            send_folder_protocol_error(
+                send,
+                Some(tid),
+                ErrorCode::ProtocolViolation,
+                "malformed folder control frame",
+                timeout,
+            )
+            .await;
+            TransferState::Failed {
+                reason: format!("ProtocolViolation during {context}: {e}"),
+            }
         }
-        CoreError::TimedOut(msg) => TransferState::Failed { reason: format!("timeout during {context}: {msg}") },
-        other => TransferState::Cancelled { reason: format!("peer closed during {context}: {other}") },
+        CoreError::TimedOut(msg) => TransferState::Failed {
+            reason: format!("timeout during {context}: {msg}"),
+        },
+        other => TransferState::Cancelled {
+            reason: format!("peer closed during {context}: {other}"),
+        },
     }
 }
 
@@ -111,27 +140,67 @@ pub(crate) async fn handle_terminal_or_bad_folder_recv_msg(
     phase: &str,
 ) -> TransferState {
     if let Err(e) = msg.validate_bounds() {
-        send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "bounds violation", timeout).await;
-        return TransferState::Failed { reason: format!("ProtocolViolation: {e}") };
+        send_folder_protocol_error(
+            send,
+            Some(tid),
+            ErrorCode::ProtocolViolation,
+            "bounds violation",
+            timeout,
+        )
+        .await;
+        return TransferState::Failed {
+            reason: format!("ProtocolViolation: {e}"),
+        };
     }
     match msg {
         FolderMessage::Cancel(c) => match fsm.on_remote_cancel(c) {
-            Ok(()) => TransferState::Cancelled { reason: format!("{:?}", c.reason) },
+            Ok(()) => TransferState::Cancelled {
+                reason: format!("{:?}", c.reason),
+            },
             Err(e) => {
-                send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid folder cancel frame", timeout).await;
-                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
+                send_folder_protocol_error(
+                    send,
+                    Some(tid),
+                    ErrorCode::ProtocolViolation,
+                    "invalid folder cancel frame",
+                    timeout,
+                )
+                .await;
+                TransferState::Failed {
+                    reason: format!("ProtocolViolation: {e}"),
+                }
             }
         },
         FolderMessage::Error(err) => match fsm.on_remote_error(err) {
-            Ok(()) => TransferState::Failed { reason: format!("{:?}: {}", err.code, err.detail) },
+            Ok(()) => TransferState::Failed {
+                reason: format!("{:?}: {}", err.code, err.detail),
+            },
             Err(e) => {
-                send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid folder error frame", timeout).await;
-                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
+                send_folder_protocol_error(
+                    send,
+                    Some(tid),
+                    ErrorCode::ProtocolViolation,
+                    "invalid folder error frame",
+                    timeout,
+                )
+                .await;
+                TransferState::Failed {
+                    reason: format!("ProtocolViolation: {e}"),
+                }
             }
         },
         _ => {
-            send_folder_protocol_error(send, Some(tid), ErrorCode::InvalidStateTransition, "unexpected receiver folder frame", timeout).await;
-            TransferState::Failed { reason: format!("ProtocolViolation: unexpected folder frame in {phase}") }
+            send_folder_protocol_error(
+                send,
+                Some(tid),
+                ErrorCode::InvalidStateTransition,
+                "unexpected receiver folder frame",
+                timeout,
+            )
+            .await;
+            TransferState::Failed {
+                reason: format!("ProtocolViolation: unexpected folder frame in {phase}"),
+            }
         }
     }
 }
@@ -145,27 +214,67 @@ pub(crate) async fn handle_terminal_or_bad_folder_sender_msg(
     phase: &str,
 ) -> TransferState {
     if let Err(e) = msg.validate_bounds() {
-        send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "bounds violation", timeout).await;
-        return TransferState::Failed { reason: format!("ProtocolViolation: {e}") };
+        send_folder_protocol_error(
+            send,
+            Some(tid),
+            ErrorCode::ProtocolViolation,
+            "bounds violation",
+            timeout,
+        )
+        .await;
+        return TransferState::Failed {
+            reason: format!("ProtocolViolation: {e}"),
+        };
     }
     match msg {
         FolderMessage::Cancel(c) => match fsm.on_remote_cancel(c) {
-            Ok(()) => TransferState::Cancelled { reason: format!("{:?}", c.reason) },
+            Ok(()) => TransferState::Cancelled {
+                reason: format!("{:?}", c.reason),
+            },
             Err(e) => {
-                send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid folder cancel frame", timeout).await;
-                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
+                send_folder_protocol_error(
+                    send,
+                    Some(tid),
+                    ErrorCode::ProtocolViolation,
+                    "invalid folder cancel frame",
+                    timeout,
+                )
+                .await;
+                TransferState::Failed {
+                    reason: format!("ProtocolViolation: {e}"),
+                }
             }
         },
         FolderMessage::Error(err) => match fsm.on_remote_error(err) {
-            Ok(()) => TransferState::Failed { reason: format!("{:?}: {}", err.code, err.detail) },
+            Ok(()) => TransferState::Failed {
+                reason: format!("{:?}: {}", err.code, err.detail),
+            },
             Err(e) => {
-                send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid folder error frame", timeout).await;
-                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
+                send_folder_protocol_error(
+                    send,
+                    Some(tid),
+                    ErrorCode::ProtocolViolation,
+                    "invalid folder error frame",
+                    timeout,
+                )
+                .await;
+                TransferState::Failed {
+                    reason: format!("ProtocolViolation: {e}"),
+                }
             }
         },
         _ => {
-            send_folder_protocol_error(send, Some(tid), ErrorCode::InvalidStateTransition, "unexpected sender folder frame", timeout).await;
-            TransferState::Failed { reason: format!("ProtocolViolation: unexpected folder frame in {phase}") }
+            send_folder_protocol_error(
+                send,
+                Some(tid),
+                ErrorCode::InvalidStateTransition,
+                "unexpected sender folder frame",
+                timeout,
+            )
+            .await;
+            TransferState::Failed {
+                reason: format!("ProtocolViolation: unexpected folder frame in {phase}"),
+            }
         }
     }
 }
@@ -180,19 +289,27 @@ pub(crate) async fn check_folder_auth_or_cancel(
 ) -> Option<TransferState> {
     let auth = {
         let reg = shared.transfer_registry.lock().await;
-        reg.check_active_and_trusted(local_id, || shared.trust.is_trusted(&peer_id).unwrap_or(false))
+        reg.check_active_and_trusted(local_id, || {
+            shared.trust.is_trusted(&peer_id).unwrap_or(false)
+        })
     };
     match auth {
         Ok(()) => None,
         Err(RegisterError::NotTrusted) => {
             send_folder_cancel(send, tid, TransferCancelReason::TrustRevoked, timeout).await;
-            Some(TransferState::Cancelled { reason: "TrustRevoked".into() })
+            Some(TransferState::Cancelled {
+                reason: "TrustRevoked".into(),
+            })
         }
         Err(RegisterError::Cancelled(r)) => {
             send_folder_cancel(send, tid, r, timeout).await;
-            Some(TransferState::Cancelled { reason: format!("{r:?}") })
+            Some(TransferState::Cancelled {
+                reason: format!("{r:?}"),
+            })
         }
-        Err(_) => Some(TransferState::Cancelled { reason: "transfer unregistered".into() }),
+        Err(_) => Some(TransferState::Cancelled {
+            reason: "transfer unregistered".into(),
+        }),
     }
 }
 
@@ -205,6 +322,13 @@ pub(crate) async fn cleanup_staged_folder_async(
     match tokio::task::spawn_blocking(move || staged.cleanup(&root)).await {
         Ok(Ok(())) => {}
         Ok(Err(e)) => record_staging_cleanup_error(shared, &key, e.to_string()).await,
-        Err(e) => record_staging_cleanup_error(shared, &key, format!("folder cleanup worker panicked: {e}")).await,
+        Err(e) => {
+            record_staging_cleanup_error(
+                shared,
+                &key,
+                format!("folder cleanup worker panicked: {e}"),
+            )
+            .await
+        }
     }
 }

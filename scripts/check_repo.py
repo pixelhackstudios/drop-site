@@ -73,7 +73,10 @@ ALLOWED_LICENSES = {
     "MIT-0",
 }
 
-# Explicit allowlists for source-size guardrails (<=300 target; 301-500 justified; >500 approved).
+# Source-size guardrails evaluated strictly AFTER standard `cargo fmt --all -- --check`:
+# - <=300 lines: preferred guideline (not mandatory)
+# - 301-500 lines: acceptable when cohesive and readable, with justification in JUSTIFIED_301_500
+# - >500 lines: requires explicit project-owner approval in APPROVED_OVER_500 or decomposition
 JUSTIFIED_301_500: dict[str, str] = {}
 APPROVED_OVER_500: dict[str, str] = {}
 
@@ -82,6 +85,29 @@ def check_docs(errors: list[str]) -> None:
     for rel in REQUIRED_DOCS:
         if not (ROOT / rel).is_file():
             errors.append(f"Missing required governance document: {rel}")
+
+
+def check_rust_formatting(errors: list[str]) -> None:
+    """Enforce stock rustfmt defaults and verify formatting before source-size checks."""
+    for name in ("rustfmt.toml", ".rustfmt.toml"):
+        for candidate in sorted(ROOT.rglob(name)):
+            rel = candidate.relative_to(ROOT).as_posix()
+            if rel.startswith(("target/", "spikes/target/", ".harness/")) or "/target/" in rel:
+                continue
+            errors.append(
+                f"Disallowed custom rustfmt config `{rel}` (standard rustfmt defaults are mandatory)"
+            )
+    manifests = [ROOT / "Cargo.toml", ROOT / "spikes" / "Cargo.toml"]
+    for manifest in manifests:
+        if not manifest.is_file():
+            continue
+        cmd = ["cargo", "fmt", "--manifest-path", str(manifest), "--all", "--", "--check"]
+        proc = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
+        if proc.returncode != 0:
+            rel = manifest.relative_to(ROOT).as_posix()
+            errors.append(
+                f"Rust formatting check failed for `{rel}` (run `cargo fmt --all` before checking source sizes)"
+            )
 
 
 def check_source_sizes(errors: list[str]) -> int:
@@ -218,6 +244,7 @@ def main() -> int:
     warnings: list[str] = []
 
     check_docs(errors)
+    check_rust_formatting(errors)
     files_checked = check_source_sizes(errors)
     check_production_layering(errors)
 

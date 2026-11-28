@@ -48,11 +48,11 @@ pub(crate) async fn initiate_pairing(
     OsRng.fill_bytes(&mut sid);
     let sid_hex = hex::encode(sid);
     let (cancel_tx, cancel_rx) = oneshot::channel();
-    shared
-        .rate_limiter
-        .lock()
-        .await
-        .try_begin_outbound(peer_id, sid_hex.clone(), Some(cancel_tx))?;
+    shared.rate_limiter.lock().await.try_begin_outbound(
+        peer_id,
+        sid_hex.clone(),
+        Some(cancel_tx),
+    )?;
 
     // Every error after slot acquisition MUST flow through `finalize_pairing` to guarantee cleanup.
     let outcome = run_outbound_stream(

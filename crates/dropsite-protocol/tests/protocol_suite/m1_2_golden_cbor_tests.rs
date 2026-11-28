@@ -55,9 +55,11 @@ fn test_m1_2_golden_cbor_vectors_unchanged() {
          68636f6d6d69745f6958202222222222222222222222222222222222222222222222222222222222222222\
          6f706169725f73657373696f6e5f69645011111111111111111111111111111111"
     );
-    let msg_bytes =
-        encode_cde_bounded(&TransferMessage::Offer(offer.clone()), MAX_CONTROL_FRAME_BYTES)
-            .unwrap();
+    let msg_bytes = encode_cde_bounded(
+        &TransferMessage::Offer(offer.clone()),
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .unwrap();
     assert_eq!(
         decode_canonical_bounded::<TransferMessage>(&msg_bytes, MAX_CONTROL_FRAME_BYTES).unwrap(),
         TransferMessage::Offer(offer)
@@ -182,7 +184,9 @@ fn test_canonical_cbor_enforces_preflight_depth_collection_trailing_dups_and_non
     assert!(decode_canonical_bounded::<SmallRecord>(&unsorted_keys, 256).is_err());
 
     // 6. Duplicate map keys rejected.
-    let dup_keys = [0xA3, 0x61, b'a', 0x01, 0x61, b'a', 0x01, 0x62, b'b', b'b', 0x02];
+    let dup_keys = [
+        0xA3, 0x61, b'a', 0x01, 0x61, b'a', 0x01, 0x62, b'b', b'b', 0x02,
+    ];
     assert!(decode_canonical_bounded::<SmallRecord>(&dup_keys, 256).is_err());
 
     // 7. Unknown extra struct field rejected by canonical round-trip check.

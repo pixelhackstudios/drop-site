@@ -266,8 +266,14 @@ fn test_illegal_state_orderings_and_commitment_mismatches_rejected() {
 #[test]
 fn test_p1_01_completion_durability_wire_version_mapping() {
     use CompletionDurability::*;
-    assert_eq!(FullDirectoryAndFileSync.for_wire_protocol_version(PROTOCOL_VERSION_V1), FullDirectoryAndFileSync);
-    assert_eq!(FileFlushedDirectorySyncUnavailable.for_wire_protocol_version(PROTOCOL_VERSION_V1), FileFlushedDirectorySyncUnavailable);
+    assert_eq!(
+        FullDirectoryAndFileSync.for_wire_protocol_version(PROTOCOL_VERSION_V1),
+        FullDirectoryAndFileSync
+    );
+    assert_eq!(
+        FileFlushedDirectorySyncUnavailable.for_wire_protocol_version(PROTOCOL_VERSION_V1),
+        FileFlushedDirectorySyncUnavailable
+    );
     assert_eq!(
         DirectoryAndFileSyncedWithoutFullBarrier.for_wire_protocol_version(PROTOCOL_VERSION_V1),
         FileFlushedDirectorySyncUnavailable
@@ -282,17 +288,26 @@ fn test_p1_01_completion_durability_wire_version_mapping() {
     let root = [0x62; 32];
     for (ver, expected) in [
         (PROTOCOL_VERSION_V1, FileFlushedDirectorySyncUnavailable),
-        (PROTOCOL_VERSION_V2, DirectoryAndFileSyncedWithoutFullBarrier),
+        (
+            PROTOCOL_VERSION_V2,
+            DirectoryAndFileSyncedWithoutFullBarrier,
+        ),
     ] {
         let mut rx = ReceiverTransferFsm::new(h_id);
         let c = rx.on_offer(offer.clone()).unwrap();
         let _ = rx.on_local_accept().unwrap();
         rx.on_ready(&TransferReady {
-            transfer_id: offer.transfer_id, offer_commitment: c, bao_root: root, total_bytes: 1024,
-        }).unwrap();
+            transfer_id: offer.transfer_id,
+            offer_commitment: c,
+            bao_root: root,
+            total_bytes: 1024,
+        })
+        .unwrap();
         let _ = rx.on_local_start().unwrap();
         rx.on_payload_verified().unwrap();
-        let complete = rx.on_durably_finalized_for_version(DirectoryAndFileSyncedWithoutFullBarrier, ver).unwrap();
+        let complete = rx
+            .on_durably_finalized_for_version(DirectoryAndFileSyncedWithoutFullBarrier, ver)
+            .unwrap();
         assert_eq!(complete.durability, expected);
     }
 }

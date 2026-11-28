@@ -49,7 +49,10 @@ fn test_hostile_filenames_rejected_including_superscript_bidi_and_staging_namesp
 
     let ok = ValidatedFileName::parse("quarterly_report (2026).pdf").unwrap();
     assert_eq!(ok.as_str(), "quarterly_report (2026).pdf");
-    assert_eq!(sanitize_terminal_text("ok\x1b[31m\u{202E}"), "ok\\u{001B}[31m\\u{202E}");
+    assert_eq!(
+        sanitize_terminal_text("ok\x1b[31m\u{202E}"),
+        "ok\\u{001B}[31m\\u{202E}"
+    );
 }
 
 #[test]
@@ -70,9 +73,15 @@ fn test_validated_offer_and_outboard_size_math() {
     assert_eq!(expected_outboard_bytes(0), 0);
     assert_eq!(expected_outboard_bytes(16 * 1024), 0);
     let ob_256m = expected_outboard_bytes(256 * 1024 * 1024);
-    assert!(ob_256m > 500_000 && ob_256m < 2_000_000, "unexpected 256MiB outboard: {ob_256m}");
+    assert!(
+        ob_256m > 500_000 && ob_256m < 2_000_000,
+        "unexpected 256MiB outboard: {ob_256m}"
+    );
     let ob_100g = expected_outboard_bytes(100 * 1024 * 1024 * 1024);
-    assert!(ob_100g > 350_000_000 && ob_100g < 450_000_000, "unexpected 100GiB outboard: {ob_100g}");
+    assert!(
+        ob_100g > 350_000_000 && ob_100g < 450_000_000,
+        "unexpected 100GiB outboard: {ob_100g}"
+    );
 }
 
 #[test]
@@ -102,12 +111,21 @@ fn test_resource_budget_caps_and_raii_drop_cleanup() {
         assert!(mgr.try_acquire_connection().is_err());
 
         let _s1 = mgr.try_acquire_pre_offer_stream(p1).unwrap();
-        assert!(mgr.try_acquire_pre_offer_stream(p1).is_err(), "per-peer stream cap");
+        assert!(
+            mgr.try_acquire_pre_offer_stream(p1).is_err(),
+            "per-peer stream cap"
+        );
         let _s2 = mgr.try_acquire_pre_offer_stream(p2).unwrap();
-        assert!(mgr.try_acquire_pre_offer_stream(p2).is_err(), "global stream cap");
+        assert!(
+            mgr.try_acquire_pre_offer_stream(p2).is_err(),
+            "global stream cap"
+        );
 
         let _o1 = mgr.try_acquire_pending_offer(p1).unwrap();
-        assert!(mgr.try_acquire_pending_offer(p1).is_err(), "per-peer offer cap");
+        assert!(
+            mgr.try_acquire_pending_offer(p1).is_err(),
+            "per-peer offer cap"
+        );
         let _o2 = mgr.try_acquire_pending_offer(p2).unwrap();
 
         let _t1 = mgr.try_acquire_active_transfer().unwrap();
@@ -152,12 +170,17 @@ fn test_free_space_budget_and_os_query() {
         max_outboard_bytes: 0,
         ..Default::default()
     });
-    let _st = mgr.try_reserve_staging_with_space(6_000, 10_000, true).unwrap();
+    let _st = mgr
+        .try_reserve_staging_with_space(6_000, 10_000, true)
+        .unwrap();
     assert!(
-        mgr.try_reserve_outboard_with_space(3_500, 10_000, true).is_err(),
+        mgr.try_reserve_outboard_with_space(3_500, 10_000, true)
+            .is_err(),
         "shared-FS outboard + staging (9500 + 1000 floor > 10000) must be rejected"
     );
-    let _ob = mgr.try_reserve_outboard_with_space(3_000, 10_000, true).unwrap();
+    let _ob = mgr
+        .try_reserve_outboard_with_space(3_000, 10_000, true)
+        .unwrap();
     assert!(mgr.try_reserve_staging_with_space(1, 10_000, true).is_err());
     drop((_st, _ob));
     assert_eq!(mgr.snapshot(), BudgetSnapshot::default());
@@ -197,7 +220,10 @@ fn test_pre_offer_source_pinning_detects_replacement_mutation_and_rejects_dir() 
     let mut_path = dir.path().join("mutate.bin");
     std::fs::write(&mut_path, b"123456").unwrap();
     let pinned2 = PinnedSourceFile::open(&mut_path, mgr.try_acquire_open_file().unwrap()).unwrap();
-    let mut f = std::fs::OpenOptions::new().append(true).open(&mut_path).unwrap();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&mut_path)
+        .unwrap();
     f.write_all(b"789").unwrap();
     drop(f);
     assert!(pinned2.verify_unchanged(&mut_path).is_err());
@@ -232,7 +258,10 @@ fn test_unix_fifo_and_symlink_rejected_immediately_without_blocking() {
 
     let t0 = Instant::now();
     let res = PinnedSourceFile::open(&fifo_path, mgr.try_acquire_open_file().unwrap());
-    assert!(res.is_err(), "FIFO must be rejected as unsupported source type");
+    assert!(
+        res.is_err(),
+        "FIFO must be rejected as unsupported source type"
+    );
     assert!(
         t0.elapsed() < Duration::from_secs(1),
         "opening FIFO blocked for {:?}",

@@ -43,15 +43,24 @@ async fn test_e2e_folder_transfers_empty_nested_large_unicode_collision_and_egre
 
     let id_a = LocalIdentity::generate("folder-alice").unwrap();
     let id_b = LocalIdentity::generate("folder-bob").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
 
     let cfg_a = CoreConfig {
         transport: loopback_cfg(),
-        transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+        transfer_budgets: TransferBudgetConfig {
+            min_free_space_bytes: 1024,
+            ..Default::default()
+        },
         ..CoreConfig::default()
     };
-    let cfg_b = CoreConfig { receive_dir: Some(recv_dir.path().to_path_buf()), ..cfg_a.clone() };
+    let cfg_b = CoreConfig {
+        receive_dir: Some(recv_dir.path().to_path_buf()),
+        ..cfg_a.clone()
+    };
     let core_a = start_core_with_config(id_a, trust_a, cfg_a).await.unwrap();
     let core_b = start_core_with_config(id_b, trust_b, cfg_b).await.unwrap();
     assert_eq!(fs::read_dir(recv_dir.path()).unwrap().count(), 0);
@@ -67,58 +76,172 @@ async fn test_e2e_folder_transfers_empty_nested_large_unicode_collision_and_egre
     // Case 1: Completely empty folder.
     let empty_dir = src_root.path().join("empty_folder");
     fs::create_dir_all(&empty_dir).unwrap();
-    assert!(core_a.send(1, CoreCommand::SendFolder { ticket: ticket_b.clone(), source_path: empty_dir }).await.accepted);
+    assert!(
+        core_a
+            .send(
+                1,
+                CoreCommand::SendFolder {
+                    ticket: ticket_b.clone(),
+                    source_path: empty_dir
+                }
+            )
+            .await
+            .accepted
+    );
     let (lid1, kind1, fc1, dc1) = wait_offer(&mut ev_b).await;
     assert_eq!((kind1, fc1, dc1), (TransferKind::Folder, Some(0), Some(0)));
-    assert!(core_b.send(2, CoreCommand::RespondToTransferOffer { local_id: lid1, accept: true }).await.accepted);
+    assert!(
+        core_b
+            .send(
+                2,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid1,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
     let (term_a1, _) = wait_terminal_and_progress(&mut ev_a).await;
     let (term_b1, _) = wait_terminal_and_progress(&mut ev_b).await;
-    assert!(matches!(term_a1, TransferState::Completed { durability, .. } if durability == expected_dur));
-    assert_eq!(term_b1, TransferState::Completed { final_name: "empty_folder".into(), durability: expected_dur });
+    assert!(
+        matches!(term_a1, TransferState::Completed { durability, .. } if durability == expected_dur)
+    );
+    assert_eq!(
+        term_b1,
+        TransferState::Completed {
+            final_name: "empty_folder".into(),
+            durability: expected_dur
+        }
+    );
     assert!(recv_dir.path().join("empty_folder").is_dir());
 
     // Case 2: Nested empty dirs + Unicode file + 0-byte + small + 3 MiB large file (Bao outboard).
     let proj_dir = src_root.path().join("project");
     fs::create_dir_all(proj_dir.join("docs/empty_sub")).unwrap();
     fs::create_dir_all(proj_dir.join("assets/deep/nested")).unwrap();
-    let large_payload: Vec<u8> = (0..(3 * 1024 * 1024 + 19)).map(|i| ((i * 31 + 5) & 0xFF) as u8).collect();
+    let large_payload: Vec<u8> = (0..(3 * 1024 * 1024 + 19))
+        .map(|i| ((i * 31 + 5) & 0xFF) as u8)
+        .collect();
     fs::write(proj_dir.join("zero.bin"), b"").unwrap();
     fs::write(proj_dir.join("docs/caf\u{00E9}.txt"), b"unicode-content").unwrap();
-    fs::write(proj_dir.join("assets/deep/nested/large.bin"), &large_payload).unwrap();
+    fs::write(
+        proj_dir.join("assets/deep/nested/large.bin"),
+        &large_payload,
+    )
+    .unwrap();
 
-    assert!(core_a.send(3, CoreCommand::SendFolder { ticket: ticket_b.clone(), source_path: proj_dir }).await.accepted);
+    assert!(
+        core_a
+            .send(
+                3,
+                CoreCommand::SendFolder {
+                    ticket: ticket_b.clone(),
+                    source_path: proj_dir
+                }
+            )
+            .await
+            .accepted
+    );
     let (lid2, kind2, fc2, dc2) = wait_offer(&mut ev_b).await;
     assert_eq!((kind2, fc2, dc2), (TransferKind::Folder, Some(3), Some(5)));
-    assert!(core_b.send(4, CoreCommand::RespondToTransferOffer { local_id: lid2, accept: true }).await.accepted);
+    assert!(
+        core_b
+            .send(
+                4,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid2,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
     let (term_a2, prog_a2) = wait_terminal_and_progress(&mut ev_a).await;
     let (term_b2, prog_b2) = wait_terminal_and_progress(&mut ev_b).await;
-    assert!(prog_a2 || prog_b2, "expected coalesced TransferProgress events for 3 MiB folder");
-    assert!(matches!(term_a2, TransferState::Completed { durability, .. } if durability == expected_dur));
-    assert_eq!(term_b2, TransferState::Completed { final_name: "project".into(), durability: expected_dur });
+    assert!(
+        prog_a2 || prog_b2,
+        "expected coalesced TransferProgress events for 3 MiB folder"
+    );
+    assert!(
+        matches!(term_a2, TransferState::Completed { durability, .. } if durability == expected_dur)
+    );
+    assert_eq!(
+        term_b2,
+        TransferState::Completed {
+            final_name: "project".into(),
+            durability: expected_dur
+        }
+    );
 
     // Case 3: Collision — re-send a different folder also named `project` -> lands at `project (1)`.
     let proj_v2 = src_root.path().join("v2/project");
     fs::create_dir_all(&proj_v2).unwrap();
     fs::write(proj_v2.join("v2.txt"), b"second-version").unwrap();
-    assert!(core_a.send(5, CoreCommand::SendFolder { ticket: ticket_b, source_path: proj_v2 }).await.accepted);
+    assert!(
+        core_a
+            .send(
+                5,
+                CoreCommand::SendFolder {
+                    ticket: ticket_b,
+                    source_path: proj_v2
+                }
+            )
+            .await
+            .accepted
+    );
     let (lid3, kind3, fc3, dc3) = wait_offer(&mut ev_b).await;
     assert_eq!((kind3, fc3, dc3), (TransferKind::Folder, Some(1), Some(0)));
-    assert!(core_b.send(6, CoreCommand::RespondToTransferOffer { local_id: lid3, accept: true }).await.accepted);
+    assert!(
+        core_b
+            .send(
+                6,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid3,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
     let (term_a3, _) = wait_terminal_and_progress(&mut ev_a).await;
     let (term_b3, _) = wait_terminal_and_progress(&mut ev_b).await;
-    assert!(matches!(term_a3, TransferState::Completed { durability, .. } if durability == expected_dur));
-    assert_eq!(term_b3, TransferState::Completed { final_name: "project (1)".into(), durability: expected_dur });
+    assert!(
+        matches!(term_a3, TransferState::Completed { durability, .. } if durability == expected_dur)
+    );
+    assert_eq!(
+        term_b3,
+        TransferState::Completed {
+            final_name: "project (1)".into(),
+            durability: expected_dur
+        }
+    );
 
     // Verify all published trees byte-for-byte without clobbering.
     assert!(recv_dir.path().join("project/docs/empty_sub").is_dir());
-    assert_eq!(fs::read(recv_dir.path().join("project/zero.bin")).unwrap(), b"");
-    assert_eq!(fs::read(recv_dir.path().join("project/docs/caf\u{00E9}.txt")).unwrap(), b"unicode-content");
-    assert_eq!(fs::read(recv_dir.path().join("project/assets/deep/nested/large.bin")).unwrap(), large_payload);
-    assert_eq!(fs::read(recv_dir.path().join("project (1)/v2.txt")).unwrap(), b"second-version");
+    assert_eq!(
+        fs::read(recv_dir.path().join("project/zero.bin")).unwrap(),
+        b""
+    );
+    assert_eq!(
+        fs::read(recv_dir.path().join("project/docs/caf\u{00E9}.txt")).unwrap(),
+        b"unicode-content"
+    );
+    assert_eq!(
+        fs::read(recv_dir.path().join("project/assets/deep/nested/large.bin")).unwrap(),
+        large_payload
+    );
+    assert_eq!(
+        fs::read(recv_dir.path().join("project (1)/v2.txt")).unwrap(),
+        b"second-version"
+    );
 
     let staging = recv_dir.path().join(STAGING_DIR_NAME);
     assert_eq!(
-        fs::read_dir(&staging).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(),
+        fs::read_dir(&staging)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME)
+            .count(),
         0,
         "expected zero staging leftovers after folder transfers"
     );
@@ -130,9 +253,16 @@ async fn test_e2e_folder_transfers_empty_nested_large_unicode_collision_and_egre
     core_b.shutdown().await;
 
     let obs = monitor.finish().await.unwrap();
-    if let EgressObservation::LinuxSocketSnapshot { samples_taken, external_remotes } = obs {
+    if let EgressObservation::LinuxSocketSnapshot {
+        samples_taken,
+        external_remotes,
+    } = obs
+    {
         assert!(samples_taken >= 1);
-        assert!(external_remotes.is_empty(), "unexpected external egress: {external_remotes:?}");
+        assert!(
+            external_remotes.is_empty(),
+            "unexpected external egress: {external_remotes:?}"
+        );
     }
 }
 
@@ -142,11 +272,18 @@ async fn test_startup_crash_recovery_completes_finalized_folder_on_restart() {
     let recv_dir = tempfile::tempdir().unwrap();
     let folder = src_root.path().join("crash_rec_dir");
     fs::create_dir_all(folder.join("sub")).unwrap();
-    fs::write(folder.join("sub/data.bin"), b"durable-folder-recovery-payload").unwrap();
+    fs::write(
+        folder.join("sub/data.bin"),
+        b"durable-folder-recovery-payload",
+    )
+    .unwrap();
 
     let id_a = LocalIdentity::generate("rec-sender").unwrap();
     let id_b = LocalIdentity::generate("rec-receiver").unwrap();
-    let (ta, tb) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (ta, tb) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &ta, &id_b, &tb);
 
     let core_a = start_core_with_config(
@@ -155,7 +292,10 @@ async fn test_startup_crash_recovery_completes_finalized_folder_on_restart() {
         CoreConfig {
             transport: loopback_cfg(),
             finalize_ack_timeout: Duration::from_secs(2),
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
@@ -167,8 +307,14 @@ async fn test_startup_crash_recovery_completes_finalized_folder_on_restart() {
         CoreConfig {
             transport: loopback_cfg(),
             receive_dir: Some(recv_dir.path().to_path_buf()),
-            transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
-            finalize_fault_hooks: FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
+            finalize_fault_hooks: FinalizeFaultHooks {
+                simulate_crash_after_rename: true,
+                ..Default::default()
+            },
             ..CoreConfig::default()
         },
     )
@@ -179,14 +325,42 @@ async fn test_startup_crash_recovery_completes_finalized_folder_on_restart() {
     let mut ev_b = core_b.subscribe();
     let ticket_b = core_b.snapshot().connection_ticket;
 
-    assert!(core_a.send(1, CoreCommand::SendFolder { ticket: ticket_b, source_path: folder }).await.accepted);
+    assert!(
+        core_a
+            .send(
+                1,
+                CoreCommand::SendFolder {
+                    ticket: ticket_b,
+                    source_path: folder
+                }
+            )
+            .await
+            .accepted
+    );
     let (lid, _, _, _) = wait_offer(&mut ev_b).await;
-    assert!(core_b.send(2, CoreCommand::RespondToTransferOffer { local_id: lid, accept: true }).await.accepted);
+    assert!(
+        core_b
+            .send(
+                2,
+                CoreCommand::RespondToTransferOffer {
+                    local_id: lid,
+                    accept: true
+                }
+            )
+            .await
+            .accepted
+    );
 
     let (term_b, _) = wait_terminal_and_progress(&mut ev_b).await;
     let (term_a, _) = wait_terminal_and_progress(&mut ev_a).await;
-    assert!(matches!(term_b, TransferState::FinalizedDurabilityUncertain { ref final_name, .. } if final_name == "crash_rec_dir"), "got {term_b:?}");
-    assert!(matches!(term_a, TransferState::CompletionUncertain { .. }), "got {term_a:?}");
+    assert!(
+        matches!(term_b, TransferState::FinalizedDurabilityUncertain { ref final_name, .. } if final_name == "crash_rec_dir"),
+        "got {term_b:?}"
+    );
+    assert!(
+        matches!(term_a, TransferState::CompletionUncertain { .. }),
+        "got {term_a:?}"
+    );
     core_a.shutdown().await;
     core_b.shutdown().await;
 
@@ -203,7 +377,11 @@ async fn test_startup_crash_recovery_completes_finalized_folder_on_restart() {
     .await
     .unwrap();
     let snap = restarted.snapshot();
-    assert!(snap.startup_recovery_errors.is_empty(), "errors: {:?}", snap.startup_recovery_errors);
+    assert!(
+        snap.startup_recovery_errors.is_empty(),
+        "errors: {:?}",
+        snap.startup_recovery_errors
+    );
     assert_eq!(snap.startup_recovery_outcomes.len(), 1);
     assert!(matches!(
         &snap.startup_recovery_outcomes[0].outcome,
@@ -211,9 +389,18 @@ async fn test_startup_crash_recovery_completes_finalized_folder_on_restart() {
             | RecoveryOutcome::RecoveredIdentityUncertain { final_name, .. }
             if final_name == "crash_rec_dir"
     ));
-    assert_eq!(fs::read(recv_dir.path().join("crash_rec_dir/sub/data.bin")).unwrap(), b"durable-folder-recovery-payload");
+    assert_eq!(
+        fs::read(recv_dir.path().join("crash_rec_dir/sub/data.bin")).unwrap(),
+        b"durable-folder-recovery-payload"
+    );
     let staging = recv_dir.path().join(STAGING_DIR_NAME);
-    assert_eq!(fs::read_dir(&staging).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(), 0);
+    assert_eq!(
+        fs::read_dir(&staging)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME)
+            .count(),
+        0
+    );
     restarted.shutdown().await;
 }
 
@@ -222,7 +409,14 @@ async fn wait_offer(
 ) -> (u64, TransferKind, Option<u64>, Option<u64>) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
-            if let Ok(CoreEvent::TransferOfferReceived { local_id, kind, file_count, dir_count, .. }) = rx.recv().await {
+            if let Ok(CoreEvent::TransferOfferReceived {
+                local_id,
+                kind,
+                file_count,
+                dir_count,
+                ..
+            }) = rx.recv().await
+            {
                 return (local_id, kind, file_count, dir_count);
             }
         }

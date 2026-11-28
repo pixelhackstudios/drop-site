@@ -89,11 +89,17 @@ impl ReceiverTransferFsm {
         self.expect_phase(TransferWirePhase::AwaitingConsent, "local reject")?;
         let transfer_id = self.require_offer()?.transfer_id;
         self.phase = TransferWirePhase::Rejected;
-        Ok(TransferReject { transfer_id, reason })
+        Ok(TransferReject {
+            transfer_id,
+            reason,
+        })
     }
 
     /// Validate a sender `PrepareProgress` liveness heartbeat (not proof of hashing).
-    pub fn on_prepare_progress(&mut self, msg: &TransferPrepareProgress) -> Result<(), ProtocolError> {
+    pub fn on_prepare_progress(
+        &mut self,
+        msg: &TransferPrepareProgress,
+    ) -> Result<(), ProtocolError> {
         self.expect_phase(TransferWirePhase::AwaitingReady, "PrepareProgress")?;
         let offer = self.require_offer()?;
         check_id(offer.transfer_id, msg.transfer_id)?;
@@ -201,7 +207,10 @@ impl ReceiverTransferFsm {
         }
         let transfer_id = self.require_offer()?.transfer_id;
         self.phase = TransferWirePhase::Cancelled;
-        Ok(TransferCancel { transfer_id, reason })
+        Ok(TransferCancel {
+            transfer_id,
+            reason,
+        })
     }
 
     pub fn on_remote_error(&mut self, msg: &TransferErrorFrame) -> Result<(), ProtocolError> {

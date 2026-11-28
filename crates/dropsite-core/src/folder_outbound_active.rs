@@ -39,23 +39,40 @@ pub(crate) async fn run_post_accept_folder_sender(
 
     let Ok(_active_permit) = shared.budgets.try_acquire_active_transfer() else {
         drop(prep_permit);
-        send_folder_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
-        return TransferState::Cancelled { reason: "ResourceLimit".into() };
+        send_folder_cancel(
+            send,
+            tid,
+            TransferCancelReason::ResourceLimit,
+            setup_timeout,
+        )
+        .await;
+        return TransferState::Cancelled {
+            reason: "ResourceLimit".into(),
+        };
     };
     drop(prep_permit);
-    if let Some(term) = check_folder_auth_or_cancel(shared, view.local_id, peer_id, send, tid, setup_timeout).await {
+    if let Some(term) =
+        check_folder_auth_or_cancel(shared, view.local_id, peer_id, send, tid, setup_timeout).await
+    {
         return term;
     }
 
     publish_transfer_state(shared, view, TransferState::Preparing).await;
 
-    if let Err(term) = send_canonical_manifest_stream(shared, &plan, fsm, view, tid, send, ctrl_rx, cancel_rx).await {
+    if let Err(term) =
+        send_canonical_manifest_stream(shared, &plan, fsm, view, tid, send, ctrl_rx, cancel_rx)
+            .await
+    {
         return term;
     }
-    if let Err(term) = await_folder_start(shared, &plan, fsm, view, tid, send, ctrl_rx, cancel_rx).await {
+    if let Err(term) =
+        await_folder_start(shared, &plan, fsm, view, tid, send, ctrl_rx, cancel_rx).await
+    {
         return term;
     }
-    if let Some(term) = check_folder_auth_or_cancel(shared, view.local_id, peer_id, send, tid, setup_timeout).await {
+    if let Some(term) =
+        check_folder_auth_or_cancel(shared, view.local_id, peer_id, send, tid, setup_timeout).await
+    {
         return term;
     }
 
@@ -75,14 +92,17 @@ async fn await_folder_start(
 ) -> Result<(), TransferState> {
     let setup_timeout = shared.config.stream_setup_timeout;
     let idle_timeout = shared.config.transfer_idle_timeout;
-    let overall_deadline = Instant::now() + Duration::from_secs(staging_phase_deadline_secs(plan.dirs().len() as u64));
+    let overall_deadline =
+        Instant::now() + Duration::from_secs(staging_phase_deadline_secs(plan.dirs().len() as u64));
     let mut stage_limiter = PrepareProgressLimiter::new();
 
     loop {
         let now = Instant::now();
         if now >= overall_deadline {
             send_folder_cancel(send, tid, TransferCancelReason::TimedOut, setup_timeout).await;
-            return Err(TransferState::Failed { reason: "receiver directory staging deadline exceeded".into() });
+            return Err(TransferState::Failed {
+                reason: "receiver directory staging deadline exceeded".into(),
+            });
         }
         let wait = idle_timeout.min(overall_deadline.saturating_duration_since(now));
         let timer = tokio::time::sleep(wait);
@@ -150,13 +170,16 @@ pub(crate) async fn await_folder_sender_complete(
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
     if fsm.on_stream_finished(tree_root).is_err() {
-        return TransferState::Failed { reason: "invalid sender folder finalizing transition".into() };
+        return TransferState::Failed {
+            reason: "invalid sender folder finalizing transition".into(),
+        };
     }
     view.bao_root_hex = Some(hex::encode(tree_root));
     view.bytes_transferred = view.total_bytes;
     publish_transfer_state(shared, view, TransferState::Finalizing).await;
 
-    let overall_deadline = Instant::now() + Duration::from_secs(finalize_phase_deadline_secs(dir_count));
+    let overall_deadline =
+        Instant::now() + Duration::from_secs(finalize_phase_deadline_secs(dir_count));
     let mut fin_limiter = PrepareProgressLimiter::new();
 
     loop {
@@ -166,7 +189,10 @@ pub(crate) async fn await_folder_sender_complete(
                 reason: "overall finalize phase deadline exceeded before FolderComplete".into(),
             };
         }
-        let wait = shared.config.finalize_ack_timeout.min(overall_deadline.saturating_duration_since(now));
+        let wait = shared
+            .config
+            .finalize_ack_timeout
+            .min(overall_deadline.saturating_duration_since(now));
         let timer = tokio::time::sleep(wait);
         tokio::pin!(timer);
 

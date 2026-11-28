@@ -48,12 +48,18 @@ async fn test_e2e_single_file_transfers_zero_small_multi_mib_collision_and_egres
 
     let id_a = LocalIdentity::generate("alice").unwrap();
     let id_b = LocalIdentity::generate("bob").unwrap();
-    let (trust_a, trust_b) = (Arc::new(FileTrustStore::ephemeral()), Arc::new(FileTrustStore::ephemeral()));
+    let (trust_a, trust_b) = (
+        Arc::new(FileTrustStore::ephemeral()),
+        Arc::new(FileTrustStore::ephemeral()),
+    );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
 
     let cfg_a = CoreConfig {
         transport: loopback_cfg(),
-        transfer_budgets: TransferBudgetConfig { min_free_space_bytes: 1024, ..Default::default() },
+        transfer_budgets: TransferBudgetConfig {
+            min_free_space_bytes: 1024,
+            ..Default::default()
+        },
         ..CoreConfig::default()
     };
     let cfg_b = CoreConfig {
@@ -83,16 +89,37 @@ async fn test_e2e_single_file_transfers_zero_small_multi_mib_collision_and_egres
         let p_dir = src_dir.path().join(format!("case_{idx}"));
         std::fs::create_dir_all(&p_dir).unwrap();
         let src_path = p_dir.join(src_name);
-        let bytes: Vec<u8> = (0..len).map(|i| ((i * 29 + idx * 7) & 0xFF) as u8).collect();
+        let bytes: Vec<u8> = (0..len)
+            .map(|i| ((i * 29 + idx * 7) & 0xFF) as u8)
+            .collect();
         std::fs::write(&src_path, &bytes).unwrap();
         expected_payloads.push((expected_final.to_string(), bytes));
 
-        let res = core_a.send(cmd_id, CoreCommand::SendFile { ticket: ticket_b.clone(), source_path: src_path }).await;
+        let res = core_a
+            .send(
+                cmd_id,
+                CoreCommand::SendFile {
+                    ticket: ticket_b.clone(),
+                    source_path: src_path,
+                },
+            )
+            .await;
         cmd_id += 1;
         assert!(res.accepted, "SendFile rejected: {}", res.message);
 
         let lid_b = wait_offer_id(&mut ev_b).await;
-        assert!(core_b.send(cmd_id, CoreCommand::RespondToTransferOffer { local_id: lid_b, accept: true }).await.accepted);
+        assert!(
+            core_b
+                .send(
+                    cmd_id,
+                    CoreCommand::RespondToTransferOffer {
+                        local_id: lid_b,
+                        accept: true
+                    }
+                )
+                .await
+                .accepted
+        );
         cmd_id += 1;
 
         let (term_a, prog_a) = wait_terminal_and_progress(&mut ev_a).await;
@@ -109,10 +136,19 @@ async fn test_e2e_single_file_transfers_zero_small_multi_mib_collision_and_egres
             matches!(term_a, TransferState::Completed { durability, .. } if durability == expected_dur),
             "sender terminal: {term_a:?}"
         );
-        assert_eq!(term_b, TransferState::Completed { final_name: expected_final.into(), durability: expected_dur });
+        assert_eq!(
+            term_b,
+            TransferState::Completed {
+                final_name: expected_final.into(),
+                durability: expected_dur
+            }
+        );
     }
 
-    assert!(saw_progress, "expected coalesced TransferProgress events for 4 MiB transfer");
+    assert!(
+        saw_progress,
+        "expected coalesced TransferProgress events for 4 MiB transfer"
+    );
     for (name, expected) in expected_payloads {
         let got = std::fs::read(recv_dir.path().join(&name)).unwrap();
         assert_eq!(got, expected, "payload mismatch for {name}");
@@ -120,7 +156,13 @@ async fn test_e2e_single_file_transfers_zero_small_multi_mib_collision_and_egres
 
     // Staging directory must contain zero leftover per-transfer directories and all budgets zeroed.
     let staging = recv_dir.path().join(STAGING_DIR_NAME);
-    assert_eq!(std::fs::read_dir(&staging).unwrap().filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME).count(), 0);
+    assert_eq!(
+        std::fs::read_dir(&staging)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != STAGING_COORD_LOCK_NAME)
+            .count(),
+        0
+    );
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(core_a.budget_snapshot(), BudgetSnapshot::default());
     assert_eq!(core_b.budget_snapshot(), BudgetSnapshot::default());
@@ -130,9 +172,15 @@ async fn test_e2e_single_file_transfers_zero_small_multi_mib_collision_and_egres
 
     let obs = monitor.finish().await.unwrap();
     match &obs {
-        EgressObservation::LinuxSocketSnapshot { samples_taken, external_remotes } => {
+        EgressObservation::LinuxSocketSnapshot {
+            samples_taken,
+            external_remotes,
+        } => {
             assert!(*samples_taken >= 1);
-            assert!(external_remotes.is_empty(), "unexpected external egress: {external_remotes:?}");
+            assert!(
+                external_remotes.is_empty(),
+                "unexpected external egress: {external_remotes:?}"
+            );
         }
         EgressObservation::Unsupported { platform, reason } => {
             eprintln!("UNVERIFIED egress check on {platform}: {reason}");
@@ -147,7 +195,13 @@ async fn test_startup_crash_recovery_completes_finalized_file_on_restart() {
     let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
     let tid = "1234567890abcdef1234567890abcdef";
     let data = b"interrupted-after-rename-payload";
-    let mut staged = root.create_staged_transfer(tid, budgets.try_acquire_open_file().unwrap(), budgets.try_acquire_open_file().unwrap()).unwrap();
+    let mut staged = root
+        .create_staged_transfer(
+            tid,
+            budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
+        )
+        .unwrap();
     staged.payload_file.write_all(data).unwrap();
     let mut tmp_hash = tempfile::tempfile().unwrap();
     tmp_hash.write_all(data).unwrap();
@@ -159,10 +213,16 @@ async fn test_startup_crash_recovery_completes_finalized_file_on_restart() {
         data.len() as u64,
         hash,
         &AtomicBool::new(false),
-        FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+        FinalizeFaultHooks {
+            simulate_crash_after_rename: true,
+            ..Default::default()
+        },
     )
     .unwrap();
-    assert!(matches!(out, FinalizeOutcome::FinalizedDurabilityUncertain { .. }));
+    assert!(matches!(
+        out,
+        FinalizeOutcome::FinalizedDurabilityUncertain { .. }
+    ));
     assert!(recv_dir.path().join(STAGING_DIR_NAME).join(tid).exists());
     drop(root);
 
@@ -180,7 +240,10 @@ async fn test_startup_crash_recovery_completes_finalized_file_on_restart() {
     .unwrap();
 
     assert!(!recv_dir.path().join(STAGING_DIR_NAME).join(tid).exists());
-    assert_eq!(std::fs::read(recv_dir.path().join("recovered.bin")).unwrap(), data);
+    assert_eq!(
+        std::fs::read(recv_dir.path().join("recovered.bin")).unwrap(),
+        data
+    );
     core.shutdown().await;
 }
 

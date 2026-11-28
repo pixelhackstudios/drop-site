@@ -9,8 +9,13 @@ use dropsite_core::{
 };
 
 pub fn reject_argv_passphrase(args: &[String]) -> Result<()> {
-    if args.iter().any(|a| a == "--passphrase" || a.starts_with("--passphrase=")) {
-        bail!("--passphrase CLI argument is prohibited (leaks via shell history/ps); use --passphrase-stdin or DROPSITE_PASSPHRASE");
+    if args
+        .iter()
+        .any(|a| a == "--passphrase" || a.starts_with("--passphrase="))
+    {
+        bail!(
+            "--passphrase CLI argument is prohibited (leaks via shell history/ps); use --passphrase-stdin or DROPSITE_PASSPHRASE"
+        );
     }
     Ok(())
 }
@@ -43,7 +48,9 @@ pub fn has_flag(args: &[String], flag: &str) -> bool {
 pub fn read_passphrase(args: &[String]) -> Result<SecretBytes> {
     if has_flag(args, "--passphrase-stdin") {
         let mut line = String::new();
-        io::stdin().read_line(&mut line).context("failed to read passphrase from stdin")?;
+        io::stdin()
+            .read_line(&mut line)
+            .context("failed to read passphrase from stdin")?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             bail!("empty passphrase provided on stdin");
@@ -53,7 +60,9 @@ pub fn read_passphrase(args: &[String]) -> Result<SecretBytes> {
     match std::env::var("DROPSITE_PASSPHRASE") {
         Ok(pw) if !pw.is_empty() => Ok(SecretBytes::new(pw.into_bytes())),
         Ok(_) => bail!("DROPSITE_PASSPHRASE is set but empty"),
-        Err(_) => bail!("passphrase required via --passphrase-stdin or DROPSITE_PASSPHRASE (no plaintext fallback)"),
+        Err(_) => bail!(
+            "passphrase required via --passphrase-stdin or DROPSITE_PASSPHRASE (no plaintext fallback)"
+        ),
     }
 }
 
@@ -77,7 +86,11 @@ pub fn make_transport_cfg(args: &[String]) -> LanTransportConfig {
     let loopback = has_flag(args, "--loopback");
     LanTransportConfig {
         enable_mdns: !loopback && !has_flag(args, "--no-mdns"),
-        interface_policy: if loopback { InterfacePolicy::LoopbackOnly } else { InterfacePolicy::LanOnly },
+        interface_policy: if loopback {
+            InterfacePolicy::LoopbackOnly
+        } else {
+            InterfacePolicy::LanOnly
+        },
         ..Default::default()
     }
 }
@@ -109,7 +122,12 @@ pub fn prompt_pairing_yes_no(sas: &str) -> bool {
     read_yes_no_line()
 }
 
-pub fn prompt_transfer_yes_no(peer_label: &str, peer_id: &str, file_name: &str, total_bytes: u64) -> bool {
+pub fn prompt_transfer_yes_no(
+    peer_label: &str,
+    peer_id: &str,
+    file_name: &str,
+    total_bytes: u64,
+) -> bool {
     let safe_label = escape_for_terminal(peer_label);
     let safe_file = escape_for_terminal(file_name);
     eprint!(

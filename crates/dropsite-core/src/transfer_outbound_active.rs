@@ -42,7 +42,9 @@ pub(crate) fn pin_source_for_send(
             .is_some_and(|r| same_filesystem(&temp_dir, r));
         let bsnap = shared.budgets.snapshot();
         let reserved = if share_fs {
-            bsnap.reserved_outboard_bytes.saturating_add(bsnap.reserved_staging_bytes)
+            bsnap
+                .reserved_outboard_bytes
+                .saturating_add(bsnap.reserved_staging_bytes)
         } else {
             bsnap.reserved_outboard_bytes
         };
@@ -50,19 +52,28 @@ pub(crate) fn pin_source_for_send(
         check_space_budget(avail, outboard_bytes, reserved, floor)?;
         if let Some(avail_inodes) = avail_inodes {
             let reserved_inodes = if share_fs {
-                bsnap.reserved_outboard_inodes.saturating_add(bsnap.reserved_staging_inodes)
+                bsnap
+                    .reserved_outboard_inodes
+                    .saturating_add(bsnap.reserved_staging_inodes)
             } else {
                 bsnap.reserved_outboard_inodes
             };
             let inode_floor = shared.budgets.config().min_free_inodes;
-            check_inode_budget(avail_inodes, OUTBOARD_TEMP_INODES, reserved_inodes, inode_floor)?;
+            check_inode_budget(
+                avail_inodes,
+                OUTBOARD_TEMP_INODES,
+                reserved_inodes,
+                inode_floor,
+            )?;
         }
     }
     Ok((pinned, outboard_bytes))
 }
 
 pub(crate) fn allocate_local_transfer_id(shared: &Arc<RuntimeShared>) -> u64 {
-    shared.next_transfer_local_id.fetch_add(1, Ordering::Relaxed)
+    shared
+        .next_transfer_local_id
+        .fetch_add(1, Ordering::Relaxed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -84,8 +95,16 @@ pub(crate) async fn run_post_accept_sender(
     let peer_id = view.peer_device_id;
 
     let Ok(_active_permit) = shared.budgets.try_acquire_active_transfer() else {
-        send_cancel(send, transfer_id, TransferCancelReason::ResourceLimit, setup_timeout).await;
-        return TransferState::Cancelled { reason: "ResourceLimit".into() };
+        send_cancel(
+            send,
+            transfer_id,
+            TransferCancelReason::ResourceLimit,
+            setup_timeout,
+        )
+        .await;
+        return TransferState::Cancelled {
+            reason: "ResourceLimit".into(),
+        };
     };
     drop(prep_permit);
 
@@ -97,7 +116,9 @@ pub(crate) async fn run_post_accept_sender(
             let temp_dir = std::env::temp_dir();
             let avail = fs.available_bytes(&temp_dir)?;
             let avail_inodes = fs.available_inodes(&temp_dir);
-            let shared_fs = recv_dir.as_deref().is_some_and(|r| same_filesystem(&temp_dir, r));
+            let shared_fs = recv_dir
+                .as_deref()
+                .is_some_and(|r| same_filesystem(&temp_dir, r));
             Ok::<(u64, Option<u64>, bool), dropsite_transfers::TransferError>((
                 avail,
                 avail_inodes,
@@ -106,8 +127,16 @@ pub(crate) async fn run_post_accept_sender(
         })
         .await
         else {
-            send_cancel(send, transfer_id, TransferCancelReason::StorageError, setup_timeout).await;
-            return TransferState::Cancelled { reason: "OutboardSpaceQueryFailed".into() };
+            send_cancel(
+                send,
+                transfer_id,
+                TransferCancelReason::StorageError,
+                setup_timeout,
+            )
+            .await;
+            return TransferState::Cancelled {
+                reason: "OutboardSpaceQueryFailed".into(),
+            };
         };
         match shared.budgets.try_reserve_outboard_with_space_and_inodes(
             outboard_bytes,
@@ -117,8 +146,16 @@ pub(crate) async fn run_post_accept_sender(
         ) {
             Ok(p) => Some(p),
             Err(_) => {
-                send_cancel(send, transfer_id, TransferCancelReason::StorageError, setup_timeout).await;
-                return TransferState::Cancelled { reason: "OutboardSpaceLimit".into() };
+                send_cancel(
+                    send,
+                    transfer_id,
+                    TransferCancelReason::StorageError,
+                    setup_timeout,
+                )
+                .await;
+                return TransferState::Cancelled {
+                    reason: "OutboardSpaceLimit".into(),
+                };
             }
         }
     } else {
@@ -135,15 +172,27 @@ pub(crate) async fn run_post_accept_sender(
     match auth_check {
         Ok(()) => {}
         Err(RegisterError::NotTrusted) => {
-            send_cancel(send, transfer_id, TransferCancelReason::TrustRevoked, setup_timeout).await;
-            return TransferState::Cancelled { reason: "TrustRevoked".into() };
+            send_cancel(
+                send,
+                transfer_id,
+                TransferCancelReason::TrustRevoked,
+                setup_timeout,
+            )
+            .await;
+            return TransferState::Cancelled {
+                reason: "TrustRevoked".into(),
+            };
         }
         Err(RegisterError::Cancelled(reason)) => {
             send_cancel(send, transfer_id, reason, setup_timeout).await;
-            return TransferState::Cancelled { reason: format!("{reason:?}") };
+            return TransferState::Cancelled {
+                reason: format!("{reason:?}"),
+            };
         }
         Err(_) => {
-            return TransferState::Cancelled { reason: "transfer no longer active".into() };
+            return TransferState::Cancelled {
+                reason: "transfer no longer active".into(),
+            };
         }
     }
 
@@ -183,13 +232,20 @@ pub(crate) async fn send_cancel(
 ) {
     let _ = write_cbor_frame_with_timeout(
         send,
-        &TransferMessage::Cancel(TransferCancel { transfer_id, reason }),
+        &TransferMessage::Cancel(TransferCancel {
+            transfer_id,
+            reason,
+        }),
         MAX_CONTROL_FRAME_BYTES,
         timeout,
     )
     .await;
     let _ = send.finish();
-    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), send.wait_acknowledged()).await;
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        send.wait_acknowledged(),
+    )
+    .await;
 }
 
 /// Phase 4 sender wait for authoritative `TransferComplete` after payload FIN (`finalize_ack_timeout`).
@@ -205,7 +261,9 @@ pub(crate) async fn await_sender_complete(
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
     if fsm.on_stream_finished().is_err() {
-        return TransferState::Failed { reason: "invalid sender finalizing transition".into() };
+        return TransferState::Failed {
+            reason: "invalid sender finalizing transition".into(),
+        };
     }
     view.bytes_transferred = view.total_bytes;
     publish_transfer_state(shared, view, TransferState::Finalizing).await;
@@ -253,27 +311,67 @@ pub(crate) async fn handle_unexpected_or_terminal_sender_msg(
     phase: &str,
 ) -> TransferState {
     if let Err(e) = msg.validate_bounds() {
-        send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "bounds violation", timeout).await;
-        return TransferState::Failed { reason: format!("ProtocolViolation: {e}") };
+        send_protocol_error(
+            send,
+            Some(tid),
+            ErrorCode::ProtocolViolation,
+            "bounds violation",
+            timeout,
+        )
+        .await;
+        return TransferState::Failed {
+            reason: format!("ProtocolViolation: {e}"),
+        };
     }
     match msg {
         TransferMessage::Cancel(c) => match fsm.on_remote_cancel(c) {
-            Ok(()) => TransferState::Cancelled { reason: format!("{:?}", c.reason) },
+            Ok(()) => TransferState::Cancelled {
+                reason: format!("{:?}", c.reason),
+            },
             Err(e) => {
-                send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid cancel frame", timeout).await;
-                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
+                send_protocol_error(
+                    send,
+                    Some(tid),
+                    ErrorCode::ProtocolViolation,
+                    "invalid cancel frame",
+                    timeout,
+                )
+                .await;
+                TransferState::Failed {
+                    reason: format!("ProtocolViolation: {e}"),
+                }
             }
         },
         TransferMessage::Error(err) => match fsm.on_remote_error(err) {
-            Ok(()) => TransferState::Failed { reason: format!("{:?}: {}", err.code, err.detail) },
+            Ok(()) => TransferState::Failed {
+                reason: format!("{:?}: {}", err.code, err.detail),
+            },
             Err(e) => {
-                send_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid error frame", timeout).await;
-                TransferState::Failed { reason: format!("ProtocolViolation: {e}") }
+                send_protocol_error(
+                    send,
+                    Some(tid),
+                    ErrorCode::ProtocolViolation,
+                    "invalid error frame",
+                    timeout,
+                )
+                .await;
+                TransferState::Failed {
+                    reason: format!("ProtocolViolation: {e}"),
+                }
             }
         },
         _ => {
-            send_protocol_error(send, Some(tid), ErrorCode::InvalidStateTransition, "unexpected sender control frame", timeout).await;
-            TransferState::Failed { reason: format!("ProtocolViolation: unexpected frame in {phase}") }
+            send_protocol_error(
+                send,
+                Some(tid),
+                ErrorCode::InvalidStateTransition,
+                "unexpected sender control frame",
+                timeout,
+            )
+            .await;
+            TransferState::Failed {
+                reason: format!("ProtocolViolation: unexpected frame in {phase}"),
+            }
         }
     }
 }

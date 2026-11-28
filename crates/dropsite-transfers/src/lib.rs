@@ -45,8 +45,8 @@ pub use bao_slab::{
     SENDER_PREP_BUFFER_BYTES, SENDER_STREAM_BUFFER_BYTES, StreamIoFaultHooks,
 };
 pub use bao_stream::{
-    DiskBackedOutboard, stream_recv_verified, stream_recv_verified_with_hooks, stream_send_verified,
-    stream_send_verified_with_hooks,
+    DiskBackedOutboard, stream_recv_verified, stream_recv_verified_with_hooks,
+    stream_send_verified, stream_send_verified_with_hooks,
 };
 pub use budget::{
     ActiveTransferPermit, BudgetSnapshot, BufferPoolPermit, ConnectionPermit,
@@ -54,18 +54,15 @@ pub use budget::{
     DEFAULT_MAX_FOLDER_ENTRIES, DEFAULT_MAX_MANIFEST_BYTES, DEFAULT_MAX_MANIFEST_MEMORY_BYTES,
     DEFAULT_MIN_FREE_INODES, FOLDER_STAGING_OVERHEAD_INODES, HashWorkerPermit,
     MAX_CLEANUP_HANDLES_PER_OP, METADATA_OVERHEAD_BYTES_PER_ENTRY, ManifestMemoryPermit,
-    OUTBOARD_TEMP_INODES, OpenFilePermit, OutboundPrepPermit, OutboardSpacePermit,
-    PERSISTENT_RECEIVE_ROOT_HANDLES, PendingOfferPermit, ResourceBudgetManager, SINGLE_FILE_STAGING_OVERHEAD_INODES,
-    StagingSpacePermit, StreamAdmissionPermit, TransferBudgetConfig,
-    folder_estimated_staging_bytes, folder_required_inodes,
+    OUTBOARD_TEMP_INODES, OpenFilePermit, OutboardSpacePermit, OutboundPrepPermit,
+    PERSISTENT_RECEIVE_ROOT_HANDLES, PendingOfferPermit, ResourceBudgetManager,
+    SINGLE_FILE_STAGING_OVERHEAD_INODES, StagingSpacePermit, StreamAdmissionPermit,
+    TransferBudgetConfig, folder_estimated_staging_bytes, folder_required_inodes,
 };
 pub use confinement::{
     ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES, STAGED_PAYLOAD_NAME, STAGING_COORD_LOCK_NAME,
     STAGING_DIR_NAME, STAGING_LOCK_NAME, StagedTransfer, candidate_name,
 };
-#[doc(hidden)]
-pub use staging_lock::CleanupFaultHooks;
-pub use staging_lock::StagedCleanupHandle;
 pub use durability::{
     FinalizationPhase, FinalizationRecord, FinalizeFaultHooks, FinalizeOutcome,
     FolderFinalizationRecord, MAX_FINALIZE_RECORD_BYTES, StoredFinalizationRecord,
@@ -106,6 +103,9 @@ pub use recovery::{
 };
 pub use source_dir_pin::{DirHandleCache, ScannedDirMeta, ScannedFolderPlan};
 pub use source_pin::PinnedSourceFile;
+#[doc(hidden)]
+pub use staging_lock::CleanupFaultHooks;
+pub use staging_lock::StagedCleanupHandle;
 
 #[derive(Debug, Error)]
 pub enum TransferError {

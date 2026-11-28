@@ -38,12 +38,10 @@ pub(crate) fn validate_folder_journal_basic(
             record.staging_key
         )));
     }
-    let root_name = ValidatedFileName::parse(&record.desired_name).map_err(|e| {
-        TransferError::Io(format!("invalid desired_name in finalize.cbor: {e}"))
-    })?;
-    let _ = ValidatedFileName::parse(&record.attempted_name).map_err(|e| {
-        TransferError::Io(format!("invalid attempted_name in finalize.cbor: {e}"))
-    })?;
+    let root_name = ValidatedFileName::parse(&record.desired_name)
+        .map_err(|e| TransferError::Io(format!("invalid desired_name in finalize.cbor: {e}")))?;
+    let _ = ValidatedFileName::parse(&record.attempted_name)
+        .map_err(|e| TransferError::Io(format!("invalid attempted_name in finalize.cbor: {e}")))?;
     let total_entries = record
         .dir_count
         .checked_add(record.file_count)
@@ -119,12 +117,15 @@ pub fn persist_recovery_manifest(
     budgets: &ResourceBudgetManager,
 ) -> Result<DurabilityLevel, TransferError> {
     if file_roots.len() != manifest.files().len() {
-        return Err(TransferError::IntegrityMismatch("file_roots length mismatch".into()));
+        return Err(TransferError::IntegrityMismatch(
+            "file_roots length mismatch".into(),
+        ));
     }
     let _ = transfer_dir.remove_file(STAGED_MANIFEST_TMP_NAME);
     let tmp_permit = budgets.try_acquire_open_file()?;
-    let (mut tmp, _) = open_child_file_create_new_nofollow(transfer_dir, STAGED_MANIFEST_TMP_NAME, None)
-        .map_err(|e| TransferError::Io(format!("create manifest.tmp failed: {e}")))?;
+    let (mut tmp, _) =
+        open_child_file_create_new_nofollow(transfer_dir, STAGED_MANIFEST_TMP_NAME, None)
+            .map_err(|e| TransferError::Io(format!("create manifest.tmp failed: {e}")))?;
 
     let mut enc = CanonicalManifestEncoder::new(
         manifest.root_name(),
@@ -212,8 +213,9 @@ pub(crate) fn load_and_verify_recovery_manifest(
     let mut remaining = record.manifest_bytes;
     while remaining > 0 {
         let want = (remaining as usize).min(buf.len());
-        file.read_exact(&mut buf[..want])
-            .map_err(|e| TransferError::Io(format!("read manifest.cbor canonical section failed: {e}")))?;
+        file.read_exact(&mut buf[..want]).map_err(|e| {
+            TransferError::Io(format!("read manifest.cbor canonical section failed: {e}"))
+        })?;
         decoder.push_chunk(&buf[..want]).map_err(|e| {
             TransferError::Io(format!("corrupt recovery manifest.cbor rejected: {e}"))
         })?;
@@ -222,7 +224,9 @@ pub(crate) fn load_and_verify_recovery_manifest(
     drop((buf, read_buf_permit));
 
     let manifest = decoder.finish().map_err(|e| {
-        TransferError::Io(format!("recovery manifest.cbor commitment verification failed: {e}"))
+        TransferError::Io(format!(
+            "recovery manifest.cbor commitment verification failed: {e}"
+        ))
     })?;
 
     let file_count = usize::try_from(record.file_count)
@@ -242,7 +246,9 @@ pub(crate) fn load_and_verify_recovery_manifest(
         .map_err(|e| TransferError::Io(format!("verify manifest.cbor EOF failed: {e}")))?
         != 0
     {
-        return Err(TransferError::Io("manifest.cbor contains unexpected trailing bytes".into()));
+        return Err(TransferError::Io(
+            "manifest.cbor contains unexpected trailing bytes".into(),
+        ));
     }
     drop((file, file_permit));
 
@@ -251,5 +257,8 @@ pub(crate) fn load_and_verify_recovery_manifest(
             "recovery manifest.cbor file_roots contradict finalize.cbor tree_root".into(),
         ));
     }
-    Ok(VerifiedRecoveryManifest { manifest, file_roots })
+    Ok(VerifiedRecoveryManifest {
+        manifest,
+        file_roots,
+    })
 }

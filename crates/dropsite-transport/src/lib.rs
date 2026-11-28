@@ -79,7 +79,9 @@ impl ConnectionTicket {
         ciborium::into_writer(self, &mut raw)
             .map_err(|e| TransportError::InvalidTicket(e.to_string()))?;
         if raw.len() > MAX_TICKET_BYTES {
-            return Err(TransportError::InvalidTicket("ticket exceeds size bound".into()));
+            return Err(TransportError::InvalidTicket(
+                "ticket exceeds size bound".into(),
+            ));
         }
         Ok(format!("{TICKET_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw)))
     }
@@ -93,7 +95,9 @@ impl ConnectionTicket {
             .decode(body)
             .map_err(|e| TransportError::InvalidTicket(format!("base64 decode: {e}")))?;
         if raw.len() > MAX_TICKET_BYTES {
-            return Err(TransportError::InvalidTicket("ticket exceeds size bound".into()));
+            return Err(TransportError::InvalidTicket(
+                "ticket exceeds size bound".into(),
+            ));
         }
         let ticket: Self = ciborium::from_reader(raw.as_slice())
             .map_err(|e| TransportError::InvalidTicket(format!("cbor decode: {e}")))?;

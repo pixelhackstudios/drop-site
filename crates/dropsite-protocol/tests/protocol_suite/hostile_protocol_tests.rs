@@ -55,7 +55,9 @@ fn test_stolen_cert_replay_role_collision_and_downgrade_rejected() {
 
     // 1. Stolen certificate: Eve presents Alice's valid cert, signs with Eve's DeviceId key -> REJECT.
     let eve_forged_proof = sign_identity_proof(&eve, HandshakeRole::Initiator, &h_id);
-    assert!(verify_identity_proof(&h_a, &eve_forged_proof, HandshakeRole::Initiator, &h_id).is_err());
+    assert!(
+        verify_identity_proof(&h_a, &eve_forged_proof, HandshakeRole::Initiator, &h_id).is_err()
+    );
 
     // 2. Cross-session replay: valid proof from session 1 replayed under session 2's TLS exporter -> REJECT.
     let tls_exp_2 = [0x22u8; 32];
@@ -102,16 +104,21 @@ fn test_active_mitm_commitment_grinding_and_mac_replay_rejected() {
     assert!(format!("{sas:?}").contains("REDACTED"));
 
     let mac_init = pair_confirm_mac(&sas_exp, HandshakeRole::Initiator, &h_pair);
-    assert!(verify_pair_confirm_mac(&sas_exp, HandshakeRole::Initiator, &h_pair, &mac_init).is_ok());
+    assert!(
+        verify_pair_confirm_mac(&sas_exp, HandshakeRole::Initiator, &h_pair, &mac_init).is_ok()
+    );
 
     // Cross-role MAC reflection attack (MITM reflects Initiator's MAC back as Responder's MAC) -> REJECT.
-    assert!(verify_pair_confirm_mac(&sas_exp, HandshakeRole::Responder, &h_pair, &mac_init).is_err());
+    assert!(
+        verify_pair_confirm_mac(&sas_exp, HandshakeRole::Responder, &h_pair, &mac_init).is_err()
+    );
 
     // MITM modifying r_r produces different H_pair -> MAC rejected.
     let mut tampered_r_r = r_r;
     tampered_r_r[31] ^= 0x80;
     let h_pair_bad = pair_transcript_hash(&h_id, &sid, &r_i, &tampered_r_r).unwrap();
     assert!(
-        verify_pair_confirm_mac(&sas_exp, HandshakeRole::Initiator, &h_pair_bad, &mac_init).is_err()
+        verify_pair_confirm_mac(&sas_exp, HandshakeRole::Initiator, &h_pair_bad, &mac_init)
+            .is_err()
     );
 }

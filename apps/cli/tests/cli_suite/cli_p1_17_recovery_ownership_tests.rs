@@ -18,10 +18,20 @@ fn test_p1_17_two_independent_processes_shared_receive_dir_preserves_live_stagin
 
     let init = Command::new(bin)
         .env("DROPSITE_PASSPHRASE", "p117-pass")
-        .args(["init", "--data-dir", dir_b.path().to_str().unwrap(), "--label", "proc-b"])
+        .args([
+            "init",
+            "--data-dir",
+            dir_b.path().to_str().unwrap(),
+            "--label",
+            "proc-b",
+        ])
         .output()
         .unwrap();
-    assert!(init.status.success(), "init failed: {}", String::from_utf8_lossy(&init.stderr));
+    assert!(
+        init.status.success(),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
 
     let staging = shared_recv.path().join(".dropsite-staging");
     let live_key = "11112222333344445555666677778888";
@@ -75,7 +85,11 @@ fn test_p1_17_two_independent_processes_shared_receive_dir_preserves_live_stagin
     );
 }
 
-fn run_listener_startup_and_stop(bin: &str, data_dir: &std::path::Path, recv_dir: &std::path::Path) {
+fn run_listener_startup_and_stop(
+    bin: &str,
+    data_dir: &std::path::Path,
+    recv_dir: &std::path::Path,
+) {
     let mut child = Command::new(bin)
         .env("DROPSITE_PASSPHRASE", "p117-pass")
         .args([
@@ -108,5 +122,8 @@ fn run_listener_startup_and_stop(bin: &str, data_dir: &std::path::Path, recv_dir
     }
     let _ = child.kill();
     let _ = child.wait();
-    assert!(saw_ticket, "listener process did not finish startup recovery and emit TICKET=");
+    assert!(
+        saw_ticket,
+        "listener process did not finish startup recovery and emit TICKET="
+    );
 }

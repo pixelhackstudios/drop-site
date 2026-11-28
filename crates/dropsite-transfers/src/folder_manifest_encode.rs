@@ -26,10 +26,18 @@ pub struct BudgetedManifestChunk {
 }
 
 impl BudgetedManifestChunk {
-    pub fn seq(&self) -> u64 { self.seq }
-    pub fn data(&self) -> &[u8] { &self.data }
-    pub fn is_last(&self) -> bool { self.is_last }
-    pub fn accounted_bytes(&self) -> usize { self._permit.bytes() }
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+    pub fn is_last(&self) -> bool {
+        self.is_last
+    }
+    pub fn accounted_bytes(&self) -> usize {
+        self._permit.bytes()
+    }
 
     /// Move the already-budgeted chunk buffer alongside its owning `ManifestMemoryPermit`
     /// without duplicating `Vec<u8>` (`P1-01`).
@@ -80,13 +88,18 @@ pub fn compute_manifest_digest(
     feed_record(&encode_cde_bounded(&header, MAX_MANIFEST_RECORD_BYTES)?)?;
     for d in dirs {
         feed_record(&encode_cde_bounded(
-            &ManifestDirRecord { path: d.as_str().to_owned() },
+            &ManifestDirRecord {
+                path: d.as_str().to_owned(),
+            },
             MAX_MANIFEST_RECORD_BYTES,
         )?)?;
     }
     for f in files {
         feed_record(&encode_cde_bounded(
-            &ManifestFileRecord { path: f.path.as_str().to_owned(), size: f.size },
+            &ManifestFileRecord {
+                path: f.path.as_str().to_owned(),
+                size: f.size,
+            },
             MAX_MANIFEST_RECORD_BYTES,
         )?)?;
     }
@@ -157,22 +170,31 @@ impl<'a> CanonicalManifestEncoder<'a> {
         })
     }
 
-    pub fn scratch_accounted_bytes(&self) -> usize { self._scratch_permit.bytes() }
-    pub fn emitted_bytes(&self) -> u64 { self.emitted_bytes }
-    pub fn finalize_hash(&self) -> [u8; 32] { *self.hasher.finalize().as_bytes() }
+    pub fn scratch_accounted_bytes(&self) -> usize {
+        self._scratch_permit.bytes()
+    }
+    pub fn emitted_bytes(&self) -> u64 {
+        self.emitted_bytes
+    }
+    pub fn finalize_hash(&self) -> [u8; 32] {
+        *self.hasher.finalize().as_bytes()
+    }
 
     /// Emit the next sequential `BudgetedManifestChunk`, or `Ok(None)` once complete.
     pub fn next_chunk(&mut self) -> Result<Option<BudgetedManifestChunk>, TransferError> {
         if self.pending_off >= self.pending.len() && matches!(self.phase, EncodePhase::Done) {
             return Ok(None);
         }
-        let chunk_permit = self.budgets.try_reserve_manifest_memory(self.max_chunk_bytes)?;
+        let chunk_permit = self
+            .budgets
+            .try_reserve_manifest_memory(self.max_chunk_bytes)?;
         let mut chunk = Vec::with_capacity(self.max_chunk_bytes);
         while chunk.len() < self.max_chunk_bytes {
             if self.pending_off >= self.pending.len() && !self.encode_next_record()? {
                 break;
             }
-            let take = (self.pending.len() - self.pending_off).min(self.max_chunk_bytes - chunk.len());
+            let take =
+                (self.pending.len() - self.pending_off).min(self.max_chunk_bytes - chunk.len());
             chunk.extend_from_slice(&self.pending[self.pending_off..self.pending_off + take]);
             self.pending_off += take;
         }
@@ -187,7 +209,12 @@ impl<'a> CanonicalManifestEncoder<'a> {
         self.hasher.update(&chunk);
         let seq = self.seq;
         self.seq += 1;
-        Ok(Some(BudgetedManifestChunk { seq, data: chunk, is_last, _permit: chunk_permit }))
+        Ok(Some(BudgetedManifestChunk {
+            seq,
+            data: chunk,
+            is_last,
+            _permit: chunk_permit,
+        }))
     }
 
     fn encode_next_record(&mut self) -> Result<bool, TransferError> {

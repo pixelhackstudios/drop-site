@@ -43,10 +43,9 @@ pub(crate) fn read_sorted_child_names_bounded(
             }
             let entry = entry_res
                 .map_err(|e| TransferError::Io(format!("read directory entry failed: {e}")))?;
-            let s = entry
-                .file_name()
-                .into_string()
-                .map_err(|_| TransferError::InvalidFileName("non-UTF-8 entry name in folder".into()))?;
+            let s = entry.file_name().into_string().map_err(|_| {
+                TransferError::InvalidFileName("non-UTF-8 entry name in folder".into())
+            })?;
             let growth = plan_vec_growth(names.len(), names.capacity(), max_entries);
             let overlap = vec_realloc_overlap_bytes::<String>(names.capacity(), growth);
             let delta = s
@@ -64,7 +63,10 @@ pub(crate) fn read_sorted_child_names_bounded(
         }
     }
     names.sort_unstable();
-    Ok(BoundedChildNames::Complete { names, _permit: permit })
+    Ok(BoundedChildNames::Complete {
+        names,
+        _permit: permit,
+    })
 }
 
 pub(crate) fn compute_children_digest(sorted_names: &[String]) -> [u8; 32] {

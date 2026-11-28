@@ -9,8 +9,15 @@ use dropsite_protocol::{
 const MANIFEST_RECORD_MAX_CBOR_DEPTH: usize = 2;
 const MANIFEST_RECORD_MAX_CBOR_ITEMS: usize = 16;
 
-fn decode_manifest_rec<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(body: &[u8]) -> Result<T, TransferError> {
-    Ok(decode_canonical_bounded_with_limits(body, MAX_MANIFEST_RECORD_BYTES, MANIFEST_RECORD_MAX_CBOR_DEPTH, MANIFEST_RECORD_MAX_CBOR_ITEMS)?)
+fn decode_manifest_rec<T: serde::Serialize + for<'de> serde::Deserialize<'de>>(
+    body: &[u8],
+) -> Result<T, TransferError> {
+    Ok(decode_canonical_bounded_with_limits(
+        body,
+        MAX_MANIFEST_RECORD_BYTES,
+        MANIFEST_RECORD_MAX_CBOR_DEPTH,
+        MANIFEST_RECORD_MAX_CBOR_ITEMS,
+    )?)
 }
 
 use crate::folder_manifest::{
@@ -93,9 +100,13 @@ impl StreamingManifestDecoder {
         let next = self
             .received_bytes
             .checked_add(chunk.len() as u64)
-            .ok_or_else(|| TransferError::BudgetExceeded("manifest byte counter overflow".into()))?;
+            .ok_or_else(|| {
+                TransferError::BudgetExceeded("manifest byte counter overflow".into())
+            })?;
         if next > self.offer.manifest_bytes {
-            return Err(TransferError::IntegrityMismatch("manifest exceeded declared bytes".into()));
+            return Err(TransferError::IntegrityMismatch(
+                "manifest exceeded declared bytes".into(),
+            ));
         }
         self.received_bytes = next;
         self.hasher.update(chunk);
@@ -108,26 +119,35 @@ impl StreamingManifestDecoder {
             || self.partial_target != 0
             || !self.partial_rec.is_empty()
         {
-            return Err(TransferError::IntegrityMismatch("manifest truncated or trailing bytes".into()));
+            return Err(TransferError::IntegrityMismatch(
+                "manifest truncated or trailing bytes".into(),
+            ));
         }
         if !self.header_seen
             || self.dirs.len() as u64 != self.offer.dir_count
             || self.files.len() as u64 != self.offer.file_count
             || self.accumulated_bytes != self.offer.total_bytes
         {
-            return Err(TransferError::IntegrityMismatch("manifest counts mismatch FolderOffer".into()));
+            return Err(TransferError::IntegrityMismatch(
+                "manifest counts mismatch FolderOffer".into(),
+            ));
         }
         let actual_hash = self.hasher.finalize();
         if actual_hash != blake3::Hash::from(self.offer.manifest_hash) {
-            return Err(TransferError::IntegrityMismatch("manifest hash mismatch".into()));
+            return Err(TransferError::IntegrityMismatch(
+                "manifest hash mismatch".into(),
+            ));
         }
         drop(self.dir_exact_set);
         drop(self.collision_set);
         drop(self.partial_rec);
         drop(self.scratch_permit);
         let manifest = CanonicalFolderManifest {
-            root_name: self.offer.root_name, dirs: self.dirs, files: self.files,
-            total_bytes: self.accumulated_bytes, manifest_bytes: self.received_bytes,
+            root_name: self.offer.root_name,
+            dirs: self.dirs,
+            files: self.files,
+            total_bytes: self.accumulated_bytes,
+            manifest_bytes: self.received_bytes,
             manifest_hash: *actual_hash.as_bytes(),
         };
         Ok(BudgetedFolderManifest::new(manifest, self.retained_permit))
@@ -189,7 +209,9 @@ impl StreamingManifestDecoder {
                 || hdr.file_count != self.offer.file_count
                 || hdr.total_bytes != self.offer.total_bytes
             {
-                return Err(TransferError::IntegrityMismatch("ManifestHeader mismatch".into()));
+                return Err(TransferError::IntegrityMismatch(
+                    "ManifestHeader mismatch".into(),
+                ));
             }
             self.header_seen = true;
             return Ok(());
@@ -200,14 +222,19 @@ impl StreamingManifestDecoder {
         if (self.files.len() as u64) < self.offer.file_count {
             return self.process_file_record(body);
         }
-        Err(TransferError::IntegrityMismatch("unexpected extra manifest record".into()))
+        Err(TransferError::IntegrityMismatch(
+            "unexpected extra manifest record".into(),
+        ))
     }
 
     fn process_dir_record(&mut self, body: &[u8]) -> Result<(), TransferError> {
         let rec: ManifestDirRecord = decode_manifest_rec(body)?;
         let rel = ValidatedRelPath::parse(&rec.path, self.max_depth)?;
         check_order_and_parent(
-            self.dirs.last().map(ValidatedRelPath::as_str), &rel, &self.dir_exact_set, "directory",
+            self.dirs.last().map(ValidatedRelPath::as_str),
+            &rel,
+            &self.dir_exact_set,
+            "directory",
         )?;
         let ckey = normalized_collision_path(&rel);
         let exact_key = rel.as_str().to_owned();
@@ -226,7 +253,8 @@ impl StreamingManifestDecoder {
 
         let dir_max = usize::try_from(self.offer.dir_count).unwrap_or(usize::MAX);
         let vec_growth = plan_vec_growth(self.dirs.len(), self.dirs.capacity(), dir_max);
-        let overlap = vec_realloc_overlap_bytes::<ValidatedRelPath>(self.dirs.capacity(), vec_growth);
+        let overlap =
+            vec_realloc_overlap_bytes::<ValidatedRelPath>(self.dirs.capacity(), vec_growth);
         self.grow_retained(
             rel.capacity_bytes() + vec_growth.saturating_mul(size_of::<ValidatedRelPath>()),
         )?;
@@ -242,7 +270,10 @@ impl StreamingManifestDecoder {
         let rec: ManifestFileRecord = decode_manifest_rec(body)?;
         let rel = ValidatedRelPath::parse(&rec.path, self.max_depth)?;
         check_order_and_parent(
-            self.files.last().map(|f| f.path.as_str()), &rel, &self.dir_exact_set, "file",
+            self.files.last().map(|f| f.path.as_str()),
+            &rel,
+            &self.dir_exact_set,
+            "file",
         )?;
         let ckey = normalized_collision_path(&rel);
         let (c_perm, c_overlap) = hashset_insert_budget(&self.collision_set, ckey.capacity());
@@ -258,7 +289,9 @@ impl StreamingManifestDecoder {
         self.accumulated_bytes = self
             .accumulated_bytes
             .checked_add(rec.size)
-            .ok_or_else(|| TransferError::InvalidFileName("manifest total_bytes overflow".into()))?;
+            .ok_or_else(|| {
+                TransferError::InvalidFileName("manifest total_bytes overflow".into())
+            })?;
         if self.accumulated_bytes > self.offer.total_bytes {
             return Err(TransferError::IntegrityMismatch(
                 "manifest file sizes exceed FolderOffer.total_bytes".into(),
@@ -275,7 +308,10 @@ impl StreamingManifestDecoder {
             let _realloc = self.try_transient(overlap)?;
             self.files.reserve_exact(vec_growth);
         }
-        self.files.push(ManifestFileEntry { path: rel, size: rec.size });
+        self.files.push(ManifestFileEntry {
+            path: rel,
+            size: rec.size,
+        });
         Ok(())
     }
 
@@ -290,6 +326,8 @@ impl StreamingManifestDecoder {
     }
 
     fn try_transient(&self, bytes: usize) -> Result<Option<ManifestMemoryPermit>, TransferError> {
-        (bytes > 0).then(|| self.budgets.try_reserve_manifest_memory(bytes)).transpose()
+        (bytes > 0)
+            .then(|| self.budgets.try_reserve_manifest_memory(bytes))
+            .transpose()
     }
 }

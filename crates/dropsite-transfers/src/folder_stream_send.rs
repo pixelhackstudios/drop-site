@@ -36,7 +36,8 @@ impl FolderSendProgress {
         self.prep_seq.fetch_add(1, Ordering::Release);
         std::sync::atomic::fence(Ordering::Release);
         self.prep_entry_index.store(entry_index, Ordering::Relaxed);
-        self.prep_file_hashed_bytes.store(file_hashed_bytes, Ordering::Relaxed);
+        self.prep_file_hashed_bytes
+            .store(file_hashed_bytes, Ordering::Relaxed);
         self.prep_seq.fetch_add(1, Ordering::Release);
     }
 
@@ -102,9 +103,13 @@ pub async fn stream_send_folder_verified<S: TransferDataSink>(
     }
     let buf_permit = Arc::new(stream_buf_permit);
     let wire_counter = Arc::new(AtomicU64::new(0));
-    let mut slab_writer = SlabStreamWriter::new(sink, DEFAULT_SLAB_BYTES, cancel.clone(), wire_counter);
+    let mut slab_writer =
+        SlabStreamWriter::new(sink, DEFAULT_SLAB_BYTES, cancel.clone(), wire_counter);
 
-    let data_hdr = FolderDataHeader { version: PROTOCOL_VERSION_V2, transfer_id };
+    let data_hdr = FolderDataHeader {
+        version: PROTOCOL_VERSION_V2,
+        transfer_id,
+    };
     write_framed_cbor(&mut slab_writer, &data_hdr, MAX_FOLDER_DATA_HEADER_BYTES).await?;
     // Flush FolderDataHeader immediately so receiver rendezvous never blocks behind file-0 Bao prep.
     slab_writer.flush().await?;
@@ -153,13 +158,19 @@ pub async fn stream_send_folder_verified<S: TransferDataSink>(
             dir_cache = next_cache;
             small_buf = returned_buf;
 
-            let fhdr = FileStreamHeader { entry_index: idx as u64, size: expected_size, bao_root: root };
+            let fhdr = FileStreamHeader {
+                entry_index: idx as u64,
+                size: expected_size,
+                bao_root: root,
+            };
             write_framed_cbor(&mut slab_writer, &fhdr, MAX_FILE_STREAM_HEADER_BYTES).await?;
             encode_small_file_bao_into_slab(&small_buf, root, &mut slab_writer, &cancel).await?;
             root
         } else {
             progress.prep_seq.fetch_add(1, Ordering::Release);
-            progress.prep_entry_index.store(idx as u64, Ordering::Relaxed);
+            progress
+                .prep_entry_index
+                .store(idx as u64, Ordering::Relaxed);
             progress.prep_file_hashed_bytes.store(0, Ordering::Relaxed);
             progress.prep_seq.fetch_add(1, Ordering::Release);
 
@@ -171,19 +182,27 @@ pub async fn stream_send_folder_verified<S: TransferDataSink>(
             let (next_cache, src_file, src_permit, avail_bytes, avail_inodes, share_fs) =
                 tokio::task::spawn_blocking(move || {
                     let _tok = open_tok;
-                    let (sf, sp) = plan_open.open_verified_file(idx, &mut dir_cache, &budgets_open)?;
+                    let (sf, sp) =
+                        plan_open.open_verified_file(idx, &mut dir_cache, &budgets_open)?;
                     let tmp = std::env::temp_dir();
                     let ab = fs_clone.available_bytes(&tmp)?;
                     let ai = fs_clone.available_inodes(&tmp);
-                    let same = recv_check.as_deref().is_some_and(|r| same_filesystem(&tmp, r));
+                    let same = recv_check
+                        .as_deref()
+                        .is_some_and(|r| same_filesystem(&tmp, r));
                     Ok::<_, TransferError>((dir_cache, sf, sp, ab, ai, same))
                 })
                 .await
-                .map_err(|e| TransferError::Io(format!("blocking file open/space check failed: {e}")))??;
+                .map_err(|e| {
+                    TransferError::Io(format!("blocking file open/space check failed: {e}"))
+                })??;
             dir_cache = next_cache;
 
             let ob_space = budgets.try_reserve_outboard_with_space_and_inodes(
-                ob_bytes, avail_bytes, avail_inodes, share_fs,
+                ob_bytes,
+                avail_bytes,
+                avail_inodes,
+                share_fs,
             )?;
             let ob_file_permit = budgets.try_acquire_open_file()?;
             let src_clone_permit = budgets.try_acquire_open_file()?;
@@ -199,27 +218,49 @@ pub async fn stream_send_folder_verified<S: TransferDataSink>(
                 tokio::task::spawn_blocking(move || {
                     let _tok = prep_tok;
                     let ob = DiskBackedOutboard::build_from_open_file(
-                        &src_file, expected_size, &cancel_prep, &hashed_prep, Some(ob_space),
-                        ob_file_permit, src_clone_permit, prep_buf_permit, hash_permit,
+                        &src_file,
+                        expected_size,
+                        &cancel_prep,
+                        &hashed_prep,
+                        Some(ob_space),
+                        ob_file_permit,
+                        src_clone_permit,
+                        prep_buf_permit,
+                        hash_permit,
                     )?;
                     plan_prep.verify_open_file_unchanged(idx, &src_file)?;
                     let stream_clone_permit = budgets_prep.try_acquire_open_file()?;
-                    let stream_clone = src_file
-                        .try_clone()
-                        .map_err(|e| TransferError::Io(format!("clone file for stream failed: {e}")))?;
+                    let stream_clone = src_file.try_clone().map_err(|e| {
+                        TransferError::Io(format!("clone file for stream failed: {e}"))
+                    })?;
                     Ok::<_, TransferError>((
-                        src_file, src_permit, ob, stream_clone, stream_clone_permit,
+                        src_file,
+                        src_permit,
+                        ob,
+                        stream_clone,
+                        stream_clone_permit,
                     ))
                 })
                 .await
                 .map_err(|e| TransferError::Io(format!("blocking outboard prep failed: {e}")))??;
 
             let root = outboard.root();
-            let fhdr = FileStreamHeader { entry_index: idx as u64, size: expected_size, bao_root: root };
+            let fhdr = FileStreamHeader {
+                entry_index: idx as u64,
+                size: expected_size,
+                bao_root: root,
+            };
             write_framed_cbor(&mut slab_writer, &fhdr, MAX_FILE_STREAM_HEADER_BYTES).await?;
             encode_large_file_bao_into_slab(
-                stream_clone, expected_size, outboard, &mut slab_writer, cancel.clone(),
-                stream_clone_permit, buf_permit.clone(), io_tracker.clone(), hooks,
+                stream_clone,
+                expected_size,
+                outboard,
+                &mut slab_writer,
+                cancel.clone(),
+                stream_clone_permit,
+                buf_permit.clone(),
+                io_tracker.clone(),
+                hooks,
                 Some((progress.payload_bytes_sent.clone(), logical_sent)),
             )
             .await?;
@@ -240,7 +281,9 @@ pub async fn stream_send_folder_verified<S: TransferDataSink>(
 
         tree_hasher.push_file_root(&file_root);
         logical_sent = logical_sent.saturating_add(expected_size);
-        progress.payload_bytes_sent.store(logical_sent, Ordering::Relaxed);
+        progress
+            .payload_bytes_sent
+            .store(logical_sent, Ordering::Relaxed);
     }
 
     dir_cache.clear();
@@ -270,6 +313,8 @@ async fn write_framed_cbor<S: TransferDataSink, T: serde::Serialize>(
     max_bytes: usize,
 ) -> Result<(), TransferError> {
     let encoded = encode_cde_bounded(val, max_bytes)?;
-    writer.write_all_buffered(&(encoded.len() as u32).to_be_bytes()).await?;
+    writer
+        .write_all_buffered(&(encoded.len() as u32).to_be_bytes())
+        .await?;
     writer.write_all_buffered(&encoded).await
 }

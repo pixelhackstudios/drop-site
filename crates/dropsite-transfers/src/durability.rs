@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use cap_std::fs::Dir;
 use serde::{Deserialize, Serialize};
 
+use crate::TransferError;
 use crate::confinement::{
     ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES, StagedTransfer, candidate_name,
 };
@@ -15,7 +16,6 @@ use crate::platform::{
     sync_dir_handle, sync_file_durable_level,
 };
 use crate::staging_lock::CleanupFaultHooks;
-use crate::TransferError;
 
 pub(crate) const FINALIZE_RECORD_NAME: &str = "finalize.cbor";
 const FINALIZE_TMP_NAME: &str = "finalize.tmp";
@@ -31,9 +31,17 @@ pub enum FinalizationPhase {
     /// Persistent pre-commit abandonment classification written durably BEFORE deleting staged
     /// payload artifacts so a crash mid-cleanup never misroutes recovery post-commit (`P1-04`).
     AbortingPreCommit,
-    Completed { final_name: String },
-    CompletedIdentityUncertain { final_name: String, reason: String },
-    PublishedContentUncertain { final_name: String, reason: String },
+    Completed {
+        final_name: String,
+    },
+    CompletedIdentityUncertain {
+        final_name: String,
+        reason: String,
+    },
+    PublishedContentUncertain {
+        final_name: String,
+        reason: String,
+    },
 }
 
 /// Backward-compatible journal enum decoding both M1.2 single-file and M1.3 folder `finalize.cbor`.
@@ -119,21 +127,40 @@ pub fn stream_blake3_file(file: &mut File) -> Result<(u64, [u8; 32]), TransferEr
 
 /// Durably finalize a verified staged file combining all file and directory durability levels.
 pub fn finalize_transfer_durable(
-    root: &ConfinedReceiveRoot, staged: StagedTransfer, desired_name: &str, total_bytes: u64,
-    expected_bao_root: [u8; 32], cancel_flag: &AtomicBool,
+    root: &ConfinedReceiveRoot,
+    staged: StagedTransfer,
+    desired_name: &str,
+    total_bytes: u64,
+    expected_bao_root: [u8; 32],
+    cancel_flag: &AtomicBool,
 ) -> Result<FinalizeOutcome, TransferError> {
     finalize_transfer_durable_with_hooks(
-        root, staged, desired_name, total_bytes, expected_bao_root, cancel_flag,
+        root,
+        staged,
+        desired_name,
+        total_bytes,
+        expected_bao_root,
+        cancel_flag,
         FinalizeFaultHooks::default(),
     )
 }
 
 pub fn finalize_transfer_durable_with_hooks(
-    root: &ConfinedReceiveRoot, staged: StagedTransfer, desired_name: &str, total_bytes: u64,
-    expected_bao_root: [u8; 32], cancel_flag: &AtomicBool, hooks: FinalizeFaultHooks,
+    root: &ConfinedReceiveRoot,
+    staged: StagedTransfer,
+    desired_name: &str,
+    total_bytes: u64,
+    expected_bao_root: [u8; 32],
+    cancel_flag: &AtomicBool,
+    hooks: FinalizeFaultHooks,
 ) -> Result<FinalizeOutcome, TransferError> {
     let StagedTransfer {
-        staging_key, transfer_dir, payload_file, lock_file, _open_permit, _lock_permit,
+        staging_key,
+        transfer_dir,
+        payload_file,
+        lock_file,
+        _open_permit,
+        _lock_permit,
     } = staged;
 
     let mut pre_dur = sync_file_durable_level(&payload_file)?;
@@ -170,7 +197,10 @@ pub fn finalize_transfer_durable_with_hooks(
             record.phase = FinalizationPhase::AbortingPreCommit;
             let _ = persist_record_durable(&transfer_dir, &record)?;
             root.cleanup_owned_staging_with_hooks(
-                &staging_key, transfer_dir, lock_file, hooks.pre_commit_cleanup_hooks,
+                &staging_key,
+                transfer_dir,
+                lock_file,
+                hooks.pre_commit_cleanup_hooks,
             )?;
             drop(_lock_permit);
             return Ok(FinalizeOutcome::CancelledBeforeCommit);
@@ -187,7 +217,10 @@ pub fn finalize_transfer_durable_with_hooks(
                 cand = candidate_name(desired_name, attempt);
             }
             Err(TransferError::PostCommitFailure(reason)) => {
-                return Ok(FinalizeOutcome::FinalizedDurabilityUncertain { final_name: cand, reason });
+                return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
+                    final_name: cand,
+                    reason,
+                });
             }
             Err(e) => return Err(e),
             Ok(RenameOutcome::Renamed) => {
@@ -222,7 +255,9 @@ pub fn finalize_transfer_durable_with_hooks(
                     }
                 };
                 let mut durability = combine_durability(pre_dur, post_dur);
-                record.phase = FinalizationPhase::Completed { final_name: cand.clone() };
+                record.phase = FinalizationPhase::Completed {
+                    final_name: cand.clone(),
+                };
                 let comp_dur = match persist_record_durable(&transfer_dir, &record) {
                     Ok(d) => d,
                     Err(e) => {
@@ -241,7 +276,11 @@ pub fn finalize_transfer_durable_with_hooks(
                     .err()
                     .map(|e| e.to_string());
                 drop(_lock_permit);
-                return Ok(FinalizeOutcome::DurablyCompleted { final_name: cand, durability, cleanup_error });
+                return Ok(FinalizeOutcome::DurablyCompleted {
+                    final_name: cand,
+                    durability,
+                    cleanup_error,
+                });
             }
         }
     }
@@ -278,7 +317,9 @@ pub(crate) fn persist_record_durable<T: Serialize>(
 }
 
 /// Bounded, no-follow journal loader refusing records exceeding `MAX_FINALIZE_RECORD_BYTES`.
-pub(crate) fn load_stored_record_bounded(dir: &Dir) -> Result<StoredFinalizationRecord, TransferError> {
+pub(crate) fn load_stored_record_bounded(
+    dir: &Dir,
+) -> Result<StoredFinalizationRecord, TransferError> {
     let (f, _) = open_child_file_nofollow(dir, FINALIZE_RECORD_NAME, None, false)
         .map_err(|e| TransferError::Io(format!("open finalize.cbor failed: {e}")))?;
     let mut bytes = Vec::new();

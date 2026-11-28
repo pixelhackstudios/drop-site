@@ -19,7 +19,11 @@ pub struct ConnectionPermit {
 }
 impl Drop for ConnectionPermit {
     fn drop(&mut self) {
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self
+            .inner
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         c.connections = c.connections.saturating_sub(1);
     }
 }
@@ -30,7 +34,11 @@ pub struct StreamAdmissionPermit {
 }
 impl Drop for StreamAdmissionPermit {
     fn drop(&mut self) {
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self
+            .inner
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         c.pre_offer_streams = c.pre_offer_streams.saturating_sub(1);
         dec_peer_map(&mut c.pre_offer_streams_by_peer, &self.peer);
     }
@@ -42,7 +50,11 @@ pub struct PendingOfferPermit {
 }
 impl Drop for PendingOfferPermit {
     fn drop(&mut self) {
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self
+            .inner
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         c.pending_offers = c.pending_offers.saturating_sub(1);
         dec_peer_map(&mut c.pending_offers_by_peer, &self.peer);
     }
@@ -53,7 +65,11 @@ pub struct OutboundPrepPermit {
 }
 impl Drop for OutboundPrepPermit {
     fn drop(&mut self) {
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self
+            .inner
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         c.outbound_preparations = c.outbound_preparations.saturating_sub(1);
     }
 }
@@ -63,7 +79,11 @@ pub struct ActiveTransferPermit {
 }
 impl Drop for ActiveTransferPermit {
     fn drop(&mut self) {
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self
+            .inner
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         c.active_transfers = c.active_transfers.saturating_sub(1);
     }
 }
@@ -84,7 +104,11 @@ impl StagingSpacePermit {
 }
 impl Drop for StagingSpacePermit {
     fn drop(&mut self) {
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self
+            .inner
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         c.staging_bytes = c.staging_bytes.saturating_sub(self.bytes);
         c.staging_inodes = c.staging_inodes.saturating_sub(self.inodes);
     }
@@ -106,7 +130,11 @@ impl OutboardSpacePermit {
 }
 impl Drop for OutboardSpacePermit {
     fn drop(&mut self) {
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self
+            .inner
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         c.outboard_bytes = c.outboard_bytes.saturating_sub(self.bytes);
         c.outboard_inodes = c.outboard_inodes.saturating_sub(self.inodes);
     }
@@ -128,9 +156,12 @@ impl ManifestMemoryPermit {
             return Ok(());
         }
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
-        let next = c.manifest_memory_bytes.checked_add(additional_bytes).ok_or_else(|| {
-            crate::TransferError::BudgetExceeded("manifest memory reservation overflow".into())
-        })?;
+        let next = c
+            .manifest_memory_bytes
+            .checked_add(additional_bytes)
+            .ok_or_else(|| {
+                crate::TransferError::BudgetExceeded("manifest memory reservation overflow".into())
+            })?;
         if next > self.inner.cfg.max_manifest_memory_bytes {
             return Err(crate::TransferError::BudgetExceeded(
                 "max_manifest_memory_bytes limit reached".into(),
@@ -152,7 +183,11 @@ impl ManifestMemoryPermit {
             return;
         }
         let release = self.bytes - target_bytes;
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self
+            .inner
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         c.manifest_memory_bytes = c.manifest_memory_bytes.saturating_sub(release);
         self.bytes = target_bytes;
     }
@@ -166,7 +201,11 @@ impl std::fmt::Debug for ManifestMemoryPermit {
 }
 impl Drop for ManifestMemoryPermit {
     fn drop(&mut self) {
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self
+            .inner
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         c.manifest_memory_bytes = c.manifest_memory_bytes.saturating_sub(self.bytes);
     }
 }
@@ -182,7 +221,11 @@ impl BufferPoolPermit {
 }
 impl Drop for BufferPoolPermit {
     fn drop(&mut self) {
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self
+            .inner
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         c.buffer_bytes = c.buffer_bytes.saturating_sub(self.bytes);
     }
 }
@@ -192,7 +235,11 @@ pub struct HashWorkerPermit {
 }
 impl Drop for HashWorkerPermit {
     fn drop(&mut self) {
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self
+            .inner
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         c.hash_workers = c.hash_workers.saturating_sub(1);
     }
 }
@@ -211,12 +258,18 @@ impl OpenFilePermit {
         }
         c.open_files += 1;
         c.peak_open_files = c.peak_open_files.max(c.open_files);
-        Ok(Self { inner: self.inner.clone() })
+        Ok(Self {
+            inner: self.inner.clone(),
+        })
     }
 }
 impl Drop for OpenFilePermit {
     fn drop(&mut self) {
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = self
+            .inner
+            .counters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         c.open_files = c.open_files.saturating_sub(1);
     }
 }

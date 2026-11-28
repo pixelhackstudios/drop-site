@@ -1,5 +1,5 @@
-use crate::durability::MAX_FINALIZE_RECORD_BYTES;
 use crate::TransferError;
+use crate::durability::MAX_FINALIZE_RECORD_BYTES;
 
 /// Conservative preflight metadata-overhead heuristic per folder entry (not a universal FS bound;
 /// runtime `ENOSPC`/`EDQUOT` is still handled fail-closed).
@@ -124,7 +124,9 @@ pub fn folder_estimated_staging_bytes(
         .ok_or_else(|| TransferError::BudgetExceeded("folder entry count overflow".into()))?;
     let meta_bytes = entries
         .checked_mul(METADATA_OVERHEAD_BYTES_PER_ENTRY)
-        .ok_or_else(|| TransferError::BudgetExceeded("folder metadata byte estimate overflow".into()))?;
+        .ok_or_else(|| {
+            TransferError::BudgetExceeded("folder metadata byte estimate overflow".into())
+        })?;
     let root_list_bytes = file_count
         .checked_mul(32)
         .ok_or_else(|| TransferError::BudgetExceeded("folder root list byte overflow".into()))?;
@@ -133,5 +135,7 @@ pub fn folder_estimated_staging_bytes(
         .and_then(|v| v.checked_add(manifest_bytes))
         .and_then(|v| v.checked_add(root_list_bytes))
         .and_then(|v| v.checked_add(MAX_FINALIZE_RECORD_BYTES as u64))
-        .ok_or_else(|| TransferError::BudgetExceeded("folder staging byte estimate overflow".into()))
+        .ok_or_else(|| {
+            TransferError::BudgetExceeded("folder staging byte estimate overflow".into())
+        })
 }

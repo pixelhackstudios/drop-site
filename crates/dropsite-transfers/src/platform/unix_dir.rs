@@ -19,21 +19,27 @@ use crate::{FileIdentity, TransferError};
 /// enforcing cross-device (`st_dev`) mount-boundary rejection (note: same-device bind mounts share
 /// `st_dev` and are prevented from cycling via directory inode tracking), non-symlink/non-FIFO checks,
 /// and `nlink == 1` where required.
-pub(crate) fn open_source_root_dir(path: &Path) -> Result<(Dir, StagedFileEvidence), TransferError> {
+pub(crate) fn open_source_root_dir(
+    path: &Path,
+) -> Result<(Dir, StagedFileEvidence), TransferError> {
     let fd = openat(
         CWD,
         path,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| TransferError::UnsupportedSourceType(format!("safe dir root open rejected: {e}")))?;
+    .map_err(|e| {
+        TransferError::UnsupportedSourceType(format!("safe dir root open rejected: {e}"))
+    })?;
     let file = File::from(fd);
     let ev = evidence_from_dir_file(&file)?;
     verify_dir_path_identity(path, ev.identity)?;
     Ok((Dir::from_std_file(file), ev))
 }
 
-pub(crate) fn open_receive_root_dir(path: &Path) -> Result<(Dir, StagedFileEvidence), TransferError> {
+pub(crate) fn open_receive_root_dir(
+    path: &Path,
+) -> Result<(Dir, StagedFileEvidence), TransferError> {
     let fd = openat(
         CWD,
         path,
@@ -92,7 +98,9 @@ pub(crate) fn open_child_file_nofollow(
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| TransferError::UnsupportedSourceType(format!("safe child file `{seg}` rejected: {e}")))?;
+    .map_err(|e| {
+        TransferError::UnsupportedSourceType(format!("safe child file `{seg}` rejected: {e}"))
+    })?;
     let st = fstat(&fd).map_err(|e| TransferError::Io(format!("fstat `{seg}` failed: {e}")))?;
     if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
         return Err(TransferError::UnsupportedSourceType(format!(
@@ -129,7 +137,9 @@ pub(crate) fn open_child_file_rw_nofollow(
             )));
         }
         Err(e) => {
-            return Err(TransferError::Io(format!("open rw file `{seg}` failed: {e}")));
+            return Err(TransferError::Io(format!(
+                "open rw file `{seg}` failed: {e}"
+            )));
         }
     };
     let st = fstat(&fd).map_err(|e| TransferError::Io(format!("fstat `{seg}` failed: {e}")))?;
@@ -175,7 +185,10 @@ pub(crate) fn open_child_file_create_new_nofollow(
     Ok((file, ev))
 }
 
-pub(crate) fn remove_non_dir_or_reparse_entry(parent: &Dir, seg: &str) -> Result<(), TransferError> {
+pub(crate) fn remove_non_dir_or_reparse_entry(
+    parent: &Dir,
+    seg: &str,
+) -> Result<(), TransferError> {
     validate_single_component(seg)?;
     match parent.remove_file(seg) {
         Ok(()) => Ok(()),
@@ -195,7 +208,10 @@ pub(crate) fn verify_dir_path_identity(
             "source directory replaced with symlink or non-directory".into(),
         ));
     }
-    let actual = FileIdentity::Unix { dev: lmeta.dev(), ino: lmeta.ino() };
+    let actual = FileIdentity::Unix {
+        dev: lmeta.dev(),
+        ino: lmeta.ino(),
+    };
     if actual != expected {
         return Err(TransferError::SourceMutated(
             "source directory replaced (inode changed)".into(),
@@ -231,7 +247,10 @@ fn regular_file_evidence(
     let meta = file
         .metadata()
         .map_err(|e| TransferError::Io(format!("metadata `{seg}` failed: {e}")))?;
-    let identity = FileIdentity::Unix { dev: meta.dev(), ino: meta.ino() };
+    let identity = FileIdentity::Unix {
+        dev: meta.dev(),
+        ino: meta.ino(),
+    };
     check_same_device(identity, expected_root, seg)?;
     if require_single_link && meta.nlink() != 1 {
         return Err(TransferError::UnsupportedSourceType(format!(
@@ -258,7 +277,10 @@ fn evidence_from_dir_file(file: &File) -> Result<StagedFileEvidence, TransferErr
         ));
     }
     Ok(StagedFileEvidence {
-        identity: FileIdentity::Unix { dev: meta.dev(), ino: meta.ino() },
+        identity: FileIdentity::Unix {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        },
         size: 0,
         nlink: meta.nlink(),
         mtime_nanos: system_time_to_nanos(meta.modified()),

@@ -28,13 +28,9 @@ pub(crate) fn plan_vec_growth(len: usize, cap: usize, declared_max: usize) -> us
     if len < cap {
         return 0;
     }
-    let next = if cap == 0 {
-        64
-    } else {
-        cap.saturating_mul(2)
-    }
-    .min(declared_max)
-    .max(len + 1);
+    let next = if cap == 0 { 64 } else { cap.saturating_mul(2) }
+        .min(declared_max)
+        .max(len + 1);
     next.saturating_sub(cap)
 }
 

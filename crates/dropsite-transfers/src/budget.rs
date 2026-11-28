@@ -15,7 +15,7 @@ pub use crate::budget_config::{
 };
 pub use crate::budget_permits::{
     ActiveTransferPermit, BufferPoolPermit, ConnectionPermit, HashWorkerPermit,
-    ManifestMemoryPermit, OpenFilePermit, OutboundPrepPermit, OutboardSpacePermit,
+    ManifestMemoryPermit, OpenFilePermit, OutboardSpacePermit, OutboundPrepPermit,
     PendingOfferPermit, StagingSpacePermit, StreamAdmissionPermit,
 };
 
@@ -87,10 +87,14 @@ impl ResourceBudgetManager {
     pub fn try_acquire_connection(&self) -> Result<ConnectionPermit, TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
         if c.connections >= self.inner.cfg.max_connections {
-            return Err(TransferError::BudgetExceeded("max_connections limit reached".into()));
+            return Err(TransferError::BudgetExceeded(
+                "max_connections limit reached".into(),
+            ));
         }
         c.connections += 1;
-        Ok(ConnectionPermit { inner: self.inner.clone() })
+        Ok(ConnectionPermit {
+            inner: self.inner.clone(),
+        })
     }
 
     pub fn try_acquire_pre_offer_stream(
@@ -112,7 +116,10 @@ impl ResourceBudgetManager {
         }
         c.pre_offer_streams += 1;
         *c.pre_offer_streams_by_peer.entry(peer).or_insert(0) += 1;
-        Ok(StreamAdmissionPermit { inner: self.inner.clone(), peer })
+        Ok(StreamAdmissionPermit {
+            inner: self.inner.clone(),
+            peer,
+        })
     }
 
     pub fn try_acquire_pending_offer(
@@ -121,7 +128,9 @@ impl ResourceBudgetManager {
     ) -> Result<PendingOfferPermit, TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
         if c.pending_offers >= self.inner.cfg.max_pending_offers {
-            return Err(TransferError::BudgetExceeded("max_pending_offers limit reached".into()));
+            return Err(TransferError::BudgetExceeded(
+                "max_pending_offers limit reached".into(),
+            ));
         }
         if c.pending_offers_by_peer.get(&peer).copied().unwrap_or(0)
             >= self.inner.cfg.max_pending_offers_per_peer
@@ -132,7 +141,10 @@ impl ResourceBudgetManager {
         }
         c.pending_offers += 1;
         *c.pending_offers_by_peer.entry(peer).or_insert(0) += 1;
-        Ok(PendingOfferPermit { inner: self.inner.clone(), peer })
+        Ok(PendingOfferPermit {
+            inner: self.inner.clone(),
+            peer,
+        })
     }
 
     pub fn try_acquire_outbound_preparation(&self) -> Result<OutboundPrepPermit, TransferError> {
@@ -143,7 +155,9 @@ impl ResourceBudgetManager {
             ));
         }
         c.outbound_preparations += 1;
-        Ok(OutboundPrepPermit { inner: self.inner.clone() })
+        Ok(OutboundPrepPermit {
+            inner: self.inner.clone(),
+        })
     }
 
     pub fn try_acquire_active_transfer(&self) -> Result<ActiveTransferPermit, TransferError> {
@@ -154,7 +168,9 @@ impl ResourceBudgetManager {
             ));
         }
         c.active_transfers += 1;
-        Ok(ActiveTransferPermit { inner: self.inner.clone() })
+        Ok(ActiveTransferPermit {
+            inner: self.inner.clone(),
+        })
     }
 
     pub fn peak_manifest_memory_bytes(&self) -> usize {
@@ -180,10 +196,16 @@ impl ResourceBudgetManager {
         }
         c.manifest_memory_bytes = next;
         c.peak_manifest_memory_bytes = c.peak_manifest_memory_bytes.max(next);
-        Ok(ManifestMemoryPermit { inner: self.inner.clone(), bytes })
+        Ok(ManifestMemoryPermit {
+            inner: self.inner.clone(),
+            bytes,
+        })
     }
 
-    pub fn try_reserve_buffer_bytes(&self, bytes: usize) -> Result<BufferPoolPermit, TransferError> {
+    pub fn try_reserve_buffer_bytes(
+        &self,
+        bytes: usize,
+    ) -> Result<BufferPoolPermit, TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
         let next = c.buffer_bytes.checked_add(bytes).ok_or_else(|| {
             TransferError::BudgetExceeded("buffer pool reservation overflow".into())
@@ -194,16 +216,23 @@ impl ResourceBudgetManager {
             ));
         }
         c.buffer_bytes = next;
-        Ok(BufferPoolPermit { inner: self.inner.clone(), bytes })
+        Ok(BufferPoolPermit {
+            inner: self.inner.clone(),
+            bytes,
+        })
     }
 
     pub fn try_acquire_hash_worker(&self) -> Result<HashWorkerPermit, TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
         if c.hash_workers >= self.inner.cfg.max_hash_workers {
-            return Err(TransferError::BudgetExceeded("max_hash_workers limit reached".into()));
+            return Err(TransferError::BudgetExceeded(
+                "max_hash_workers limit reached".into(),
+            ));
         }
         c.hash_workers += 1;
-        Ok(HashWorkerPermit { inner: self.inner.clone() })
+        Ok(HashWorkerPermit {
+            inner: self.inner.clone(),
+        })
     }
 
     pub fn peak_open_files(&self) -> usize {
@@ -217,10 +246,14 @@ impl ResourceBudgetManager {
     pub fn try_acquire_open_file(&self) -> Result<OpenFilePermit, TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
         if c.open_files >= self.inner.cfg.max_open_files {
-            return Err(TransferError::BudgetExceeded("max_open_files limit reached".into()));
+            return Err(TransferError::BudgetExceeded(
+                "max_open_files limit reached".into(),
+            ));
         }
         c.open_files += 1;
         c.peak_open_files = c.peak_open_files.max(c.open_files);
-        Ok(OpenFilePermit { inner: self.inner.clone() })
+        Ok(OpenFilePermit {
+            inner: self.inner.clone(),
+        })
     }
 }

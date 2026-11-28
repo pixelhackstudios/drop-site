@@ -10,8 +10,7 @@ use dropsite_core::{
 
 use crate::args::{
     escape_for_terminal, flag_val, has_flag, load_or_create_identity, make_transport_cfg,
-    make_trust_store, prompt_folder_transfer_yes_no, prompt_pairing_yes_no,
-    prompt_transfer_yes_no,
+    make_trust_store, prompt_folder_transfer_yes_no, prompt_pairing_yes_no, prompt_transfer_yes_no,
 };
 
 pub async fn cmd_listen(args: &[String]) -> Result<()> {
@@ -19,7 +18,9 @@ pub async fn cmd_listen(args: &[String]) -> Result<()> {
     let auto_accept_pairing = has_flag(args, "--auto-accept");
     let test_auto_accept_transfers = has_flag(args, "--test-auto-accept-transfers");
     if test_auto_accept_transfers {
-        eprintln!("[WARNING] --test-auto-accept-transfers is enabled (TEST-ONLY: auto-accepting file and folder offers from trusted peers)");
+        eprintln!(
+            "[WARNING] --test-auto-accept-transfers is enabled (TEST-ONLY: auto-accepting file and folder offers from trusted peers)"
+        );
     }
     let receive_dir = flag_val(args, "--receive-dir").map(PathBuf::from);
     let id = load_or_create_identity(args, &dir)?;
@@ -154,7 +155,10 @@ fn print_transfer_terminal(local_id: u64, kind: TransferKind, state: &TransferSt
         TransferKind::Folder => "folder",
     };
     match state {
-        TransferState::Completed { final_name, durability } => {
+        TransferState::Completed {
+            final_name,
+            durability,
+        } => {
             println!(
                 "TRANSFER_COMPLETED local_id={local_id} {key}={} durability={}",
                 escape_for_terminal(final_name),

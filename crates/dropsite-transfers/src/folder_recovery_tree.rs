@@ -11,9 +11,7 @@ use crate::durability::{
 use crate::folder_manifest::BudgetedFolderManifest;
 use crate::platform::{open_child_dir_nofollow, open_child_file_nofollow};
 use crate::source_dir_audit::DirHandleCache;
-use crate::{
-    FileIdentity, OpenFilePermit, ResourceBudgetManager, TransferError, ValidatedRelPath,
-};
+use crate::{FileIdentity, OpenFilePermit, ResourceBudgetManager, TransferError, ValidatedRelPath};
 
 pub(crate) enum TreeVerifyResult {
     Verified,
@@ -79,9 +77,8 @@ pub(crate) fn verify_published_tree(
         let start = offsets[slot] as usize;
         let end = offsets[slot + 1] as usize;
         let expected_slice = &mut children[start..end];
-        expected_slice.sort_unstable_by(|a, b| {
-            child_name(dirs, files, *a).cmp(child_name(dirs, files, *b))
-        });
+        expected_slice
+            .sort_unstable_by(|a, b| child_name(dirs, files, *a).cmp(child_name(dirs, files, *b)));
 
         let opened = if slot == 0 {
             None
@@ -98,9 +95,17 @@ pub(crate) fn verify_published_tree(
             }
         };
         let cur_dir = opened.as_ref().map_or(published_root, |(d, _)| d);
-        let label = if slot == 0 { "<root>" } else { dirs[slot - 1].as_str() };
-        match read_sorted_child_names_bounded(cur_dir, expected_slice.len(), budgets, &never_cancel)?
-        {
+        let label = if slot == 0 {
+            "<root>"
+        } else {
+            dirs[slot - 1].as_str()
+        };
+        match read_sorted_child_names_bounded(
+            cur_dir,
+            expected_slice.len(),
+            budgets,
+            &never_cancel,
+        )? {
             BoundedChildNames::ExceededLimit => {
                 return Ok(TreeVerifyResult::Diverged(format!(
                     "directory membership grew at `{label}`"

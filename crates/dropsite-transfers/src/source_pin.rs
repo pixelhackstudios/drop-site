@@ -22,10 +22,9 @@ impl PinnedSourceFile {
     /// Open and pin `path` safely, rejecting symlinks, reparse points, FIFOs, sockets, devices,
     /// directories, and hostile filenames. Never blocks indefinitely on special files.
     pub fn open(path: &Path, permit: OpenFilePermit) -> Result<Self, TransferError> {
-        let raw_name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| TransferError::InvalidFileName("source path lacks valid UTF-8 filename".into()))?;
+        let raw_name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+            TransferError::InvalidFileName("source path lacks valid UTF-8 filename".into())
+        })?;
         let file_name = ValidatedFileName::parse(raw_name)?;
 
         let (file, identity, expected_len, expected_mtime) = open_regular_pinned(path)?;
@@ -94,7 +93,9 @@ impl PinnedSourceFile {
 }
 
 #[cfg(unix)]
-fn open_regular_pinned(path: &Path) -> Result<(File, FileIdentity, u64, Option<SystemTime>), TransferError> {
+fn open_regular_pinned(
+    path: &Path,
+) -> Result<(File, FileIdentity, u64, Option<SystemTime>), TransferError> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -112,7 +113,8 @@ fn open_regular_pinned(path: &Path) -> Result<(File, FileIdentity, u64, Option<S
         .map_err(|e| TransferError::Io(format!("fstat source failed: {e}")))?;
     if !meta.is_file() {
         return Err(TransferError::UnsupportedSourceType(
-            "source must be a regular file (special files, FIFOs, and directories forbidden)".into(),
+            "source must be a regular file (special files, FIFOs, and directories forbidden)"
+                .into(),
         ));
     }
 
@@ -182,7 +184,9 @@ fn windows_file_identity(file: &File) -> Result<FileIdentity, TransferError> {
 }
 
 #[cfg(windows)]
-fn open_regular_pinned(path: &Path) -> Result<(File, FileIdentity, u64, Option<SystemTime>), TransferError> {
+fn open_regular_pinned(
+    path: &Path,
+) -> Result<(File, FileIdentity, u64, Option<SystemTime>), TransferError> {
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -239,8 +243,12 @@ fn verify_path_identity(
 }
 
 #[cfg(not(any(unix, windows)))]
-fn open_regular_pinned(_path: &Path) -> Result<(File, FileIdentity, u64, Option<SystemTime>), TransferError> {
-    Err(TransferError::UnsupportedPlatform("source pinning unsupported on this OS".into()))
+fn open_regular_pinned(
+    _path: &Path,
+) -> Result<(File, FileIdentity, u64, Option<SystemTime>), TransferError> {
+    Err(TransferError::UnsupportedPlatform(
+        "source pinning unsupported on this OS".into(),
+    ))
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -249,5 +257,7 @@ fn verify_path_identity(
     _expected: FileIdentity,
     _permit: &OpenFilePermit,
 ) -> Result<(), TransferError> {
-    Err(TransferError::UnsupportedPlatform("source pinning unsupported on this OS".into()))
+    Err(TransferError::UnsupportedPlatform(
+        "source pinning unsupported on this OS".into(),
+    ))
 }

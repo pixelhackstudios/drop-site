@@ -62,7 +62,9 @@ impl ConfinedReceiveRoot {
                     .map_err(|e| TransferError::Io(format!("create receive_dir failed: {e}")))?;
             }
             Err(e) => {
-                return Err(TransferError::Io(format!("inspect receive_dir failed: {e}")));
+                return Err(TransferError::Io(format!(
+                    "inspect receive_dir failed: {e}"
+                )));
             }
         }
 
@@ -83,16 +85,19 @@ impl ConfinedReceiveRoot {
             let _ = sync_dir_handle(&root_dir)?;
         }
 
-        let (staging_dir, staging_ev) =
-            open_child_dir_nofollow(&root_dir, STAGING_DIR_NAME, Some(root_ev.identity)).map_err(
-                |e| {
-                    TransferError::Io(format!(
-                        "hostile .dropsite-staging entry (symlink, reparse point, or non-directory): {e}"
-                    ))
-                },
-            )?;
+        let (staging_dir, staging_ev) = open_child_dir_nofollow(
+            &root_dir,
+            STAGING_DIR_NAME,
+            Some(root_ev.identity),
+        )
+        .map_err(|e| {
+            TransferError::Io(format!(
+                "hostile .dropsite-staging entry (symlink, reparse point, or non-directory): {e}"
+            ))
+        })?;
         verify_staging_dir_security(&staging_dir)?;
-        let _ = crate::staging_lock::open_or_create_coord_lock_file(&staging_dir, staging_ev.identity)?;
+        let _ =
+            crate::staging_lock::open_or_create_coord_lock_file(&staging_dir, staging_ev.identity)?;
 
         Ok(Self {
             root_path: root.to_path_buf(),
@@ -105,21 +110,49 @@ impl ConfinedReceiveRoot {
         })
     }
 
-    pub fn root_path(&self) -> &Path { &self.root_path }
-    pub fn root_dir(&self) -> &Dir { &self.root_dir }
-    pub fn root_identity(&self) -> FileIdentity { self.root_identity }
-    pub fn staging_dir(&self) -> &Dir { &self.staging_dir }
-    pub fn staging_identity(&self) -> FileIdentity { self.staging_identity }
-    pub(crate) fn cleanup_allowance(&self) -> &EmergencyCleanupAllowance { &self.cleanup_allowance }
-    pub(crate) fn coord_mutex(&self) -> &Mutex<()> { &self.coord_mutex }
+    pub fn root_path(&self) -> &Path {
+        &self.root_path
+    }
+    pub fn root_dir(&self) -> &Dir {
+        &self.root_dir
+    }
+    pub fn root_identity(&self) -> FileIdentity {
+        self.root_identity
+    }
+    pub fn staging_dir(&self) -> &Dir {
+        &self.staging_dir
+    }
+    pub fn staging_identity(&self) -> FileIdentity {
+        self.staging_identity
+    }
+    pub(crate) fn cleanup_allowance(&self) -> &EmergencyCleanupAllowance {
+        &self.cleanup_allowance
+    }
+    pub(crate) fn coord_mutex(&self) -> &Mutex<()> {
+        &self.coord_mutex
+    }
     /// Persistent OS directory handles retained by this root (`root_dir` + `staging_dir`).
-    pub fn persistent_handle_count(&self) -> usize { PERSISTENT_RECEIVE_ROOT_HANDLES }
-    pub fn active_cleanup_handles(&self) -> usize { self.cleanup_allowance.active_handles() }
-    pub fn peak_cleanup_handles(&self) -> usize { self.cleanup_allowance.peak_handles() }
-    pub fn emergency_cleanup_handle_allowance(&self) -> usize { self.cleanup_allowance.max_handles() }
-    pub fn available_bytes(&self) -> Result<u64, TransferError> { available_bytes_for_dir(&self.root_dir, &self.root_path) }
-    pub fn sync_root_dir(&self) -> Result<DurabilityLevel, TransferError> { sync_dir_handle(&self.root_dir) }
-    pub fn sync_staging_dir(&self) -> Result<DurabilityLevel, TransferError> { sync_dir_handle(&self.staging_dir) }
+    pub fn persistent_handle_count(&self) -> usize {
+        PERSISTENT_RECEIVE_ROOT_HANDLES
+    }
+    pub fn active_cleanup_handles(&self) -> usize {
+        self.cleanup_allowance.active_handles()
+    }
+    pub fn peak_cleanup_handles(&self) -> usize {
+        self.cleanup_allowance.peak_handles()
+    }
+    pub fn emergency_cleanup_handle_allowance(&self) -> usize {
+        self.cleanup_allowance.max_handles()
+    }
+    pub fn available_bytes(&self) -> Result<u64, TransferError> {
+        available_bytes_for_dir(&self.root_dir, &self.root_path)
+    }
+    pub fn sync_root_dir(&self) -> Result<DurabilityLevel, TransferError> {
+        sync_dir_handle(&self.root_dir)
+    }
+    pub fn sync_staging_dir(&self) -> Result<DurabilityLevel, TransferError> {
+        sync_dir_handle(&self.staging_dir)
+    }
 
     /// Create an isolated `.dropsite-staging/<staging_key>/` directory and open `payload.part`
     /// with **exclusive creation** (`create_new(true)`, mode `0o600` on Unix) under the staging
@@ -172,9 +205,9 @@ impl ConfinedReceiveRoot {
                     ));
                 }
             };
-            lock_file
-                .try_lock()
-                .map_err(|e| TransferError::Io(format!("acquire staging liveness lock failed: {e}")))?;
+            lock_file.try_lock().map_err(|e| {
+                TransferError::Io(format!("acquire staging liveness lock failed: {e}"))
+            })?;
 
             let (payload_file, _) = open_child_file_create_new_nofollow(
                 &transfer_dir,
@@ -218,16 +251,17 @@ impl ConfinedReceiveRoot {
         let (file, _) =
             open_child_file_nofollow(&self.root_dir, rel_name, Some(self.root_identity), false)
                 .map_err(|e| {
-                    TransferError::Io(format!(
-                        "open finalized candidate `{rel_name}` failed: {e}"
-                    ))
+                    TransferError::Io(format!("open finalized candidate `{rel_name}` failed: {e}"))
                 })?;
         Ok(file)
     }
 
     /// Non-authoritative hint probing the first non-existent filename candidate.
     /// Actual no-clobber safety is enforced by `finalize_candidate_atomic`.
-    pub fn probe_first_free_candidate(&self, desired_name: &str) -> Result<(u32, String), TransferError> {
+    pub fn probe_first_free_candidate(
+        &self,
+        desired_name: &str,
+    ) -> Result<(u32, String), TransferError> {
         for attempt in 0..=MAX_COLLISION_SUFFIXES {
             let cand = candidate_name(desired_name, attempt);
             match self.root_dir.symlink_metadata(&cand) {

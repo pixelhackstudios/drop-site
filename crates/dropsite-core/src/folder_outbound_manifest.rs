@@ -100,8 +100,16 @@ pub(crate) async fn send_canonical_manifest_stream(
         let chunk = match chunk_res {
             Ok(c) => c,
             Err(e) => {
-                send_folder_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
-                abort_state = Some(TransferState::Failed { reason: format!("manifest encode failed: {e}") });
+                send_folder_cancel(
+                    send,
+                    tid,
+                    TransferCancelReason::ResourceLimit,
+                    setup_timeout,
+                )
+                .await;
+                abort_state = Some(TransferState::Failed {
+                    reason: format!("manifest encode failed: {e}"),
+                });
                 break;
             }
         };
@@ -126,9 +134,13 @@ pub(crate) async fn send_canonical_manifest_stream(
                     };
                     send_folder_cancel(send, tid, code, setup_timeout).await;
                     abort_state = Some(if is_budget_error(&e) {
-                        TransferState::Cancelled { reason: format!("ManifestMemoryLimit: {e}") }
+                        TransferState::Cancelled {
+                            reason: format!("ManifestMemoryLimit: {e}"),
+                        }
                     } else {
-                        TransferState::Failed { reason: format!("manifest frame encode failed: {e}") }
+                        TransferState::Failed {
+                            reason: format!("manifest frame encode failed: {e}"),
+                        }
                     });
                     break;
                 }
@@ -155,8 +167,12 @@ pub(crate) async fn send_canonical_manifest_stream(
         drop(frame_permit);
         if let Err(abort) = write_res {
             abort_state = Some(match abort {
-                ControlWriteAbort::Cancelled(r) => TransferState::Cancelled { reason: format!("{r:?}") },
-                ControlWriteAbort::Error(e) => TransferState::Failed { reason: format!("send FolderManifestChunk failed: {e}") },
+                ControlWriteAbort::Cancelled(r) => TransferState::Cancelled {
+                    reason: format!("{r:?}"),
+                },
+                ControlWriteAbort::Error(e) => TransferState::Failed {
+                    reason: format!("send FolderManifestChunk failed: {e}"),
+                },
             });
             break;
         }
@@ -170,23 +186,47 @@ pub(crate) async fn send_canonical_manifest_stream(
         return Err(term);
     }
     match enc_res {
-        Ok(Ok((emitted, hash))) if emitted == plan.manifest_bytes() && hash == plan.manifest_hash() => {}
+        Ok(Ok((emitted, hash)))
+            if emitted == plan.manifest_bytes() && hash == plan.manifest_hash() => {}
         Ok(Ok(_)) => {
-            send_folder_cancel(send, tid, TransferCancelReason::IntegrityFailed, setup_timeout).await;
-            return Err(TransferState::Failed { reason: "encoded manifest diverged from scanned commitment".into() });
+            send_folder_cancel(
+                send,
+                tid,
+                TransferCancelReason::IntegrityFailed,
+                setup_timeout,
+            )
+            .await;
+            return Err(TransferState::Failed {
+                reason: "encoded manifest diverged from scanned commitment".into(),
+            });
         }
         Ok(Err(e)) => {
-            send_folder_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
-            return Err(TransferState::Failed { reason: format!("manifest encoder failed: {e}") });
+            send_folder_cancel(
+                send,
+                tid,
+                TransferCancelReason::ResourceLimit,
+                setup_timeout,
+            )
+            .await;
+            return Err(TransferState::Failed {
+                reason: format!("manifest encoder failed: {e}"),
+            });
         }
         Err(e) => {
             send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
-            return Err(TransferState::Failed { reason: format!("manifest encoder panicked: {e}") });
+            return Err(TransferState::Failed {
+                reason: format!("manifest encoder panicked: {e}"),
+            });
         }
     }
     if fsm.on_manifest_sent().is_err() {
-        return Err(TransferState::Failed { reason: "invalid sender manifest_sent transition".into() });
+        return Err(TransferState::Failed {
+            reason: "invalid sender manifest_sent transition".into(),
+        });
     }
-    mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
+    mutate_snapshot(shared, |st| {
+        st.active_transfers.insert(view.local_id, view.clone());
+    })
+    .await;
     Ok(())
 }

@@ -120,21 +120,38 @@ pub(crate) async fn encode_large_file_bao_into_slab<S: TransferDataSink>(
 ) -> Result<(), TransferError> {
     let (ob_root, ob_tree, ob_file, ob_bytes, ob_space, ob_file_permit) = outboard.into_parts();
     let permits = Arc::new(SendWorkerPermits {
-        _buf: buf_permit, _src_clone: src_clone_permit, _ob_file: ob_file_permit, _ob_space: ob_space,
+        _buf: buf_permit,
+        _src_clone: src_clone_permit,
+        _ob_file: ob_file_permit,
+        _ob_space: ob_space,
     });
     let src_reader = ProgressSliceReader {
         inner: SlabFileSliceReader::new(
-            src_file, total_bytes, DEFAULT_SLAB_BYTES, cancel.clone(),
-            permits.clone(), io_tracker.clone(), hooks.read_delay_ms,
+            src_file,
+            total_bytes,
+            DEFAULT_SLAB_BYTES,
+            cancel.clone(),
+            permits.clone(),
+            io_tracker.clone(),
+            hooks.read_delay_ms,
         ),
         progress: payload_progress,
         max_end: 0,
     };
     let ob_reader = SlabFileSliceReader::new(
-        ob_file, ob_bytes, OUTBOARD_SLAB_BYTES, cancel.clone(),
-        permits, io_tracker, hooks.read_delay_ms,
+        ob_file,
+        ob_bytes,
+        OUTBOARD_SLAB_BYTES,
+        cancel.clone(),
+        permits,
+        io_tracker,
+        hooks.read_delay_ms,
     );
-    let mut post_ob = PostOrderOutboard { root: blake3::Hash::from(ob_root), tree: ob_tree, data: ob_reader };
+    let mut post_ob = PostOrderOutboard {
+        root: blake3::Hash::from(ob_root),
+        tree: ob_tree,
+        data: ob_reader,
+    };
     map_encode_res(
         encode_ranges_validated(src_reader, &mut post_ob, &ChunkRanges::all(), slab_writer).await,
         &cancel,
@@ -158,7 +175,15 @@ pub(crate) async fn decode_file_bao_from_slab<'a, S: TransferDataSource>(
     buf_permit: Arc<BufferPoolPermit>,
     io_tracker: Arc<BlockingIoTracker>,
     hooks: StreamIoFaultHooks,
-) -> Result<(SlabStreamReader<'a, S>, File, OpenFilePermit, DurabilityLevel), TransferError> {
+) -> Result<
+    (
+        SlabStreamReader<'a, S>,
+        File,
+        OpenFilePermit,
+        DurabilityLevel,
+    ),
+    TransferError,
+> {
     let permits = Arc::new(RecvWorkerPermits {
         _buf: buf_permit,
         open_file: Mutex::new(Some(open_permit)),
@@ -184,7 +209,8 @@ pub(crate) async fn decode_file_bao_from_slab<'a, S: TransferDataSource>(
                     Ok(BaoContentItem::Parent(_)) => {}
                     Ok(BaoContentItem::Leaf(leaf)) => {
                         let chunk_len = leaf.data.len() as u64;
-                        if leaf.offset != written || written.saturating_add(chunk_len) > total_bytes {
+                        if leaf.offset != written || written.saturating_add(chunk_len) > total_bytes
+                        {
                             return Err(TransferError::IntegrityMismatch(
                                 "verified leaf offset/length mismatch".into(),
                             ));
@@ -213,11 +239,31 @@ pub(crate) async fn decode_file_bao_from_slab<'a, S: TransferDataSource>(
                     {
                         return Err(TransferError::Cancelled);
                     }
-                    Err(DecodeError::ParentHashMismatch(n)) => return Err(TransferError::IntegrityMismatch(format!("Bao parent hash mismatch at {n:?}"))),
-                    Err(DecodeError::LeafHashMismatch(c)) => return Err(TransferError::IntegrityMismatch(format!("Bao leaf hash mismatch at {c:?}"))),
-                    Err(DecodeError::Io(e)) => return Err(TransferError::IntegrityMismatch(format!("Bao stream truncated/IO: {e}"))),
-                    Err(DecodeError::ParentNotFound(n)) => return Err(TransferError::IntegrityMismatch(format!("Bao stream missing parent {n:?}"))),
-                    Err(DecodeError::LeafNotFound(c)) => return Err(TransferError::IntegrityMismatch(format!("Bao stream missing leaf {c:?}"))),
+                    Err(DecodeError::ParentHashMismatch(n)) => {
+                        return Err(TransferError::IntegrityMismatch(format!(
+                            "Bao parent hash mismatch at {n:?}"
+                        )));
+                    }
+                    Err(DecodeError::LeafHashMismatch(c)) => {
+                        return Err(TransferError::IntegrityMismatch(format!(
+                            "Bao leaf hash mismatch at {c:?}"
+                        )));
+                    }
+                    Err(DecodeError::Io(e)) => {
+                        return Err(TransferError::IntegrityMismatch(format!(
+                            "Bao stream truncated/IO: {e}"
+                        )));
+                    }
+                    Err(DecodeError::ParentNotFound(n)) => {
+                        return Err(TransferError::IntegrityMismatch(format!(
+                            "Bao stream missing parent {n:?}"
+                        )));
+                    }
+                    Err(DecodeError::LeafNotFound(c)) => {
+                        return Err(TransferError::IntegrityMismatch(format!(
+                            "Bao stream missing leaf {c:?}"
+                        )));
+                    }
                 }
                 dec = next_dec;
             }
@@ -233,8 +279,13 @@ pub(crate) async fn decode_file_bao_from_slab<'a, S: TransferDataSource>(
     if !write_slab.is_empty() {
         let taken = std::mem::take(write_slab);
         *write_slab = flush_slab_blocking(
-            write_handle.clone(), taken, &io_tracker, &permits, hooks.write_delay_ms,
-        ).await?;
+            write_handle.clone(),
+            taken,
+            &io_tracker,
+            &permits,
+            hooks.write_delay_ms,
+        )
+        .await?;
     }
 
     let sync_token = io_tracker.begin();
@@ -266,16 +317,25 @@ pub(crate) async fn decode_file_bao_from_slab<'a, S: TransferDataSource>(
 }
 
 async fn flush_slab_blocking(
-    handle: Arc<Mutex<File>>, mut slab: Vec<u8>, tracker: &Arc<BlockingIoTracker>,
-    permits: &Arc<RecvWorkerPermits>, delay_ms: u64,
+    handle: Arc<Mutex<File>>,
+    mut slab: Vec<u8>,
+    tracker: &Arc<BlockingIoTracker>,
+    permits: &Arc<RecvWorkerPermits>,
+    delay_ms: u64,
 ) -> Result<Vec<u8>, TransferError> {
     let token = tracker.begin();
     let permits = permits.clone();
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, TransferError> {
         let (_token, _permits) = (token, permits);
-        if delay_ms > 0 { std::thread::sleep(Duration::from_millis(delay_ms)); }
-        let mut guard = handle.lock().map_err(|_| TransferError::Io("staged file mutex poisoned".into()))?;
-        guard.write_all(&slab).map_err(|e| TransferError::Io(format!("write staged payload failed: {e}")))?;
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+        let mut guard = handle
+            .lock()
+            .map_err(|_| TransferError::Io("staged file mutex poisoned".into()))?;
+        guard
+            .write_all(&slab)
+            .map_err(|e| TransferError::Io(format!("write staged payload failed: {e}")))?;
         slab.clear();
         Ok(slab)
     })
@@ -286,12 +346,26 @@ async fn flush_slab_blocking(
 fn map_encode_res(res: Result<(), EncodeError>, cancel: &AtomicBool) -> Result<(), TransferError> {
     match res {
         Ok(()) => Ok(()),
-        Err(EncodeError::Io(e)) if e.kind() == io::ErrorKind::ConnectionAborted || cancel.load(Ordering::Relaxed) => Err(TransferError::Cancelled),
-        Err(EncodeError::ParentHashMismatch(n)) => Err(TransferError::SourceMutated(format!("source parent hash mismatch at {n:?}"))),
-        Err(EncodeError::LeafHashMismatch(c)) => Err(TransferError::SourceMutated(format!("source content mutated in place at {c:?}"))),
-        Err(EncodeError::SizeMismatch) => Err(TransferError::SourceMutated("source size changed during streaming".into())),
+        Err(EncodeError::Io(e))
+            if e.kind() == io::ErrorKind::ConnectionAborted || cancel.load(Ordering::Relaxed) =>
+        {
+            Err(TransferError::Cancelled)
+        }
+        Err(EncodeError::ParentHashMismatch(n)) => Err(TransferError::SourceMutated(format!(
+            "source parent hash mismatch at {n:?}"
+        ))),
+        Err(EncodeError::LeafHashMismatch(c)) => Err(TransferError::SourceMutated(format!(
+            "source content mutated in place at {c:?}"
+        ))),
+        Err(EncodeError::SizeMismatch) => Err(TransferError::SourceMutated(
+            "source size changed during streaming".into(),
+        )),
         Err(EncodeError::Io(e)) => Err(TransferError::Io(format!("verified send I/O error: {e}"))),
-        Err(EncodeError::ParentWrite(n)) => Err(TransferError::Io(format!("send parent write failure at {n:?}"))),
-        Err(EncodeError::LeafWrite(c)) => Err(TransferError::Io(format!("send leaf write failure at {c:?}"))),
+        Err(EncodeError::ParentWrite(n)) => Err(TransferError::Io(format!(
+            "send parent write failure at {n:?}"
+        ))),
+        Err(EncodeError::LeafWrite(c)) => Err(TransferError::Io(format!(
+            "send leaf write failure at {c:?}"
+        ))),
     }
 }

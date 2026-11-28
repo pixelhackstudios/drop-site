@@ -11,8 +11,7 @@ use crate::{
 pub use crate::folder_manifest_accounting::FIXED_DECODE_SCRATCH_BYTES;
 pub use crate::folder_manifest_decode::StreamingManifestDecoder;
 pub use crate::folder_manifest_encode::{
-    BudgetedManifestChunk, CanonicalManifestEncoder, ENCODER_SCRATCH_BYTES,
-    compute_manifest_digest,
+    BudgetedManifestChunk, CanonicalManifestEncoder, ENCODER_SCRATCH_BYTES, compute_manifest_digest,
 };
 
 /// Pinned, versioned Unicode canonical caseless matching policy (`PROTOCOL.md` §6.2).

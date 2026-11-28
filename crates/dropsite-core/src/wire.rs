@@ -17,9 +17,9 @@ use crate::config::FOLDER_TRANSFER_SUPPORTED;
 pub use crate::wire_io::{
     connect_ticket_with_timeout, open_bi_with_timeout, read_canonical_cbor_frame,
     read_canonical_cbor_frame_with_timeout, read_cbor_frame, read_cbor_frame_with_timeout,
-    read_framed_prefix_and_canonical_with_timeout, read_stream_kind,
-    read_stream_kind_with_timeout, write_cbor_frame, write_cbor_frame_with_timeout,
-    write_stream_kind, write_stream_kind_with_timeout,
+    read_framed_prefix_and_canonical_with_timeout, read_stream_kind, read_stream_kind_with_timeout,
+    write_cbor_frame, write_cbor_frame_with_timeout, write_stream_kind,
+    write_stream_kind_with_timeout,
 };
 
 /// Local handshake advertisement policy controlling v1/v2 version & capability negotiation.
@@ -84,14 +84,8 @@ pub async fn run_identity_handshake(
     local_id: &LocalIdentity,
     role: HandshakeRole,
 ) -> Result<VerifiedPeerSession, CoreError> {
-    run_identity_handshake_with_policy(
-        conn,
-        local_tp,
-        local_id,
-        role,
-        HandshakePolicy::v2(false),
-    )
-    .await
+    run_identity_handshake_with_policy(conn, local_tp, local_id, role, HandshakePolicy::v2(false))
+        .await
 }
 
 pub async fn run_identity_handshake_with_timeout(
@@ -252,7 +246,8 @@ pub async fn run_identity_handshake_with_policy(
     };
     verify_identity_proof(&peer_hello, &peer_proof, role.opposite(), &h_id_base)?;
 
-    let (h_session, local_ext_caps, remote_ext_caps) = if negotiated_version >= PROTOCOL_VERSION_V2 {
+    let (h_session, local_ext_caps, remote_ext_caps) = if negotiated_version >= PROTOCOL_VERSION_V2
+    {
         let mut my_caps = Vec::new();
         if policy.advertise_folder_transfer && FOLDER_TRANSFER_SUPPORTED {
             my_caps.push(EXT_CAP_FOLDER_TRANSFER_V1.to_owned());
@@ -277,7 +272,11 @@ pub async fn run_identity_handshake_with_policy(
         let hs = v2_session_transcript_hash(&h_id_base, init_ext, resp_ext)?;
         (hs, my_ext, peer_ext)
     } else {
-        (h_id_base, ExtCapabilitiesV2::default(), ExtCapabilitiesV2::default())
+        (
+            h_id_base,
+            ExtCapabilitiesV2::default(),
+            ExtCapabilitiesV2::default(),
+        )
     };
     let _ = send.finish();
 

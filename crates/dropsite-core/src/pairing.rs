@@ -53,16 +53,32 @@ where
         let mut r_i = [0u8; 32];
         OsRng.fill_bytes(&mut r_i);
         let commit_i = pair_commit_hash(h_id, &pair_session_id, &r_i)?;
-        write_cbor_frame(send, &PairCommit { pair_session_id, commit_i }, MAX_HANDSHAKE_FRAME_BYTES)
-            .await?;
+        write_cbor_frame(
+            send,
+            &PairCommit {
+                pair_session_id,
+                commit_i,
+            },
+            MAX_HANDSHAKE_FRAME_BYTES,
+        )
+        .await?;
 
         let challenge: PairChallenge = read_cbor_frame(recv, MAX_HANDSHAKE_FRAME_BYTES).await?;
         if challenge.pair_session_id != pair_session_id {
-            return Err(ProtocolError::Violation("PairChallenge session ID mismatch".into()).into());
+            return Err(
+                ProtocolError::Violation("PairChallenge session ID mismatch".into()).into(),
+            );
         }
 
-        write_cbor_frame(send, &PairReveal { pair_session_id, r_i }, MAX_HANDSHAKE_FRAME_BYTES)
-            .await?;
+        write_cbor_frame(
+            send,
+            &PairReveal {
+                pair_session_id,
+                r_i,
+            },
+            MAX_HANDSHAKE_FRAME_BYTES,
+        )
+        .await?;
 
         complete_decision_exchange(
             conn,
@@ -125,7 +141,9 @@ where
 
             let reveal: PairReveal = read_cbor_frame(recv, MAX_HANDSHAKE_FRAME_BYTES).await?;
             if reveal.pair_session_id != commit.pair_session_id {
-                return Err(ProtocolError::Violation("PairReveal session ID mismatch".into()).into());
+                return Err(
+                    ProtocolError::Violation("PairReveal session ID mismatch".into()).into(),
+                );
             }
             verify_pair_commit(h_id, &commit.pair_session_id, &reveal.r_i, &commit.commit_i)?;
 
@@ -190,7 +208,9 @@ where
     )
     .await
     {
-        return Ok(PairingOutcome::CommitUncertain(format!("send accept failed: {e}")));
+        return Ok(PairingOutcome::CommitUncertain(format!(
+            "send accept failed: {e}"
+        )));
     }
     let _ = send.finish();
 
@@ -201,7 +221,8 @@ where
             // PairDecision::Accept before returning (prevents an immediate caller shutdown such
             // as CLI `pair` exit from dropping the packet in flight, while never failing if the
             // peer already read our Accept and closed the connection before flushing a final ACK).
-            let _ = tokio::time::timeout(Duration::from_millis(500), send.wait_acknowledged()).await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), send.wait_acknowledged()).await;
             Ok(PairingOutcome::MutuallyAccepted)
         }
         Ok(PairDecision::Reject) => Ok(PairingOutcome::RemoteRejected),

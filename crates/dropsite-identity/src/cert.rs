@@ -181,11 +181,9 @@ pub fn verify_certificate(cert: &DeviceCertificate) -> Result<VerifyingKey, Iden
         .map_err(|e| IdentityError::InvalidKey(e.to_string()))?;
     let device_vk = VerifyingKey::from_bytes(&cert.device_id.key)
         .map_err(|e| IdentityError::InvalidKey(e.to_string()))?;
-    let sig_arr: [u8; 64] = cert
-        .user_sig
-        .as_slice()
-        .try_into()
-        .map_err(|_| IdentityError::InvalidSignature("expected 64-byte Ed25519 signature".into()))?;
+    let sig_arr: [u8; 64] = cert.user_sig.as_slice().try_into().map_err(|_| {
+        IdentityError::InvalidSignature("expected 64-byte Ed25519 signature".into())
+    })?;
     let sig = Signature::from_bytes(&sig_arr);
     let payload = cert_signing_bytes(
         cert.cert_version,

@@ -40,7 +40,10 @@ impl IrohConnection {
             .open_bi()
             .await
             .map_err(|e| TransportError::Stream(e.to_string()))?;
-        Ok((IrohSendStream { inner: send }, IrohRecvStream { inner: recv }))
+        Ok((
+            IrohSendStream { inner: send },
+            IrohRecvStream { inner: recv },
+        ))
     }
 
     pub async fn accept_bi(&self) -> Result<(IrohSendStream, IrohRecvStream), TransportError> {
@@ -49,7 +52,10 @@ impl IrohConnection {
             .accept_bi()
             .await
             .map_err(|e| TransportError::Stream(e.to_string()))?;
-        Ok((IrohSendStream { inner: send }, IrohRecvStream { inner: recv }))
+        Ok((
+            IrohSendStream { inner: send },
+            IrohRecvStream { inner: recv },
+        ))
     }
 
     pub async fn open_uni(&self) -> Result<IrohSendStream, TransportError> {
