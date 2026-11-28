@@ -404,36 +404,3 @@ pub fn recover_all_finalizing_with_budgets(
     }
     Ok(report)
 }
-
-/// Inspect a staging directory read-only to establish whether it is provably pre-commit
-/// (missing entirely, missing `finalize.cbor`, or already durably journaled as
-/// `FinalizationPhase::AbortingPreCommit`). Returns `false` whenever the commit boundary is
-/// unknown or potentially crossed (`P1-03`).
-pub fn is_staging_entry_confirmed_pre_commit(
-    root: &ConfinedReceiveRoot,
-    staging_key: &str,
-) -> bool {
-    let transfer_dir = match open_child_dir_nofollow_classified(
-        root.staging_dir(),
-        staging_key,
-        Some(root.staging_identity()),
-    ) {
-        Ok(OpenChildDirOutcome::Opened(d, _)) => d,
-        Ok(OpenChildDirOutcome::NotFound) => return true,
-        _ => return false,
-    };
-    match transfer_dir.symlink_metadata(FINALIZE_RECORD_NAME) {
-        Err(e) if e.kind() == ErrorKind::NotFound => return true,
-        Ok(_) => {}
-        Err(_) => return false,
-    }
-    match load_stored_record_bounded(&transfer_dir) {
-        Ok(StoredFinalizationRecord::SingleFile(rec)) => {
-            matches!(rec.phase, FinalizationPhase::AbortingPreCommit)
-        }
-        Ok(StoredFinalizationRecord::Folder(rec)) => {
-            matches!(rec.phase, FinalizationPhase::AbortingPreCommit)
-        }
-        Err(_) => false,
-    }
-}

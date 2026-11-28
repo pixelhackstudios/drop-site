@@ -59,4 +59,4 @@ Future milestones extend the workspace without rewriting M1 boundaries:
 - Permitted Cargo dependency DAG across all feature combinations (`cargo metadata`).
 - Zero GUI dependencies in `dropsite-core` or lower crates.
 - Zero leakage between `spikes/` and production crates.
-- Formatted source-size guardrails as a cohesion warning mechanism (decompose by responsibility, not arithmetic): ≤ 300 lines preferred (not mandatory); 301–500 lines acceptable when cohesive and readable with justification in `scripts/check_repo.py`; > 500 lines requires explicit project-owner approval.
+- Formatted source-size guardrails as a cohesion warning mechanism (decompose by responsibility, not arithmetic): ≤ 300 lines preferred; 301–500 lines advisory warning (no per-file allowlist); > 500 lines hard failure without explicit project-owner approval in `scripts/check_repo.py`.

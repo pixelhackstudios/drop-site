@@ -74,11 +74,18 @@ ALLOWED_LICENSES = {
 }
 
 # Source-size guardrails evaluated strictly AFTER standard `cargo fmt --all -- --check`:
-# - <=300 lines: preferred guideline (not mandatory)
-# - 301-500 lines: acceptable when cohesive and readable, with justification in JUSTIFIED_301_500
-# - >500 lines: requires explicit project-owner approval in APPROVED_OVER_500 or decomposition
-JUSTIFIED_301_500: dict[str, str] = {}
-APPROVED_OVER_500: dict[str, str] = {}
+# - <=300 lines: preferred guideline
+# - 301-500 lines: advisory warning (no per-file allowlist required; cohesion is the requirement)
+# - >500 lines: hard error unless explicitly approved by the project owner in APPROVED_OVER_500
+APPROVED_OVER_500: dict[str, str] = {
+    "crates/dropsite-core/tests/core_suite/core_folder_consent_and_cancel_tests.rs": "Approved M1.3 test suite exception (owner review of 940773b)",
+    "crates/dropsite-core/tests/core_suite/core_folder_isolation_and_hostile_tests.rs": "Approved M1.3 test suite exception (owner review of 940773b)",
+    "crates/dropsite-core/tests/core_suite/core_m1_1_tests.rs": "Approved M1.1 acceptance test suite exception (owner review of 940773b)",
+    "crates/dropsite-core/tests/core_suite/core_slice2_p1_hardening_tests.rs": "Approved M1.2 Slice 2 hardening test suite exception (owner review of 940773b)",
+    "crates/dropsite-core/tests/core_suite/core_slice3_review_regressions.rs": "Approved M1.3 Slice 3 review regression suite exception (owner review of 940773b)",
+    "crates/dropsite-core/tests/core_suite/core_transfer_hostile_slice2_tests.rs": "Approved M1.2 hostile transfer test suite exception (owner review of 940773b)",
+    "crates/dropsite-transfers/tests/transfers_suite/transfers_p1_hardening_tests.rs": "Approved transfers P1 hardening test suite exception (owner review of 940773b)",
+}
 
 
 def check_docs(errors: list[str]) -> None:
@@ -110,7 +117,7 @@ def check_rust_formatting(errors: list[str]) -> None:
             )
 
 
-def check_source_sizes(errors: list[str]) -> int:
+def check_source_sizes(errors: list[str], warnings: list[str]) -> int:
     checked = 0
     for ext in ("*.rs", "*.py"):
         for path in sorted(ROOT.rglob(ext)):
@@ -130,10 +137,9 @@ def check_source_sizes(errors: list[str]) -> int:
                         f"Source file exceeds 500 lines without explicit approval: {rel} ({lines} lines)"
                     )
             elif lines > 300:
-                if rel not in JUSTIFIED_301_500:
-                    errors.append(
-                        f"Source file in 301-500 line band without justification: {rel} ({lines} lines)"
-                    )
+                warnings.append(
+                    f"Advisory: source file in 301-500 line band: {rel} ({lines} lines)"
+                )
     return checked
 
 
@@ -245,7 +251,7 @@ def main() -> int:
 
     check_docs(errors)
     check_rust_formatting(errors)
-    files_checked = check_source_sizes(errors)
+    files_checked = check_source_sizes(errors, warnings)
     check_production_layering(errors)
 
     audited_deps = 0

@@ -6,7 +6,7 @@ use cap_std::fs::Dir;
 use crate::confinement::ConfinedReceiveRoot;
 use crate::durability::{FinalizationPhase, FolderFinalizationRecord, persist_record_durable};
 use crate::folder_confinement::STAGED_FOLDER_TREE_NAME;
-use crate::folder_durability::sync_folder_post_rename;
+use crate::folder_durability::{persist_completed_folder_record, sync_folder_post_rename};
 use crate::folder_recovery_manifest::{
     load_and_verify_recovery_manifest, validate_folder_journal_basic,
 };
@@ -139,7 +139,6 @@ pub(crate) fn recover_folder_record(
             let post_dur = sync_folder_post_rename(root, &transfer_dir, budgets)?;
             let final_dur = combine_durability(record.pre_rename_durability, post_dur);
             let mut updated = record.clone();
-            updated.final_durability = Some(final_dur);
             let outcome = match quality {
                 IdentityMatchQuality::Strong => {
                     updated.phase = FinalizationPhase::Completed {
@@ -161,10 +160,13 @@ pub(crate) fn recover_folder_record(
                     }
                 }
             };
-            {
-                let _rec_permit = budgets.try_acquire_open_file()?;
-                let _ = persist_record_durable(&transfer_dir, &updated)?;
-            }
+            let _ = persist_completed_folder_record(
+                &transfer_dir,
+                &mut updated,
+                final_dur,
+                budgets,
+                None,
+            )?;
             if hooks.simulate_crash_after_phase_persist {
                 return Err(TransferError::Io(
                     "simulated second crash after persisting recovery phase".into(),

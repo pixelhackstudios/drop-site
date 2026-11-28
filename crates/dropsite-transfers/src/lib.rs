@@ -95,8 +95,7 @@ pub use path_guard::{
 pub use platform::{DurabilityLevel, RenameOutcome, StagedFileEvidence, file_evidence_from_handle};
 pub use recovery::{
     IdentityMatchQuality, RecoveryFaultHooks, RecoveryOutcome, RecoveryReport,
-    is_staging_entry_confirmed_pre_commit, recover_all_finalizing,
-    recover_all_finalizing_with_budgets, recover_post_finalization_crash,
+    recover_all_finalizing, recover_all_finalizing_with_budgets, recover_post_finalization_crash,
     recover_post_finalization_crash_with_budgets,
     recover_post_finalization_crash_with_budgets_and_hooks,
     recover_post_finalization_crash_with_hooks, verify_recovery_evidence,
@@ -131,6 +130,8 @@ pub enum TransferError {
     IntegrityMismatch(String),
     #[error("transfer cancelled")]
     Cancelled,
+    #[error("pre-commit finalization failure: {0}")]
+    PreCommitFailure(String),
     #[error("post-commit finalization failure: {0}")]
     PostCommitFailure(String),
     #[error("filesystem error: {0}")]

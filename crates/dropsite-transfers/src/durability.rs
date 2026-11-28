@@ -18,7 +18,7 @@ use crate::platform::{
 use crate::staging_lock::CleanupFaultHooks;
 
 pub(crate) const FINALIZE_RECORD_NAME: &str = "finalize.cbor";
-const FINALIZE_TMP_NAME: &str = "finalize.tmp";
+pub(crate) const FINALIZE_TMP_NAME: &str = "finalize.tmp";
 pub(crate) const STREAM_HASH_BUF_BYTES: usize = 64 * 1024;
 /// Hard upper bound for `finalize.cbor` journal decoding (`P1-11`).
 pub const MAX_FINALIZE_RECORD_BYTES: usize = 8 * 1024;
@@ -95,6 +95,8 @@ pub struct FinalizeFaultHooks {
     pub pre_commit_cleanup_hooks: CleanupFaultHooks,
     #[doc(hidden)]
     pub force_durability_override: Option<DurabilityLevel>,
+    #[doc(hidden)]
+    pub simulate_journal_sync_durability: Option<DurabilityLevel>,
 }
 
 /// Incrementally hash an open file from offset 0 using a caller-owned scratch buffer.
@@ -201,7 +203,8 @@ pub fn finalize_transfer_durable_with_hooks(
                 transfer_dir,
                 lock_file,
                 hooks.pre_commit_cleanup_hooks,
-            )?;
+            )
+            .map_err(|e| TransferError::PreCommitFailure(e.to_string()))?;
             drop(_lock_permit);
             return Ok(FinalizeOutcome::CancelledBeforeCommit);
         }

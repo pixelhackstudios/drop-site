@@ -152,7 +152,7 @@ fn test_p1_17_pre_commit_cancel_and_post_commit_surface_staging_cleanup_failures
         &AtomicBool::new(true),
     );
     assert!(
-        matches!(&res, Err(TransferError::Io(m)) if m.contains("remove staging dir")),
+        matches!(&res, Err(TransferError::PreCommitFailure(m)) if m.contains("remove staging dir")),
         "pre-commit cancel must propagate cleanup failure instead of reporting clean cancel, got {res:?}"
     );
     assert_eq!(budgets.snapshot().active_open_files, 0);

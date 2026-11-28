@@ -145,6 +145,11 @@ impl CoreHandle {
         let _ = self.send(0, CoreCommand::Shutdown).await;
         self.shared.endpoint.close().await;
     }
+
+    #[cfg(test)]
+    pub(crate) fn shared_for_test(&self) -> Arc<RuntimeShared> {
+        self.shared.clone()
+    }
 }
 
 pub async fn start_core(

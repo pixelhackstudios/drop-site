@@ -8,8 +8,8 @@ use dropsite_protocol::{
 };
 use dropsite_transfers::{
     BudgetedFolderManifest, ConfinedReceiveRoot, FinalizeOutcome, FolderReceiveResult,
-    RecoveryOutcome, StagedFolderTransfer, finalize_folder_durable_with_hooks,
-    is_staging_entry_confirmed_pre_commit, recover_post_finalization_crash_with_budgets,
+    RecoveryOutcome, StagedFolderTransfer, TransferError, finalize_folder_durable_with_hooks,
+    recover_post_finalization_crash_with_budgets,
 };
 use tokio::sync::watch;
 
@@ -41,19 +41,23 @@ pub(crate) async fn recover_after_finalize_failure_async(
 ) -> FinalizeFailureRecovery {
     let key_c = staging_key.clone();
     let budgets = shared.budgets.clone();
-    let rr_c = recv_root.clone();
     let rec_res = tokio::task::spawn_blocking(move || {
-        let out = recover_post_finalization_crash_with_budgets(&rr_c, &key_c, &budgets);
-        let pre_commit_proven =
-            out.is_err() && is_staging_entry_confirmed_pre_commit(&rr_c, &key_c);
-        (out, pre_commit_proven)
+        recover_post_finalization_crash_with_budgets(&recv_root, &key_c, &budgets)
     })
     .await;
     match rec_res {
-        Ok((Ok(RecoveryOutcome::CleanedAbandonedStaging | RecoveryOutcome::NoRecord), _)) => {
+        // Only positive journaled abandonment confirms pre-commit; a missing record (`NoRecord`)
+        // cannot rule out concurrent post-commit cleanup and must preserve uncertainty.
+        Ok(Ok(RecoveryOutcome::CleanedAbandonedStaging)) => {
             FinalizeFailureRecovery::ConfirmedPreCommit
         }
-        Ok((Ok(RecoveryOutcome::RecoveredCompleted { final_name }), _)) => {
+        Ok(Ok(RecoveryOutcome::NoRecord)) => FinalizeFailureRecovery::PreserveAsUncertain {
+            final_name: desired_name,
+            reason: format!(
+                "{err_desc}; staging record absent during post-failure recovery (commit boundary unknown)"
+            ),
+        },
+        Ok(Ok(RecoveryOutcome::RecoveredCompleted { final_name })) => {
             FinalizeFailureRecovery::PreserveAsUncertain {
                 final_name,
                 reason: format!(
@@ -61,17 +65,14 @@ pub(crate) async fn recover_after_finalize_failure_async(
                 ),
             }
         }
-        Ok((
-            Ok(
-                RecoveryOutcome::RecoveredIdentityUncertain { final_name, reason }
-                | RecoveryOutcome::RecoveredContentUncertain { final_name, reason },
-            ),
-            _,
+        Ok(Ok(
+            RecoveryOutcome::RecoveredIdentityUncertain { final_name, reason }
+            | RecoveryOutcome::RecoveredContentUncertain { final_name, reason },
         )) => FinalizeFailureRecovery::PreserveAsUncertain {
             final_name,
             reason: format!("{err_desc}; {reason}"),
         },
-        Ok((Ok(RecoveryOutcome::SkippedLiveTransfer), _)) => {
+        Ok(Ok(RecoveryOutcome::SkippedLiveTransfer)) => {
             record_staging_cleanup_error(
                 shared,
                 &staging_key,
@@ -85,11 +86,7 @@ pub(crate) async fn recover_after_finalize_failure_async(
                 ),
             }
         }
-        Ok((Err(e), true)) => {
-            record_staging_cleanup_error(shared, &staging_key, e.to_string()).await;
-            FinalizeFailureRecovery::ConfirmedPreCommit
-        }
-        Ok((Err(e), false)) => {
+        Ok(Err(e)) => {
             record_staging_cleanup_error(
                 shared,
                 &staging_key,
@@ -294,6 +291,13 @@ pub(crate) async fn run_folder_receiver_finalize(
                 reason: format!("{reason:?}"),
             }
         }
+        Ok(Err(TransferError::PreCommitFailure(detail))) => {
+            record_staging_cleanup_error(shared, &staging_key, detail.clone()).await;
+            send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+            TransferState::Failed {
+                reason: format!("folder finalization failed: {detail}"),
+            }
+        }
         Ok(Err(e)) => {
             let err_desc = format!("folder finalization failed: {e}");
             match recover_after_finalize_failure_async(
@@ -348,5 +352,51 @@ pub(crate) async fn run_folder_receiver_finalize(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::CoreConfig;
+    use crate::engine::start_core_with_config;
+    use dropsite_identity::{FileTrustStore, LocalIdentity};
+    use dropsite_transport::{InterfacePolicy, LanTransportConfig};
+
+    #[tokio::test]
+    async fn missing_staging_record_preserves_conservative_uncertainty() {
+        let recv_dir = tempfile::tempdir().unwrap();
+        let id = LocalIdentity::generate("fin-norecord").unwrap();
+        let core = start_core_with_config(
+            id,
+            Arc::new(FileTrustStore::ephemeral()),
+            CoreConfig {
+                transport: LanTransportConfig {
+                    enable_mdns: false,
+                    interface_policy: InterfacePolicy::LoopbackOnly,
+                    ..Default::default()
+                },
+                receive_dir: Some(recv_dir.path().to_path_buf()),
+                ..CoreConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let root = Arc::new(ConfinedReceiveRoot::open(recv_dir.path()).unwrap());
+        let shared = core.shared_for_test();
+        let outcome = recover_after_finalize_failure_async(
+            &shared,
+            root,
+            "0123456789abcdef0123456789abcdef".into(),
+            "missing_folder".into(),
+            "simulated worker panic".into(),
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            FinalizeFailureRecovery::PreserveAsUncertain { ref final_name, ref reason }
+                if final_name == "missing_folder" && reason.contains("commit boundary unknown")
+        ));
+        core.shutdown().await;
     }
 }

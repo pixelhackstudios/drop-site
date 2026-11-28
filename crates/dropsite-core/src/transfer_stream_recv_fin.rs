@@ -8,7 +8,7 @@ use dropsite_protocol::{
     TransferMessage,
 };
 use dropsite_transfers::{
-    ConfinedReceiveRoot, FinalizeOutcome, StagedCleanupHandle, StagedTransfer,
+    ConfinedReceiveRoot, FinalizeOutcome, StagedCleanupHandle, StagedTransfer, TransferError,
     finalize_transfer_durable_with_hooks,
 };
 use dropsite_transport::IrohSendStream;
@@ -168,6 +168,14 @@ pub(crate) async fn run_receiver_finalize(
             send_transfer_cancel(send, tid, reason, setup_timeout).await;
             TransferState::Cancelled {
                 reason: format!("{reason:?}"),
+            }
+        }
+        Ok(Err(TransferError::PreCommitFailure(detail))) => {
+            record_staging_cleanup_error(shared, &staging_key, detail.clone()).await;
+            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout)
+                .await;
+            TransferState::Failed {
+                reason: format!("finalization failed: {detail}"),
             }
         }
         Ok(Err(e)) => {
