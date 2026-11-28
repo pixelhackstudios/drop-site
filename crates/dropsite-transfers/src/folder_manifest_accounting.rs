@@ -7,11 +7,11 @@ use crate::{MAX_REL_PATH_BYTES, ManifestMemoryPermit, TransferError, ValidatedRe
 
 pub(crate) const MANIFEST_PERMIT_TRANCHE_BYTES: usize = 64 * 1024;
 
-/// Fixed upfront scratch reservation covering `partial_rec` (4608 B), per-record CBOR `Value`
-/// decode + round-trip canonicalization (~8x record limit), and per-path ICU4X D145 normalization
-/// scratch (~8x `MAX_REL_PATH_BYTES`).
-pub(crate) const FIXED_DECODE_SCRATCH_BYTES: usize =
-    MAX_MANIFEST_RECORD_BYTES + (MAX_MANIFEST_RECORD_BYTES * 8) + (MAX_REL_PATH_BYTES * 8);
+/// Fixed upfront decoder scratch reservation covering `partial_rec` (4,608 B), per-record CBOR
+/// `Value` + canonicalization scratch, and worst-case Unicode D145 3x path expansion scratch.
+/// Adequacy verified against adversarial inputs via `#[global_allocator]` instrumentation.
+pub const FIXED_DECODE_SCRATCH_BYTES: usize =
+    MAX_MANIFEST_RECORD_BYTES + (MAX_MANIFEST_RECORD_BYTES * 8) + (MAX_REL_PATH_BYTES * 10);
 
 pub(crate) fn validate_rec_len(rec_len: usize) -> Result<(), TransferError> {
     if rec_len == 0 || rec_len > MAX_MANIFEST_RECORD_BYTES {
@@ -38,18 +38,39 @@ pub(crate) fn plan_vec_growth(len: usize, cap: usize, declared_max: usize) -> us
     next.saturating_sub(cap)
 }
 
-/// Conservative pre-insert heap delta for `HashSet<String>` (hashbrown power-of-two bucket table
-/// at 7/8 load factor: `(size_of::<String>() + 1)` bytes/bucket + 16 SIMD control bytes).
-pub(crate) fn hashset_insert_delta(set: &HashSet<String>, key_cap: usize) -> usize {
-    let table_delta = if set.len() >= set.capacity() {
-        let old_buckets = hashset_buckets(set.capacity());
-        let next_buckets = if old_buckets == 0 { 8 } else { old_buckets * 2 };
-        let ctrl_overhead = if old_buckets == 0 { 16 } else { 0 };
-        (next_buckets - old_buckets) * (size_of::<String>() + 1) + ctrl_overhead
-    } else {
+/// Transient old-buffer overlap bytes held simultaneously with the newly allocated buffer during a
+/// non-in-place `Vec::reserve_exact` reallocation (`P1-01`).
+pub(crate) fn vec_realloc_overlap_bytes<T>(old_cap: usize, growth: usize) -> usize {
+    if growth == 0 || old_cap == 0 {
         0
+    } else {
+        old_cap.saturating_mul(size_of::<T>())
+    }
+}
+
+/// Pre-insert heap budget for `HashSet<String>` (hashbrown power-of-two bucket table at 7/8 load
+/// factor: `(size_of::<String>() + 1)` bytes/bucket + 16 SIMD control bytes).
+///
+/// Returns `(permanent_delta, transient_rehash_overlap)` where `transient_rehash_overlap` accounts
+/// for the old bucket table remaining allocated while the new table is allocated and populated
+/// (`P1-01`).
+pub(crate) fn hashset_insert_budget(set: &HashSet<String>, key_cap: usize) -> (usize, usize) {
+    if set.len() < set.capacity() {
+        return (key_cap, 0);
+    }
+    let old_buckets = hashset_buckets(set.capacity());
+    let next_buckets = if old_buckets == 0 { 8 } else { old_buckets * 2 };
+    let stride = size_of::<String>() + 1;
+    let old_table_bytes = if old_buckets == 0 {
+        0
+    } else {
+        old_buckets.saturating_mul(stride).saturating_add(16)
     };
-    key_cap.saturating_add(table_delta)
+    let new_table_bytes = next_buckets.saturating_mul(stride).saturating_add(16);
+    let permanent_delta = new_table_bytes
+        .saturating_sub(old_table_bytes)
+        .saturating_add(key_cap);
+    (permanent_delta, old_table_bytes)
 }
 
 fn hashset_buckets(cap: usize) -> usize {

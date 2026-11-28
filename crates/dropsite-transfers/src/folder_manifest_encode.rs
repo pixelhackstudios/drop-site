@@ -9,15 +9,40 @@ use crate::{
     ValidatedFileName, ValidatedRelPath,
 };
 
-/// Compute exact `(manifest_bytes, manifest_hash)` in O(1) RAM using a single reusable record
-/// buffer, without materializing the full canonical manifest in memory (`P1-04`).
+/// Budgeted scratch reservation for `CanonicalManifestEncoder` and `compute_manifest_digest`:
+/// covers `pending` record buffer (`4,612` B) plus per-record CBOR `Value` and serialization
+/// scratch (`8x MAX_MANIFEST_RECORD_BYTES`). Verified via `#[global_allocator]` instrumentation.
+pub const ENCODER_SCRATCH_BYTES: usize =
+    (MAX_MANIFEST_RECORD_BYTES + 4) + (MAX_MANIFEST_RECORD_BYTES * 8);
+
+/// Ownership-safe outgoing manifest chunk pairing encoded wire bytes with the `ManifestMemoryPermit`
+/// accounting for its heap allocation until the transport finishes writing and drops it (`P1-04`).
+#[derive(Debug)]
+pub struct BudgetedManifestChunk {
+    seq: u64,
+    data: Vec<u8>,
+    is_last: bool,
+    _permit: ManifestMemoryPermit,
+}
+
+impl BudgetedManifestChunk {
+    pub fn seq(&self) -> u64 { self.seq }
+    pub fn data(&self) -> &[u8] { &self.data }
+    pub fn is_last(&self) -> bool { self.is_last }
+    pub fn accounted_bytes(&self) -> usize { self._permit.bytes() }
+}
+
+/// Compute exact `(manifest_bytes, manifest_hash)` in O(1) RAM under the global manifest memory
+/// budget, without materializing the full canonical manifest in memory (`P1-04`).
 pub fn compute_manifest_digest(
     root_name: &ValidatedFileName,
     dirs: &[ValidatedRelPath],
     files: &[ManifestFileEntry],
-    cfg: &TransferBudgetConfig,
+    budgets: &ResourceBudgetManager,
 ) -> Result<(u64, [u8; 32]), TransferError> {
+    let cfg = budgets.config();
     let total_bytes = validate_manifest_inputs(dirs, files, cfg)?;
+    let _scratch_permit = budgets.try_reserve_manifest_memory(ENCODER_SCRATCH_BYTES)?;
     let mut hasher = blake3::Hasher::new_derive_key("dropsite-v1-folder-manifest");
     let mut total_manifest_bytes = 0u64;
 
@@ -48,17 +73,16 @@ pub fn compute_manifest_digest(
     };
     feed_record(&encode_cde_bounded(&header, MAX_MANIFEST_RECORD_BYTES)?)?;
     for d in dirs {
-        let rec = ManifestDirRecord {
-            path: d.as_str().to_owned(),
-        };
-        feed_record(&encode_cde_bounded(&rec, MAX_MANIFEST_RECORD_BYTES)?)?;
+        feed_record(&encode_cde_bounded(
+            &ManifestDirRecord { path: d.as_str().to_owned() },
+            MAX_MANIFEST_RECORD_BYTES,
+        )?)?;
     }
     for f in files {
-        let rec = ManifestFileRecord {
-            path: f.path.as_str().to_owned(),
-            size: f.size,
-        };
-        feed_record(&encode_cde_bounded(&rec, MAX_MANIFEST_RECORD_BYTES)?)?;
+        feed_record(&encode_cde_bounded(
+            &ManifestFileRecord { path: f.path.as_str().to_owned(), size: f.size },
+            MAX_MANIFEST_RECORD_BYTES,
+        )?)?;
     }
     Ok((total_manifest_bytes, *hasher.finalize().as_bytes()))
 }
@@ -70,13 +94,17 @@ enum EncodePhase {
     Done,
 }
 
-/// Incremental, O(1)-RAM canonical manifest chunk encoder (`P1-04`).
-/// Emits sequential `(seq, chunk_bytes, is_last)` chunks of `1..=max_chunk_bytes` without ever
-/// materializing the complete raw manifest buffer in memory.
+/// Incremental, budget-owned canonical manifest chunk encoder (`P1-04`).
+///
+/// Holds an owned `ManifestMemoryPermit` for its pending record buffer and per-record CBOR scratch,
+/// and issues ownership-safe `BudgetedManifestChunk` values whose permits remain held until the
+/// transport consumes and drops each chunk.
 pub struct CanonicalManifestEncoder<'a> {
     root_name: &'a ValidatedFileName,
     dirs: &'a [ValidatedRelPath],
     files: &'a [ManifestFileEntry],
+    budgets: ResourceBudgetManager,
+    _scratch_permit: ManifestMemoryPermit,
     total_bytes: u64,
     max_manifest_bytes: usize,
     max_chunk_bytes: usize,
@@ -93,7 +121,7 @@ impl<'a> CanonicalManifestEncoder<'a> {
         root_name: &'a ValidatedFileName,
         dirs: &'a [ValidatedRelPath],
         files: &'a [ManifestFileEntry],
-        cfg: &TransferBudgetConfig,
+        budgets: ResourceBudgetManager,
         max_chunk_bytes: usize,
     ) -> Result<Self, TransferError> {
         if max_chunk_bytes == 0 || max_chunk_bytes > MAX_MANIFEST_CHUNK_BYTES {
@@ -101,13 +129,18 @@ impl<'a> CanonicalManifestEncoder<'a> {
                 "manifest chunk size {max_chunk_bytes} out of bounds (1..={MAX_MANIFEST_CHUNK_BYTES})"
             )));
         }
+        let cfg = budgets.config();
         let total_bytes = validate_manifest_inputs(dirs, files, cfg)?;
+        let max_manifest_bytes = cfg.max_manifest_bytes;
+        let scratch_permit = budgets.try_reserve_manifest_memory(ENCODER_SCRATCH_BYTES)?;
         Ok(Self {
             root_name,
             dirs,
             files,
+            budgets,
+            _scratch_permit: scratch_permit,
             total_bytes,
-            max_manifest_bytes: cfg.max_manifest_bytes,
+            max_manifest_bytes,
             max_chunk_bytes,
             phase: EncodePhase::Header,
             pending: Vec::with_capacity(MAX_MANIFEST_RECORD_BYTES + 4),
@@ -118,25 +151,28 @@ impl<'a> CanonicalManifestEncoder<'a> {
         })
     }
 
-    /// Emit the next sequential `(seq, chunk_bytes, is_last)` chunk, or `Ok(None)` once complete.
-    pub fn next_chunk(&mut self) -> Result<Option<(u64, Vec<u8>, bool)>, TransferError> {
+    pub fn scratch_accounted_bytes(&self) -> usize { self._scratch_permit.bytes() }
+    pub fn emitted_bytes(&self) -> u64 { self.emitted_bytes }
+    pub fn finalize_hash(&self) -> [u8; 32] { *self.hasher.finalize().as_bytes() }
+
+    /// Emit the next sequential `BudgetedManifestChunk`, or `Ok(None)` once complete.
+    pub fn next_chunk(&mut self) -> Result<Option<BudgetedManifestChunk>, TransferError> {
         if self.pending_off >= self.pending.len() && matches!(self.phase, EncodePhase::Done) {
             return Ok(None);
         }
-        let mut chunk = Vec::with_capacity(self.max_chunk_bytes.min(4096));
+        let chunk_permit = self.budgets.try_reserve_manifest_memory(self.max_chunk_bytes)?;
+        let mut chunk = Vec::with_capacity(self.max_chunk_bytes);
         while chunk.len() < self.max_chunk_bytes {
             if self.pending_off >= self.pending.len() && !self.encode_next_record()? {
                 break;
             }
-            let avail = self.pending.len() - self.pending_off;
-            let take = avail.min(self.max_chunk_bytes - chunk.len());
+            let take = (self.pending.len() - self.pending_off).min(self.max_chunk_bytes - chunk.len());
             chunk.extend_from_slice(&self.pending[self.pending_off..self.pending_off + take]);
             self.pending_off += take;
         }
         if chunk.is_empty() {
             return Ok(None);
         }
-        // Peek whether any record remains so `is_last` is exact even on chunk-size boundaries.
         if self.pending_off >= self.pending.len() && !matches!(self.phase, EncodePhase::Done) {
             let _ = self.encode_next_record()?;
         }
@@ -145,15 +181,7 @@ impl<'a> CanonicalManifestEncoder<'a> {
         self.hasher.update(&chunk);
         let seq = self.seq;
         self.seq += 1;
-        Ok(Some((seq, chunk, is_last)))
-    }
-
-    pub fn emitted_bytes(&self) -> u64 {
-        self.emitted_bytes
-    }
-
-    pub fn finalize_hash(&self) -> [u8; 32] {
-        *self.hasher.finalize().as_bytes()
+        Ok(Some(BudgetedManifestChunk { seq, data: chunk, is_last, _permit: chunk_permit }))
     }
 
     fn encode_next_record(&mut self) -> Result<bool, TransferError> {
@@ -229,30 +257,6 @@ impl<'a> CanonicalManifestEncoder<'a> {
         self.pending.extend_from_slice(&enc);
         Ok(true)
     }
-}
-
-/// Budget-accounted contiguous manifest encoder (reserves `ManifestMemoryPermit` BEFORE allocating
-/// the output buffer). Production senders stream via `CanonicalManifestEncoder` directly (`P1-04`).
-pub fn encode_canonical_manifest_budgeted(
-    root_name: &ValidatedFileName,
-    dirs: &[ValidatedRelPath],
-    files: &[ManifestFileEntry],
-    budgets: &ResourceBudgetManager,
-) -> Result<(Vec<u8>, [u8; 32], ManifestMemoryPermit), TransferError> {
-    let cfg = budgets.config();
-    let (byte_len, digest) = compute_manifest_digest(root_name, dirs, files, cfg)?;
-    let byte_len_usize = usize::try_from(byte_len)
-        .map_err(|_| TransferError::BudgetExceeded("manifest length exceeds usize".into()))?;
-    let permit = budgets.try_reserve_manifest_memory(byte_len_usize)?;
-    let mut out = Vec::with_capacity(byte_len_usize);
-    let mut enc =
-        CanonicalManifestEncoder::new(root_name, dirs, files, cfg, MAX_MANIFEST_CHUNK_BYTES)?;
-    while let Some((_seq, chunk, _is_last)) = enc.next_chunk()? {
-        out.extend_from_slice(&chunk);
-    }
-    debug_assert_eq!(out.len(), byte_len_usize);
-    debug_assert_eq!(enc.finalize_hash(), digest);
-    Ok((out, digest, permit))
 }
 
 fn validate_manifest_inputs(

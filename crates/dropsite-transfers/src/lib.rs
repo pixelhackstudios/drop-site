@@ -57,10 +57,10 @@ pub use durability::{
     stream_blake3_file,
 };
 pub use folder_manifest::{
-    BudgetedFolderManifest, CanonicalFolderManifest, CanonicalManifestEncoder, ManifestFileEntry,
+    BudgetedFolderManifest, BudgetedManifestChunk, CanonicalFolderManifest,
+    CanonicalManifestEncoder, ENCODER_SCRATCH_BYTES, FIXED_DECODE_SCRATCH_BYTES, ManifestFileEntry,
     StreamingManifestDecoder, UNICODE_CASEFOLD_POLICY_VERSION, ValidatedFolderOffer,
-    canonical_caseless_key, compute_manifest_digest, encode_canonical_manifest_budgeted,
-    normalized_collision_path,
+    canonical_caseless_key, compute_manifest_digest, normalized_collision_path,
 };
 pub use fs::{
     FileIdentity, FreeSpaceProvider, MockFreeSpaceProvider, OsFreeSpaceProvider, TransferDataSink,

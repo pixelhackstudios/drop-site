@@ -2,11 +2,10 @@ use dropsite_protocol::{
     BAO_CHUNK_GROUP_LOG, FolderOffer, MAX_MANIFEST_CHUNK_BYTES, PROTOCOL_VERSION_V2, TransferId,
 };
 use dropsite_transfers::{
-    BudgetedFolderManifest, CanonicalManifestEncoder, MAX_FILENAME_BYTES, ManifestFileEntry,
-    ResourceBudgetManager, StreamingManifestDecoder, TransferBudgetConfig,
+    BudgetedFolderManifest, CanonicalManifestEncoder, ENCODER_SCRATCH_BYTES, MAX_FILENAME_BYTES,
+    ManifestFileEntry, ResourceBudgetManager, StreamingManifestDecoder, TransferBudgetConfig,
     UNICODE_CASEFOLD_POLICY_VERSION, ValidatedFileName, ValidatedFolderOffer, ValidatedRelPath,
     canonical_caseless_key, candidate_dir_name, candidate_name, compute_manifest_digest,
-    encode_canonical_manifest_budgeted,
 };
 
 fn decode_manifest_via_chunks(
@@ -31,7 +30,11 @@ fn decode_manifest_via_chunks(
         })
         .collect::<Result<_, dropsite_transfers::TransferError>>()?;
 
-    let (manifest_bytes, hash) = compute_manifest_digest(&root_name, &v_dirs, &v_files, &cfg)?;
+    let enc_budgets = ResourceBudgetManager::new(cfg.clone());
+    let (manifest_bytes, hash) =
+        compute_manifest_digest(&root_name, &v_dirs, &v_files, &enc_budgets)?;
+    assert_eq!(enc_budgets.snapshot().reserved_manifest_memory_bytes, 0);
+
     let total_bytes: u64 = files.iter().map(|(_, s)| *s).sum();
     let offer = FolderOffer {
         version: PROTOCOL_VERSION_V2,
@@ -46,25 +49,43 @@ fn decode_manifest_via_chunks(
     };
     let h_session = [0x22; 32];
     let validated = ValidatedFolderOffer::validate(&h_session, &offer, &cfg)?;
-    let budgets = ResourceBudgetManager::new(cfg.clone());
-    let mut dec = StreamingManifestDecoder::new(validated, budgets.clone())?;
-    let mut enc = CanonicalManifestEncoder::new(&root_name, &v_dirs, &v_files, &cfg, chunk_size)?;
+    let dec_budgets = ResourceBudgetManager::new(cfg);
+    let mut dec = StreamingManifestDecoder::new(validated, dec_budgets.clone())?;
+    let mut enc =
+        CanonicalManifestEncoder::new(&root_name, &v_dirs, &v_files, enc_budgets.clone(), chunk_size)?;
+    assert_eq!(
+        enc_budgets.snapshot().reserved_manifest_memory_bytes,
+        ENCODER_SCRATCH_BYTES
+    );
+
     let mut expected_seq = 0u64;
     let mut saw_last = false;
-    while let Some((seq, chunk, is_last)) = enc.next_chunk()? {
-        assert_eq!(seq, expected_seq);
+    while let Some(chunk) = enc.next_chunk()? {
+        assert_eq!(chunk.seq(), expected_seq);
         assert!(!saw_last);
+        assert_eq!(
+            enc_budgets.snapshot().reserved_manifest_memory_bytes,
+            ENCODER_SCRATCH_BYTES + chunk.accounted_bytes()
+        );
         expected_seq += 1;
-        saw_last = is_last;
-        dec.push_chunk(&chunk)?;
+        saw_last = chunk.is_last();
+        dec.push_chunk(chunk.data())?;
+        drop(chunk);
+        assert_eq!(
+            enc_budgets.snapshot().reserved_manifest_memory_bytes,
+            ENCODER_SCRATCH_BYTES
+        );
     }
     assert!(saw_last);
     assert_eq!(enc.emitted_bytes(), manifest_bytes);
     assert_eq!(enc.finalize_hash(), hash);
+    drop(enc);
+    assert_eq!(enc_budgets.snapshot().reserved_manifest_memory_bytes, 0);
+
     let budgeted = dec.finish()?;
-    assert!(budgeted.accounted_bytes() >= budgeted.actual_retained_bytes());
+    assert!(budgeted.accounted_bytes() >= budgeted.calculated_retained_bytes());
     assert_eq!(
-        budgets.snapshot().reserved_manifest_memory_bytes,
+        dec_budgets.snapshot().reserved_manifest_memory_bytes,
         budgeted.accounted_bytes()
     );
     Ok(budgeted)
@@ -88,7 +109,6 @@ fn test_unicode_d145_canonical_caseless_matching_vectors() {
 
 #[test]
 fn test_whole_tree_manifest_accepts_valid_and_empty_dirs_across_fragmented_chunks() {
-    // Nested files + empty directory decoded with 7-byte fragmented streaming chunks.
     let m = decode_manifest_via_chunks(
         "My.Project",
         &["photos", "photos/2026", "photos/empty"],
@@ -100,20 +120,23 @@ fn test_whole_tree_manifest_accepts_valid_and_empty_dirs_across_fragmented_chunk
     assert_eq!(m.files().len(), 2);
     assert_eq!(m.total_bytes(), 4224);
 
-    // Budgeted contiguous encoder matches streaming digest and accounts its buffer.
-    let mgr = ResourceBudgetManager::new(TransferBudgetConfig::default());
-    let (raw, digest, permit) = encode_canonical_manifest_budgeted(
-        m.root_name(),
-        m.dirs(),
-        m.files(),
-        &mgr,
-    )
-    .unwrap();
-    assert_eq!(raw.len() as u64, m.manifest_bytes());
-    assert_eq!(digest, m.manifest_hash());
-    assert_eq!(mgr.snapshot().reserved_manifest_memory_bytes, raw.len());
-    drop(permit);
-    assert_eq!(mgr.snapshot().reserved_manifest_memory_bytes, 0);
+    // Tight encoder budget rejects encoder/chunk allocation cleanly without leaks.
+    let tiny_enc_mgr = ResourceBudgetManager::new(TransferBudgetConfig {
+        max_manifest_memory_bytes: ENCODER_SCRATCH_BYTES - 1,
+        ..TransferBudgetConfig::default()
+    });
+    assert!(compute_manifest_digest(m.root_name(), m.dirs(), m.files(), &tiny_enc_mgr).is_err());
+    assert!(
+        CanonicalManifestEncoder::new(
+            m.root_name(),
+            m.dirs(),
+            m.files(),
+            tiny_enc_mgr.clone(),
+            1024
+        )
+        .is_err()
+    );
+    assert_eq!(tiny_enc_mgr.snapshot().reserved_manifest_memory_bytes, 0);
 
     // Completely empty root folder (0 dirs, 0 files) across 1-byte and max-chunk encoders.
     let empty = decode_manifest_via_chunks("EmptyFolder", &[], &[], 1).unwrap();
@@ -179,7 +202,6 @@ fn test_collision_suffixing_respects_dir_dots_and_255_byte_limit() {
     assert!(suffixed_file.ends_with(".txt"));
     assert!(ValidatedFileName::parse(&suffixed_file).is_ok());
 
-    // P1-08 regression: 2-byte and 4-byte multibyte stems with long extensions must stay <= 255 B.
     for edge in [
         format!("é.{}", "x".repeat(249)),
         format!("😀.{}", "x".repeat(247)),

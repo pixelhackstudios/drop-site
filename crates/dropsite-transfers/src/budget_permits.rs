@@ -130,6 +130,7 @@ impl ManifestMemoryPermit {
             crate::TransferError::BudgetExceeded("manifest permit byte overflow".into())
         })?;
         c.manifest_memory_bytes = next;
+        c.peak_manifest_memory_bytes = c.peak_manifest_memory_bytes.max(next);
         self.bytes = next_self;
         Ok(())
     }

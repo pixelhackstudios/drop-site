@@ -8,9 +8,11 @@ use crate::{
     ManifestMemoryPermit, TransferBudgetConfig, TransferError, ValidatedFileName, ValidatedRelPath,
 };
 
+pub use crate::folder_manifest_accounting::FIXED_DECODE_SCRATCH_BYTES;
 pub use crate::folder_manifest_decode::StreamingManifestDecoder;
 pub use crate::folder_manifest_encode::{
-    CanonicalManifestEncoder, compute_manifest_digest, encode_canonical_manifest_budgeted,
+    BudgetedManifestChunk, CanonicalManifestEncoder, ENCODER_SCRATCH_BYTES,
+    compute_manifest_digest,
 };
 
 /// Pinned, versioned Unicode canonical caseless matching policy (`PROTOCOL.md` §6.2).
@@ -104,9 +106,10 @@ impl BudgetedFolderManifest {
         self._permit.bytes()
     }
 
-    /// Exact retained heap allocation of the stored manifest structures (excluding future `bao_roots`
-    /// headroom reserved for Slice 2 streaming).
-    pub fn actual_retained_bytes(&self) -> usize {
+    /// Calculated retained heap capacity summed across stored vectors and path strings (excludes
+    /// future `bao_roots` headroom, allocator metadata, and transient decode/rehash peaks; distinct
+    /// from allocator-instrumented peak heap and OS process RSS) (`P2-02`).
+    pub fn calculated_retained_bytes(&self) -> usize {
         let dir_strs: usize = self.manifest.dirs.iter().map(|d| d.capacity_bytes()).sum();
         let file_strs: usize = self
             .manifest

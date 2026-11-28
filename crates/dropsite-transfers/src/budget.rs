@@ -30,6 +30,7 @@ pub(crate) struct BudgetCounters {
     pub staging_bytes: u64,
     pub outboard_bytes: u64,
     pub manifest_memory_bytes: usize,
+    pub peak_manifest_memory_bytes: usize,
     pub staging_inodes: u64,
     pub outboard_inodes: u64,
     pub hash_workers: usize,
@@ -141,6 +142,14 @@ impl ResourceBudgetManager {
         Ok(ActiveTransferPermit { inner: self.inner.clone() })
     }
 
+    pub fn peak_manifest_memory_bytes(&self) -> usize {
+        self.inner
+            .counters
+            .lock()
+            .expect("budget lock poisoned")
+            .peak_manifest_memory_bytes
+    }
+
     pub fn try_reserve_manifest_memory(
         &self,
         bytes: usize,
@@ -155,6 +164,7 @@ impl ResourceBudgetManager {
             ));
         }
         c.manifest_memory_bytes = next;
+        c.peak_manifest_memory_bytes = c.peak_manifest_memory_bytes.max(next);
         Ok(ManifestMemoryPermit { inner: self.inner.clone(), bytes })
     }
 

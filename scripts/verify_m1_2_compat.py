@@ -6,10 +6,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import selectors
+import queue
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -78,7 +79,7 @@ def build_current_cli() -> Path:
 
 def start_listener(
     cli: Path, data_dir: Path, recv_dir: Path, env: dict[str, str]
-) -> tuple[subprocess.Popen[bytes], str]:
+) -> tuple[subprocess.Popen[str], str]:
     proc = subprocess.Popen(
         [
             str(cli),
@@ -95,49 +96,46 @@ def start_listener(
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        text=True,
         env=env,
     )
     assert proc.stdout is not None
-    fd = proc.stdout.fileno()
-    if hasattr(os, "set_blocking"):
-        os.set_blocking(fd, False)
+    # Portable bounded subprocess stdout reader (works across Linux, macOS, and Windows pipes).
+    line_q: queue.Queue[str | None] = queue.Queue()
+
+    def _pump_stdout() -> None:
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                line_q.put(line)
+        finally:
+            line_q.put(None)
+
+    threading.Thread(target=_pump_stdout, daemon=True).start()
     ticket = None
-    buf = b""
     deadline = time.monotonic() + 20.0
-    sel = selectors.DefaultSelector()
-    sel.register(fd, selectors.EVENT_READ)
-    try:
-        while time.monotonic() < deadline and ticket is None:
-            remaining = max(0.05, deadline - time.monotonic())
-            events = sel.select(timeout=remaining)
-            if not events:
-                if proc.poll() is not None:
-                    break
-                continue
-            try:
-                chunk = os.read(fd, 4096)
-            except BlockingIOError:
-                continue
-            if not chunk:
+    while time.monotonic() < deadline and ticket is None:
+        remaining = max(0.05, deadline - time.monotonic())
+        try:
+            item = line_q.get(timeout=remaining)
+        except queue.Empty:
+            if proc.poll() is not None:
                 break
-            buf += chunk
-            while b"\n" in buf:
-                raw_line, buf = buf.split(b"\n", 1)
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if line.startswith("TICKET="):
-                    ticket = line.split("=", 1)[1]
-                    break
-    finally:
-        sel.close()
+            continue
+        if item is None:
+            break
+        stripped = item.strip()
+        if stripped.startswith("TICKET="):
+            ticket = stripped.split("=", 1)[1]
+            break
     if not ticket:
         proc.terminate()
         try:
-            _, stderr_b = proc.communicate(timeout=5)
+            _, stderr = proc.communicate(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
-            _, stderr_b = proc.communicate()
-        stderr = stderr_b.decode("utf-8", errors="replace") if stderr_b else ""
-        raise RuntimeError(f"listener {cli} failed to emit TICKET within 20s\nstderr:\n{stderr}")
+            _, stderr = proc.communicate()
+        raise RuntimeError(f"listener {cli} failed to emit TICKET within 20s\nstderr:\n{stderr or ''}")
     return proc, ticket
 
 
