@@ -2,8 +2,12 @@
 
 ## M1.3 acceptance evidence
 
-**Status** — Awaiting independent acceptance of the recovery corrections in
-`6d818e36b7efad3243a10f89f28f81471b3b5669`.
+**Status** — Accepted and closed on November 28, 2026. The accepted `main`
+baseline is `2390db5bc63612e1f39f6088bb7fd346074a4126`, with the same tree
+as the tested branch tip `f412254cc69a104f0ebb4b6513ea56dfe284ea59`.
+The independent review confirmed all four required jobs passed in
+[CI run 46130293071](https://github.com/pixelhackstudios/drop-site/actions/runs/46130293071),
+with 438 passing test executions across the three native platforms.
 
 The finalization journal now records the file-flushed level before replacement.
 Live completion incorporates the directory sync result after that sync returns.
@@ -100,9 +104,11 @@ Full measurements are in `target/m1_3_final_benchmark.log`.
 
 ### M1.4 prerequisites
 
-Independent acceptance of M1.3 and explicit M1.4 scope approval are required
-before implementation. Agree on batched durable chunk checkpoints and partial
-`ChunkRanges` negotiation. Resume must revalidate uncheckpointed or suspect
+Independent M1.3 acceptance is complete. The independent M1.4 review
+approved the milestone scope in principle. Review the revised resume contract
+and targeted measurements before seeking authorization for production
+implementation. The contract includes batched durable chunk checkpoints and
+partial `ChunkRanges` negotiation. Resume must revalidate uncheckpointed or suspect
 ranges, detect source changes against the accepted manifest, and operate within
 the shared resource budgets. See [PROTOCOL.md](../PROTOCOL.md) and
 [INVARIANTS.md](../INVARIANTS.md).
@@ -182,7 +188,7 @@ Build M1.3 folder transfers directly on these existing production crates and pri
 ## 5. Working Rules, Environment & First Reading List
 
 - **Primary directive (`AGENTS.md`):** **`DON'T GUESS. MEASURE!`** Reproduce defects before fixing, record every check via `python3 .harness/record_check.py --ledger .harness/evidence.jsonl --label <label> -- <cmd>`, and keep local vs CI vs unverified claims explicit.
-- **Guardrails:** Keep every `.rs` and `.py` file ≤ 300 lines (`scripts/check_repo.py`), obey `MODULARITY.md` crate DAG, verify all platform-specific OS APIs before coding, avoid unnecessary dependencies (`deny.toml`), never log secrets/exporter material/SAS codes/sensitive paths, and do not commit or push without explicit authorization.
+- **Guardrails:** Follow the formatting and source-size guardrails in `AGENTS.md` (≤ 300 lines preferred, 301–500 advisory, > 500 requires explicit approval or decomposition), obey `MODULARITY.md` crate DAG, verify all platform-specific OS APIs before coding, avoid unnecessary dependencies (`deny.toml`), never log secrets/exporter material/SAS codes/sensitive paths, and do not commit or push without explicit authorization.
 - **Host / Sandbox notes (`logos`, Ubuntu Linux, `rustc 1.98.0`):**
   - Default sandbox has loopback `lo` only (`make check`, `make lint`, and all non-mDNS tests run sandboxed).
   - `test_mdns_local_discovery_announces_and_connects` requires a multicast-capable NIC outside the sandbox (passes in ~0.75s on host `logos`, `ubuntu-latest`, and `windows-latest`).
