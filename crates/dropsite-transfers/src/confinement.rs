@@ -105,6 +105,7 @@ impl ConfinedReceiveRoot {
             .open_dir(STAGING_DIR_NAME)
             .map_err(|e| TransferError::Io(format!("open pinned staging dir failed: {e}")))?;
         verify_staging_dir_security(&staging_dir)?;
+        let _ = crate::staging_lock::open_or_create_coord_lock_file(&staging_dir)?;
 
         Ok(Self {
             root_path: root.to_path_buf(),

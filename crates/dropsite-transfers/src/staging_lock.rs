@@ -20,18 +20,10 @@ pub struct StagedCleanupHandle {
 }
 
 impl StagedCleanupHandle {
-    pub fn reassemble(
-        self,
-        payload_file: File,
-        open_permit: OpenFilePermit,
-    ) -> StagedTransfer {
+    pub fn reassemble(self, payload_file: File, open_permit: OpenFilePermit) -> StagedTransfer {
         StagedTransfer {
-            staging_key: self.staging_key,
-            transfer_dir: self.transfer_dir,
-            payload_file,
-            lock_file: self.lock_file,
-            _open_permit: open_permit,
-            _lock_permit: self._lock_permit,
+            staging_key: self.staging_key, transfer_dir: self.transfer_dir, payload_file,
+            lock_file: self.lock_file, _open_permit: open_permit, _lock_permit: self._lock_permit,
         }
     }
 
@@ -47,19 +39,8 @@ impl StagedTransfer {
     /// Split `payload_file` and its permit for streaming I/O while keeping `staging.lock` and its
     /// budget permit bound together in `StagedCleanupHandle`.
     pub fn into_streaming_parts(self) -> (File, OpenFilePermit, StagedCleanupHandle) {
-        let Self {
-            staging_key,
-            transfer_dir,
-            payload_file,
-            lock_file,
-            _open_permit,
-            _lock_permit,
-        } = self;
-        (
-            payload_file,
-            _open_permit,
-            StagedCleanupHandle { staging_key, transfer_dir, lock_file, _lock_permit },
-        )
+        let Self { staging_key, transfer_dir, payload_file, lock_file, _open_permit, _lock_permit } = self;
+        (payload_file, _open_permit, StagedCleanupHandle { staging_key, transfer_dir, lock_file, _lock_permit })
     }
 
     /// Close `payload_file`, release its permit, and run race-resistant owned cleanup before
@@ -72,30 +53,53 @@ impl StagedTransfer {
     }
 }
 
-/// Acquire the staging-root coordination kernel lock (`.dropsite-staging/.staging.lock`).
+/// Open or exclusively create `.dropsite-staging/.staging.lock` without using `O_CREAT` alone.
 ///
-/// Never unlinked, eliminating Unix unlink/recreate inode races and Windows sharing-violation
-/// delete races. Held only transiently during staging initialization, recovery lock claiming,
-/// and staging cleanup so concurrent transfers and slow recovery hashes never block each other.
-pub(crate) fn acquire_staging_coord_lock(staging_dir: &Dir) -> Result<File, TransferError> {
-    if let Ok(meta) = staging_dir.symlink_metadata(STAGING_COORD_LOCK_NAME)
-        && (meta.is_symlink() || !meta.is_file())
-    {
-        return Err(TransferError::Io(
-            "hostile staging coordination lock entry (symlink or non-regular file)".into(),
-        ));
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true).truncate(false);
+/// On macOS APFS/XNU, concurrent `openat(O_CREAT)` (without `O_EXCL`) for a not-yet-existing file
+/// can spuriously fail with `ENOENT` in XNU's VFS layer. Trying existing-open first, then
+/// `create_new(true)` (`O_CREAT | O_EXCL`), and retrying on `AlreadyExists | NotFound` avoids the
+/// kernel race across Linux, macOS, and Windows while preserving the hostile-symlink guard.
+pub(crate) fn open_or_create_coord_lock_file(staging_dir: &Dir) -> Result<File, TransferError> {
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true).write(true);
+    let mut create_opts = OpenOptions::new();
+    create_opts.read(true).write(true).create_new(true);
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        create_opts.mode(0o600);
     }
-    let lock_file = staging_dir
-        .open_with(STAGING_COORD_LOCK_NAME, &opts)
-        .map_err(|e| TransferError::Io(format!("open staging coordination lock failed: {e}")))?
-        .into_std();
+    let mut last_err = None;
+    for _ in 0..16 {
+        if let Ok(meta) = staging_dir.symlink_metadata(STAGING_COORD_LOCK_NAME)
+            && (meta.is_symlink() || !meta.is_file())
+        {
+            return Err(TransferError::Io(
+                "hostile staging coordination lock entry (symlink or non-regular file)".into(),
+            ));
+        }
+        match staging_dir.open_with(STAGING_COORD_LOCK_NAME, &open_opts) {
+            Ok(f) => return Ok(f.into_std()),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(TransferError::Io(format!("open staging coordination lock failed: {e}"))),
+        }
+        match staging_dir.open_with(STAGING_COORD_LOCK_NAME, &create_opts) {
+            Ok(f) => return Ok(f.into_std()),
+            Err(e) if matches!(e.kind(), ErrorKind::AlreadyExists | ErrorKind::NotFound) => {
+                last_err = Some(e);
+                std::thread::yield_now();
+            }
+            Err(e) => return Err(TransferError::Io(format!("open staging coordination lock failed: {e}"))),
+        }
+    }
+    let detail = last_err.map(|e| e.to_string()).unwrap_or_else(|| "retry limit exceeded".into());
+    Err(TransferError::Io(format!("open staging coordination lock failed: {detail}")))
+}
+
+/// Acquire the staging-root coordination kernel lock (`.dropsite-staging/.staging.lock`),
+/// held only transiently during staging initialization, recovery lock claiming, and cleanup.
+pub(crate) fn acquire_staging_coord_lock(staging_dir: &Dir) -> Result<File, TransferError> {
+    let lock_file = open_or_create_coord_lock_file(staging_dir)?;
     lock_file
         .lock()
         .map_err(|e| TransferError::Io(format!("acquire staging coordination lock failed: {e}")))?;
@@ -253,12 +257,8 @@ impl ConfinedReceiveRoot {
         cleanup_transfer_staging_locked(self.staging_dir(), staging_key)
     }
 
-    /// Two-phase non-blocking folder cleanup (`Rev 2 Plan §6.1`):
-    /// - Phase 1 (holding ONLY per-transfer `staging.lock`, NOT `.staging.lock`): recursively delete
-    ///   `payload-tree/` and unlink `manifest.cbor`/`manifest.tmp` so sibling transfers and startup
-    ///   recovery are never blocked during large-tree cleanup.
-    /// - Phase 2 (acquiring `.staging.lock` briefly): drop `lock_file` & `transfer_dir`, unlink
-    ///   remaining metadata files, remove `<staging_key>/`, and sync `.dropsite-staging/`.
+    /// Two-phase non-blocking folder cleanup (`Rev 2 Plan §6.1`): removes `payload-tree/` and
+    /// manifest artifacts while holding only `staging.lock`, then acquires `.staging.lock` briefly.
     pub fn cleanup_owned_folder_staging(
         &self,
         staging_key: &str,
@@ -266,15 +266,9 @@ impl ConfinedReceiveRoot {
         lock_file: File,
     ) -> Result<(), TransferError> {
         validate_staging_key(staging_key)?;
-        // Phase 1: outside `.staging.lock`, protected by exclusive `lock_file`.
         remove_dir_tree_confined(&transfer_dir, crate::folder_confinement::STAGED_FOLDER_TREE_NAME)?;
-        for name in [
-            crate::folder_confinement::STAGED_MANIFEST_NAME,
-            crate::folder_confinement::STAGED_MANIFEST_TMP_NAME,
-        ] {
-            remove_file_if_present(&transfer_dir, name)?;
-        }
-        // Phase 2: brief `.staging.lock` window for final lock release + rmdir.
+        remove_file_if_present(&transfer_dir, crate::folder_confinement::STAGED_MANIFEST_NAME)?;
+        remove_file_if_present(&transfer_dir, crate::folder_confinement::STAGED_MANIFEST_TMP_NAME)?;
         let _coord_lock = self.acquire_coord_lock()?;
         drop(lock_file);
         drop(transfer_dir);

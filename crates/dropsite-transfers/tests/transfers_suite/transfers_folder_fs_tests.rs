@@ -252,3 +252,37 @@ fn test_16_thread_concurrent_folder_publication_file_collision_and_255_byte_root
     live.cleanup(&root).unwrap();
     assert_eq!(budgets.snapshot().active_open_files, 0);
 }
+
+#[test]
+fn test_16_thread_cold_receive_root_open_and_staging_coord_lock_race() {
+    let tmp = tempfile::tempdir().unwrap();
+    let recv_dir = Arc::new(tmp.path().join("cold-recv"));
+    let barrier = Arc::new(std::sync::Barrier::new(16));
+    let budgets = ResourceBudgetManager::new(TransferBudgetConfig {
+        max_open_files: 64,
+        ..TransferBudgetConfig::default()
+    });
+    let mut handles = Vec::new();
+    for i in 0..16u32 {
+        let dir = recv_dir.clone();
+        let bar = barrier.clone();
+        let b = budgets.clone();
+        handles.push(std::thread::spawn(move || {
+            bar.wait();
+            let root = ConfinedReceiveRoot::open(&dir).unwrap();
+            let key = format!("{:032x}", i + 0x100);
+            let staged = root
+                .create_staged_folder_transfer(
+                    &key,
+                    b.try_acquire_open_file().unwrap(),
+                    b.try_acquire_open_file().unwrap(),
+                )
+                .unwrap();
+            staged.cleanup(&root).unwrap();
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert_eq!(budgets.snapshot().active_open_files, 0);
+}
