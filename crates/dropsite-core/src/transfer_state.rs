@@ -19,6 +19,12 @@ pub struct WireTransferKey {
     pub transfer_id: TransferId,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum TransferKind {
+    SingleFile,
+    Folder,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransferDirection {
     Inbound,
@@ -65,14 +71,23 @@ pub struct TransferView {
     /// Core-assigned monotonic local identifier (globally unique across peers and sessions).
     pub local_id: u64,
     pub transfer_id_hex: String,
+    pub kind: TransferKind,
     pub direction: TransferDirection,
     pub peer_device_id: DeviceId,
     pub peer_label: String,
+    /// File name (for SingleFile) or root folder name (for Folder).
     pub file_name: String,
     pub total_bytes: u64,
+    /// Total file count for Folder transfers (`None` for SingleFile).
+    pub file_count: Option<u64>,
+    /// Total directory count for Folder transfers (`None` for SingleFile).
+    pub dir_count: Option<u64>,
+    /// Declared canonical manifest byte length for Folder transfers (`None` for SingleFile).
+    pub manifest_bytes: Option<u64>,
     pub bytes_prepared: u64,
     pub bytes_transferred: u64,
     pub state: TransferState,
+    /// Bao root hex (SingleFile) or folder tree_root hex (Folder) once committed.
     pub bao_root_hex: Option<String>,
     /// Honest platform durability guarantee achieved on receiver finalization (`INV-FS-03`, `P1-10`).
     pub durability: Option<DurabilityLevel>,

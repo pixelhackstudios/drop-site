@@ -15,9 +15,9 @@ use dropsite_transport::{IrohRecvStream, IrohSendStream};
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::state::CoreEvent;
 use crate::transfer_io::{ControlFrameReader, ControlWriteAbort, write_control_cancellable};
-use crate::transfer_registry::RegisterError;
+use crate::transfer_registry::{IncomingDataStream, RegisterError};
 use crate::transfer_state::{
-    TransferState, TransferView, WireTransferKey, record_terminal_transfer,
+    TransferKind, TransferState, TransferView, WireTransferKey, record_terminal_transfer,
 };
 use crate::transfer_stream_recv::run_receiver_streaming;
 use crate::wire::{read_cbor_frame_with_timeout, write_cbor_frame_with_timeout};
@@ -170,10 +170,14 @@ pub(crate) async fn handle_inbound_transfer_data(
         session_h_id: h_id,
         transfer_id: hdr.transfer_id,
     };
-    let waiter = shared.transfer_registry.lock().await.take_data_rendezvous(&key);
+    let waiter = shared
+        .transfer_registry
+        .lock()
+        .await
+        .take_data_rendezvous(&key, TransferKind::SingleFile);
     match waiter {
         Some(tx) => {
-            let _ = tx.send(recv);
+            let _ = tx.send(IncomingDataStream::SingleFile(recv));
         }
         None => {
             tracing::warn!(
@@ -239,6 +243,7 @@ pub(crate) async fn finalize_transfer_record(
 ) {
     let local_id = view.local_id;
     let tid_hex = view.transfer_id_hex.clone();
+    let kind = view.kind;
     view.state = final_state.clone();
     shared.transfer_registry.lock().await.unregister(local_id);
     let mut terminal_seq = 0u64;
@@ -251,6 +256,7 @@ pub(crate) async fn finalize_transfer_record(
         terminal_seq,
         local_id,
         transfer_id_hex: tid_hex,
+        kind,
         state: final_state,
     });
 }

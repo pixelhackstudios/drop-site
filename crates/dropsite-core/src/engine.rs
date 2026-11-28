@@ -65,7 +65,11 @@ impl CoreHandle {
     }
 
     pub async fn recover_receive_dir(&self) -> Result<RecoveryReport, CoreError> {
-        crate::transfer_io::run_startup_recovery(self.shared.config.receive_dir.clone()).await
+        crate::transfer_io::run_startup_recovery(
+            self.shared.config.receive_dir.clone(),
+            self.shared.config.transfer_budgets.clone(),
+        )
+        .await
     }
 
     pub async fn send(&self, command_id: u64, cmd: CoreCommand) -> CommandResult {
@@ -106,11 +110,22 @@ pub async fn start_core_with_config(
     let endpoint = IrohEndpoint::bind(config.transport.clone()).await?;
     let mut startup_recovery_outcomes = Vec::new();
     let mut startup_recovery_errors = Vec::new();
-    match crate::transfer_io::run_startup_recovery(config.receive_dir.clone()).await {
+    match crate::transfer_io::run_startup_recovery(
+        config.receive_dir.clone(),
+        config.transfer_budgets.clone(),
+    )
+    .await
+    {
         Ok(report) => {
             for (staging_key, outcome) in report.outcomes {
-                if let RecoveryOutcome::RecoveredIdentityUncertain { ref final_name, ref reason } = outcome {
-                    tracing::warn!(staging_key = %staging_key, file = %final_name, reason = %reason, "startup recovery identity uncertain");
+                match &outcome {
+                    RecoveryOutcome::RecoveredIdentityUncertain { final_name, reason } => {
+                        tracing::warn!(staging_key = %staging_key, item = %final_name, reason = %reason, "startup recovery identity uncertain");
+                    }
+                    RecoveryOutcome::RecoveredContentUncertain { final_name, reason } => {
+                        tracing::warn!(staging_key = %staging_key, item = %final_name, reason = %reason, "startup recovery content uncertain");
+                    }
+                    _ => {}
                 }
                 startup_recovery_outcomes.push(StartupRecoveryItem { staging_key, outcome });
             }
@@ -209,7 +224,12 @@ pub async fn start_core_with_config(
     tokio::spawn(async move {
         while let Some((id, cmd, reply)) = cmd_rx.recv().await {
             let is_shutdown = matches!(cmd, CoreCommand::Shutdown);
-            if matches!(cmd, CoreCommand::PingTrustedPeer { .. } | CoreCommand::SendFile { .. }) {
+            if matches!(
+                cmd,
+                CoreCommand::PingTrustedPeer { .. }
+                    | CoreCommand::SendFile { .. }
+                    | CoreCommand::SendFolder { .. }
+            ) {
                 let s = cmd_shared.clone();
                 tokio::spawn(async move { let _ = reply.send(handle_command(s, id, cmd).await); });
                 continue;

@@ -5,7 +5,15 @@ use dropsite_protocol::TransferCancelReason;
 use dropsite_transport::IrohRecvStream;
 use tokio::sync::{oneshot, watch};
 
-use crate::transfer_state::WireTransferKey;
+use crate::transfer_state::{TransferKind, WireTransferKey};
+
+pub(crate) enum IncomingDataStream {
+    SingleFile(IrohRecvStream),
+    Folder {
+        header_frame: Vec<u8>,
+        stream: IrohRecvStream,
+    },
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RegisterError {
@@ -16,6 +24,7 @@ pub(crate) enum RegisterError {
 }
 
 struct ActiveTransferControl {
+    kind: TransferKind,
     peer_device_id: Option<DeviceId>,
     wire_key: Option<WireTransferKey>,
     consent_tx: Option<oneshot::Sender<bool>>,
@@ -23,14 +32,14 @@ struct ActiveTransferControl {
 }
 
 /// Authoritative Core registry isolating transfers by authenticated `WireTransferKey`
-/// `(peer_device_id, session_h_id, transfer_id)` while addressing UI/CLI commands by
-/// globally unique monotonic `local_id`, serialized with `RevokeTrust` so revocation
-/// cannot race against admission or activation (`P1-01`, `P1-05`).
+/// `(peer_device_id, session_h_id, transfer_id)` and kind-scoped data rendezvous
+/// `(WireTransferKey, TransferKind)` (`PROTOCOL.md` §5.1 & §6.1), serialized with `RevokeTrust`
+/// so revocation cannot race against admission or activation (`P1-01`, `P1-05`).
 #[derive(Default)]
 pub(crate) struct TransferRegistry {
     wire_to_local: BTreeMap<WireTransferKey, u64>,
     controls: BTreeMap<u64, ActiveTransferControl>,
-    data_rendezvous: BTreeMap<WireTransferKey, oneshot::Sender<IrohRecvStream>>,
+    data_rendezvous: BTreeMap<(WireTransferKey, TransferKind), oneshot::Sender<IncomingDataStream>>,
 }
 
 impl TransferRegistry {
@@ -39,6 +48,7 @@ impl TransferRegistry {
     pub fn register_inbound_if_trusted(
         &mut self,
         wire_key: WireTransferKey,
+        kind: TransferKind,
         local_id: u64,
         consent_tx: oneshot::Sender<bool>,
         is_trusted: impl FnOnce() -> bool,
@@ -54,6 +64,7 @@ impl TransferRegistry {
         self.controls.insert(
             local_id,
             ActiveTransferControl {
+                kind,
                 peer_device_id: Some(wire_key.peer_device_id),
                 wire_key: Some(wire_key),
                 consent_tx: Some(consent_tx),
@@ -63,16 +74,18 @@ impl TransferRegistry {
         Ok(cancel_rx)
     }
 
-    /// Immediately register an outbound transfer upon accepted `SendFile` so it is observable
-    /// and cancellable during connection and handshake setup (`P1-05`).
+    /// Immediately register an outbound transfer upon accepted `SendFile` / `SendFolder` so it is
+    /// observable and cancellable during scan, connection, and handshake setup (`P1-05`).
     pub fn register_outbound_early(
         &mut self,
         local_id: u64,
+        kind: TransferKind,
     ) -> watch::Receiver<Option<TransferCancelReason>> {
         let (cancel_tx, cancel_rx) = watch::channel(None);
         self.controls.insert(
             local_id,
             ActiveTransferControl {
+                kind,
                 peer_device_id: None,
                 wire_key: None,
                 consent_tx: None,
@@ -171,17 +184,19 @@ impl TransferRegistry {
     pub fn register_data_rendezvous(
         &mut self,
         wire_key: WireTransferKey,
-    ) -> oneshot::Receiver<IrohRecvStream> {
+        kind: TransferKind,
+    ) -> oneshot::Receiver<IncomingDataStream> {
         let (tx, rx) = oneshot::channel();
-        self.data_rendezvous.insert(wire_key, tx);
+        self.data_rendezvous.insert((wire_key, kind), tx);
         rx
     }
 
     pub fn take_data_rendezvous(
         &mut self,
         wire_key: &WireTransferKey,
-    ) -> Option<oneshot::Sender<IrohRecvStream>> {
-        self.data_rendezvous.remove(wire_key)
+        kind: TransferKind,
+    ) -> Option<oneshot::Sender<IncomingDataStream>> {
+        self.data_rendezvous.remove(&(*wire_key, kind))
     }
 
     pub fn unregister(&mut self, local_id: u64) {
@@ -189,7 +204,7 @@ impl TransferRegistry {
             && let Some(wire_key) = ctrl.wire_key
         {
             self.wire_to_local.remove(&wire_key);
-            self.data_rendezvous.remove(&wire_key);
+            self.data_rendezvous.remove(&(wire_key, ctrl.kind));
         }
     }
 }

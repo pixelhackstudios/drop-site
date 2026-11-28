@@ -18,10 +18,9 @@ pub const DEFAULT_TRANSFER_CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
 pub const DEFAULT_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_FINALIZE_ACK_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Compile-time capability gate (`P1-06`, `PROTOCOL.md` §6.1): remains `false` in Slice 1 until
-/// complete M1.3 folder transfer runtime exists in Slice 3 so no build can advertise an
-/// unimplemented capability.
-pub const FOLDER_TRANSFER_SUPPORTED: bool = false;
+/// Compile-time capability gate (`P1-06`, `PROTOCOL.md` §6.1): enabled in Slice 3 now that
+/// end-to-end M1.3 folder transfer runtime is complete.
+pub const FOLDER_TRANSFER_SUPPORTED: bool = true;
 
 #[derive(Clone)]
 pub struct CoreConfig {
@@ -38,6 +37,7 @@ pub struct CoreConfig {
     pub transfer_budgets: TransferBudgetConfig,
     pub free_space: Option<Arc<dyn FreeSpaceProvider>>,
     pub advertise_single_file_transfer: bool,
+    pub advertise_folder_transfer: bool,
     pub enable_protocol_v2: bool,
     #[doc(hidden)]
     pub finalize_fault_hooks: FinalizeFaultHooks,
@@ -49,7 +49,7 @@ impl CoreConfig {
     pub fn handshake_policy(&self) -> HandshakePolicy {
         HandshakePolicy {
             advertise_single_file_transfer: self.advertise_single_file_transfer,
-            advertise_folder_transfer: FOLDER_TRANSFER_SUPPORTED,
+            advertise_folder_transfer: self.advertise_folder_transfer && FOLDER_TRANSFER_SUPPORTED,
             enable_protocol_v2: self.enable_protocol_v2,
         }
     }
@@ -66,6 +66,7 @@ impl std::fmt::Debug for CoreConfig {
                 "advertise_single_file_transfer",
                 &self.advertise_single_file_transfer,
             )
+            .field("advertise_folder_transfer", &self.advertise_folder_transfer)
             .field("folder_transfer_supported", &FOLDER_TRANSFER_SUPPORTED)
             .field("enable_protocol_v2", &self.enable_protocol_v2)
             .finish()
@@ -88,6 +89,7 @@ impl Default for CoreConfig {
             transfer_budgets: TransferBudgetConfig::default(),
             free_space: None,
             advertise_single_file_transfer: true,
+            advertise_folder_transfer: FOLDER_TRANSFER_SUPPORTED,
             enable_protocol_v2: true,
             finalize_fault_hooks: FinalizeFaultHooks::default(),
             stream_io_fault_hooks: StreamIoFaultHooks::default(),

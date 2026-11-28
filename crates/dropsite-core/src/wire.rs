@@ -15,10 +15,11 @@ use crate::CoreError;
 use crate::config::FOLDER_TRANSFER_SUPPORTED;
 
 pub use crate::wire_io::{
-    connect_ticket_with_timeout, open_bi_with_timeout, read_canonical_cbor_frame, read_cbor_frame,
-    read_cbor_frame_with_timeout, read_stream_kind, read_stream_kind_with_timeout,
-    write_cbor_frame, write_cbor_frame_with_timeout, write_stream_kind,
-    write_stream_kind_with_timeout,
+    connect_ticket_with_timeout, open_bi_with_timeout, read_canonical_cbor_frame,
+    read_canonical_cbor_frame_with_timeout, read_cbor_frame, read_cbor_frame_with_timeout,
+    read_framed_prefix_and_canonical_with_timeout, read_stream_kind,
+    read_stream_kind_with_timeout, write_cbor_frame, write_cbor_frame_with_timeout,
+    write_stream_kind, write_stream_kind_with_timeout,
 };
 
 /// Local handshake advertisement policy controlling v1/v2 version & capability negotiation.
@@ -32,9 +33,13 @@ pub struct HandshakePolicy {
 impl HandshakePolicy {
     /// Protocol v2 policy bound to compile-time `FOLDER_TRANSFER_SUPPORTED` (`P1-06`).
     pub fn v2(advertise_single_file_transfer: bool) -> Self {
+        Self::v2_with_caps(advertise_single_file_transfer, FOLDER_TRANSFER_SUPPORTED)
+    }
+
+    pub fn v2_with_caps(single_file: bool, folder: bool) -> Self {
         Self {
-            advertise_single_file_transfer,
-            advertise_folder_transfer: FOLDER_TRANSFER_SUPPORTED,
+            advertise_single_file_transfer: single_file,
+            advertise_folder_transfer: folder && FOLDER_TRANSFER_SUPPORTED,
             enable_protocol_v2: true,
         }
     }

@@ -1,0 +1,239 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use dropsite_protocol::{
+    FolderDataHeader, FolderMessage, MAX_FOLDER_DATA_HEADER_BYTES, ReceiverFolderFsm,
+    TransferCancelReason, TransferRejectReason,
+};
+use dropsite_transfers::{
+    ConfinedReceiveRoot, PendingOfferPermit, StreamAdmissionPermit, TransferError,
+    ValidatedFolderOffer, folder_estimated_staging_bytes, folder_required_inodes, same_filesystem,
+};
+use dropsite_transport::{IrohRecvStream, IrohSendStream};
+use rand::RngCore;
+use rand::rngs::OsRng;
+use tokio::sync::watch;
+
+use crate::engine::{RuntimeShared, mutate_snapshot};
+use crate::folder_inbound_stage::{receive_and_decode_manifest, stage_manifest_directories};
+use crate::folder_io::{
+    FolderControlFrameReader, check_folder_auth_or_cancel, cleanup_staged_folder_async,
+    send_folder_cancel, send_folder_reject,
+};
+use crate::folder_stream_recv::run_folder_receiver_streaming;
+use crate::state::CoreEvent;
+use crate::transfer_io::{ControlWriteAbort, publish_transfer_state, write_control_cancellable};
+use crate::transfer_registry::{IncomingDataStream, RegisterError};
+use crate::transfer_state::{TransferKind, TransferState, TransferView, WireTransferKey};
+use crate::wire::{VerifiedPeerSession, read_framed_prefix_and_canonical_with_timeout};
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_post_consent_folder_receiver(
+    shared: &Arc<RuntimeShared>,
+    wire_key: WireTransferKey,
+    validated: ValidatedFolderOffer,
+    fsm: &mut ReceiverFolderFsm,
+    view: &mut TransferView,
+    pending_permit: PendingOfferPermit,
+    send: &mut IrohSendStream,
+    ctrl_rx: &mut FolderControlFrameReader,
+    cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
+) -> TransferState {
+    let setup_timeout = shared.config.stream_setup_timeout;
+    let tid = validated.transfer_id;
+    let peer_id = view.peer_device_id;
+
+    let Some(receive_dir) = shared.config.receive_dir.clone() else {
+        send_folder_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
+        return TransferState::Rejected { reason: "InsufficientStorage".into() };
+    };
+    let (Ok(est_bytes), Ok(req_inodes)) = (
+        folder_estimated_staging_bytes(
+            validated.total_bytes, validated.file_count, validated.dir_count, validated.manifest_bytes,
+        ),
+        folder_required_inodes(validated.file_count, validated.dir_count),
+    ) else {
+        send_folder_reject(send, tid, TransferRejectReason::InvalidOffer, setup_timeout).await;
+        return TransferState::Rejected { reason: "InvalidOffer".into() };
+    };
+    let fs = shared.free_space.clone();
+    let dir_for_space = receive_dir.clone();
+    let Ok(Ok((avail, avail_inodes, share_fs))) = tokio::task::spawn_blocking(move || {
+        let avail = fs.available_bytes(&dir_for_space)?;
+        let avail_inodes = fs.available_inodes(&dir_for_space);
+        let shared_fs = same_filesystem(&dir_for_space, &std::env::temp_dir());
+        Ok::<(u64, Option<u64>, bool), TransferError>((avail, avail_inodes, shared_fs))
+    })
+    .await
+    else {
+        send_folder_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
+        return TransferState::Rejected { reason: "InsufficientStorage".into() };
+    };
+
+    let Ok(_active_permit) = shared.budgets.try_acquire_active_transfer() else {
+        send_folder_reject(send, tid, TransferRejectReason::ResourceLimit, setup_timeout).await;
+        return TransferState::Rejected { reason: "ResourceLimit".into() };
+    };
+    let Ok(_staging_permit) = shared.budgets.try_reserve_staging_and_inodes(
+        est_bytes, req_inodes, avail, avail_inodes, share_fs,
+    ) else {
+        send_folder_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
+        return TransferState::Rejected { reason: "InsufficientStorage".into() };
+    };
+
+    let auth_check = {
+        let reg = shared.transfer_registry.lock().await;
+        reg.check_active_and_trusted(view.local_id, || shared.trust.is_trusted(&peer_id).unwrap_or(false))
+    };
+    match auth_check {
+        Ok(()) => {}
+        Err(RegisterError::NotTrusted) => {
+            send_folder_reject(send, tid, TransferRejectReason::NotTrusted, setup_timeout).await;
+            return TransferState::Cancelled { reason: "TrustRevoked".into() };
+        }
+        Err(RegisterError::Cancelled(r)) => {
+            send_folder_cancel(send, tid, r, setup_timeout).await;
+            return TransferState::Cancelled { reason: format!("{r:?}") };
+        }
+        Err(_) => return TransferState::Cancelled { reason: "transfer no longer active".into() },
+    }
+
+    let Ok(accept) = fsm.on_local_accept() else {
+        return TransferState::Failed { reason: "invalid folder accept state".into() };
+    };
+    if let Err(abort) = write_control_cancellable(send, &FolderMessage::Accept(accept), setup_timeout, cancel_rx).await {
+        return match abort {
+            ControlWriteAbort::Cancelled(r) => TransferState::Cancelled { reason: format!("{r:?}") },
+            ControlWriteAbort::Error(e) => TransferState::Failed { reason: format!("send FolderAccept failed: {e}") },
+        };
+    }
+    drop(pending_permit);
+
+    view.state = TransferState::Preparing;
+    let seq = mutate_snapshot(shared, |st| {
+        st.pending_transfer_offers.remove(&view.local_id);
+        st.active_transfers.insert(view.local_id, view.clone());
+    })
+    .await;
+    let _ = shared.event_tx.send(CoreEvent::TransferStateChanged {
+        seq, local_id: view.local_id, transfer_id_hex: view.transfer_id_hex.clone(), state: TransferState::Preparing,
+    });
+
+    let manifest = match receive_and_decode_manifest(shared, validated, fsm, view, send, ctrl_rx, cancel_rx).await {
+        Ok(m) => Arc::new(m),
+        Err(term) => return term,
+    };
+
+    if let Some(term) = check_folder_auth_or_cancel(shared, view.local_id, peer_id, send, tid, setup_timeout).await {
+        return term;
+    }
+
+    let (Ok(td_permit), Ok(tree_permit), Ok(lock_permit)) = (
+        shared.budgets.try_acquire_open_file(),
+        shared.budgets.try_acquire_open_file(),
+        shared.budgets.try_acquire_open_file(),
+    ) else {
+        send_folder_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
+        return TransferState::Cancelled { reason: "OpenFileLimit".into() };
+    };
+    let mut key_bytes = [0u8; 16];
+    OsRng.fill_bytes(&mut key_bytes);
+    let staging_key = hex::encode(key_bytes);
+
+    let stage_open = tokio::task::spawn_blocking({
+        let dir = receive_dir.clone();
+        let sk = staging_key.clone();
+        move || {
+            let root = Arc::new(ConfinedReceiveRoot::open(&dir)?);
+            let staged = root.create_staged_folder_transfer(&sk, td_permit, tree_permit, lock_permit)?;
+            Ok::<_, TransferError>((root, staged))
+        }
+    })
+    .await;
+    let (recv_root, staged) = match stage_open {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(e)) => {
+            send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+            return TransferState::Failed { reason: format!("folder staging setup failed: {e}") };
+        }
+        Err(e) => {
+            send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+            return TransferState::Failed { reason: format!("folder staging worker panicked: {e}") };
+        }
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let staged = match stage_manifest_directories(
+        shared, &recv_root, staged, &manifest, fsm, tid, send, ctrl_rx, cancel_rx, &cancel_flag,
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(term) => return term,
+    };
+
+    let data_rx = shared.transfer_registry.lock().await.register_data_rendezvous(wire_key, TransferKind::Folder);
+    let Ok(start) = fsm.on_local_start() else {
+        cleanup_staged_folder_async(shared, recv_root, staged).await;
+        return TransferState::Failed { reason: "invalid folder receiver start transition".into() };
+    };
+    if let Err(abort) = write_control_cancellable(send, &FolderMessage::Start(start), setup_timeout, cancel_rx).await {
+        cleanup_staged_folder_async(shared, recv_root, staged).await;
+        return match abort {
+            ControlWriteAbort::Cancelled(r) => TransferState::Cancelled { reason: format!("{r:?}") },
+            ControlWriteAbort::Error(e) => TransferState::Failed { reason: format!("send FolderStart failed: {e}") },
+        };
+    }
+
+    publish_transfer_state(shared, view, TransferState::Streaming).await;
+    run_folder_receiver_streaming(
+        shared, recv_root, staged, manifest, fsm, view, tid, send, ctrl_rx, data_rx, cancel_rx, cancel_flag,
+    )
+    .await
+}
+
+/// Handle an inbound unidirectional `STREAM_KIND_FOLDER_DATA` (`0x07`) stream.
+pub(crate) async fn handle_inbound_folder_data(
+    shared: Arc<RuntimeShared>,
+    verified: VerifiedPeerSession,
+    mut recv: IrohRecvStream,
+    _admission_permit: StreamAdmissionPermit,
+) {
+    let peer_id = verified.remote_cert.device_id;
+    if !shared.config.advertise_folder_transfer
+        || !verified.supports_folder_transfer()
+        || !shared.trust.is_trusted(&peer_id).unwrap_or(false)
+    {
+        let _ = recv.stop(1);
+        return;
+    }
+    let Ok((hdr, header_frame)) = read_framed_prefix_and_canonical_with_timeout::<FolderDataHeader>(
+        &mut recv,
+        MAX_FOLDER_DATA_HEADER_BYTES,
+        shared.config.stream_setup_timeout,
+    )
+    .await
+    else {
+        let _ = recv.stop(2);
+        return;
+    };
+    if hdr.validate_bounds().is_err() {
+        let _ = recv.stop(2);
+        return;
+    }
+    let key = WireTransferKey { peer_device_id: peer_id, session_h_id: verified.h_id, transfer_id: hdr.transfer_id };
+    let waiter = shared.transfer_registry.lock().await.take_data_rendezvous(&key, TransferKind::Folder);
+    match waiter {
+        Some(tx) => {
+            let _ = tx.send(IncomingDataStream::Folder { header_frame, stream: recv });
+        }
+        None => {
+            tracing::warn!(
+                peer = %peer_id.short_hex(),
+                transfer = %hdr.transfer_id.short_hex(),
+                "rejecting unsolicited, wrong-session, or wrong-kind folder data stream"
+            );
+            let _ = recv.stop(3);
+        }
+    }
+}

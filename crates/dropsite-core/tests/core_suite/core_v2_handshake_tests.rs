@@ -27,9 +27,11 @@ fn loopback_cfg() -> LanTransportConfig {
 
 #[test]
 fn test_p1_06_verified_session_supports_folder_transfer_requires_mutual_v2_caps() {
-    const { assert!(!FOLDER_TRANSFER_SUPPORTED) };
-    assert!(!CoreConfig::default().handshake_policy().advertises_folder_transfer());
-    assert!(!HandshakePolicy::v2(true).advertises_folder_transfer());
+    const { assert!(FOLDER_TRANSFER_SUPPORTED) };
+    assert!(CoreConfig::default().handshake_policy().advertises_folder_transfer());
+    assert!(HandshakePolicy::v2(true).advertises_folder_transfer());
+    assert!(!HandshakePolicy::v2_with_caps(true, false).advertises_folder_transfer());
+    assert!(!HandshakePolicy::v1_only(true).advertises_folder_transfer());
 
     let cert = LocalIdentity::generate("cap-check").unwrap().certificate().clone();
     let with_folder = ExtCapabilitiesV2 {
@@ -53,31 +55,33 @@ fn test_p1_06_verified_session_supports_folder_transfer_requires_mutual_v2_caps(
 }
 
 #[tokio::test]
-async fn test_v2_handshake_negotiation_default_folder_off_and_v1_interop() {
+async fn test_v2_handshake_negotiation_default_folder_on_opt_out_and_v1_interop() {
     let id_a = LocalIdentity::generate("node-a").unwrap();
     let id_b = LocalIdentity::generate("node-b").unwrap();
+    let id_b_off = LocalIdentity::generate("node-b-off").unwrap();
     let trust_b = Arc::new(FileTrustStore::ephemeral());
+    let trust_b_off = Arc::new(FileTrustStore::ephemeral());
     let cert_a = id_a.certificate();
-    trust_b
-        .trust_device(TrustedDeviceRecord {
+    for tb in [&trust_b, &trust_b_off] {
+        tb.trust_device(TrustedDeviceRecord {
             device_id: cert_a.device_id,
             user_id: cert_a.user_id,
             device_label: cert_a.device_label.clone(),
             trusted_at_unix: 0,
         })
         .unwrap();
+    }
 
-    // Production CoreConfig enables v2 handshake and CANNOT advertise unimplemented folder transfers.
+    // 1. Default Slice 3 CoreConfig enables v2 handshake and advertises EXT_CAP_FOLDER_TRANSFER_V1.
     let cfg_b = CoreConfig {
         transport: loopback_cfg(),
         ..CoreConfig::default()
     };
     assert!(cfg_b.enable_protocol_v2);
-    assert!(!cfg_b.handshake_policy().advertises_folder_transfer());
+    assert!(cfg_b.handshake_policy().advertises_folder_transfer());
     let core_b = start_core_with_config(id_b, trust_b, cfg_b).await.unwrap();
     let ticket_b = ConnectionTicket::decode_string(&core_b.snapshot().connection_ticket).unwrap();
 
-    // 1. M1.3 v2 peer connecting to Core B negotiates v2, sees empty local & remote ext_caps.
     let ep_v2 = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn_v2 = ep_v2.connect_ticket(&ticket_b).await.unwrap();
     let verified_v2 = run_identity_handshake_with_policy(
@@ -90,12 +94,33 @@ async fn test_v2_handshake_negotiation_default_folder_off_and_v1_interop() {
     .await
     .unwrap();
     assert_eq!(verified_v2.negotiated_version, PROTOCOL_VERSION_V2);
-    assert!(!verified_v2.supports_folder_transfer());
-    assert!(!verified_v2.local_ext_caps.contains(EXT_CAP_FOLDER_TRANSFER_V1));
-    assert!(!verified_v2.remote_ext_caps.contains(EXT_CAP_FOLDER_TRANSFER_V1));
+    assert!(verified_v2.supports_folder_transfer());
+    assert!(verified_v2.local_ext_caps.contains(EXT_CAP_FOLDER_TRANSFER_V1));
+    assert!(verified_v2.remote_ext_caps.contains(EXT_CAP_FOLDER_TRANSFER_V1));
 
-    // Opening STREAM_KIND_FOLDER_CONTROL on trusted peer cleanly returns UnsupportedCapability.
-    let (mut send, mut recv) = conn_v2.open_bi().await.unwrap();
+    // 2. Peer opting out of folder transfer (`advertise_folder_transfer = false`) does NOT advertise
+    //    it and returns `UnsupportedCapability` on `STREAM_KIND_FOLDER_CONTROL`.
+    let cfg_b_off = CoreConfig {
+        transport: loopback_cfg(),
+        advertise_folder_transfer: false,
+        ..CoreConfig::default()
+    };
+    assert!(!cfg_b_off.handshake_policy().advertises_folder_transfer());
+    let core_b_off = start_core_with_config(id_b_off, trust_b_off, cfg_b_off).await.unwrap();
+    let ticket_b_off = ConnectionTicket::decode_string(&core_b_off.snapshot().connection_ticket).unwrap();
+    let conn_off = ep_v2.connect_ticket(&ticket_b_off).await.unwrap();
+    let verified_off = run_identity_handshake_with_policy(
+        &conn_off,
+        ep_v2.local_principal(),
+        &id_a,
+        HandshakeRole::Initiator,
+        HandshakePolicy::v2(true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(verified_off.negotiated_version, PROTOCOL_VERSION_V2);
+    assert!(!verified_off.supports_folder_transfer());
+    let (mut send, mut recv) = conn_off.open_bi().await.unwrap();
     write_stream_kind(&mut send, STREAM_KIND_FOLDER_CONTROL).await.unwrap();
     let reply: FolderMessage = read_cbor_frame(&mut recv, MAX_CONTROL_FRAME_BYTES).await.unwrap();
     match reply {
@@ -103,7 +128,7 @@ async fn test_v2_handshake_negotiation_default_folder_off_and_v1_interop() {
         other => panic!("expected UnsupportedCapability FolderError, got {other:?}"),
     }
 
-    // 2. Simulated M1.2 v1-only peer connecting to Core B negotiates v1 cleanly without ExtCapabilitiesV2.
+    // 3. Simulated M1.2 v1-only peer connecting to Core B negotiates v1 cleanly without ExtCapabilitiesV2.
     let ep_v1 = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn_v1 = ep_v1.connect_ticket(&ticket_b).await.unwrap();
     let verified_v1 = run_identity_handshake_with_policy(
@@ -118,7 +143,7 @@ async fn test_v2_handshake_negotiation_default_folder_off_and_v1_interop() {
     assert_eq!(verified_v1.negotiated_version, PROTOCOL_VERSION_V1);
     assert!(!verified_v1.supports_folder_transfer());
 
-    // 3. Untrusted peer opening STREAM_KIND_FOLDER_CONTROL receives NotTrusted before decode.
+    // 4. Untrusted peer opening STREAM_KIND_FOLDER_CONTROL receives NotTrusted before decode.
     let id_untrusted = LocalIdentity::generate("eve").unwrap();
     let ep_u = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
     let conn_u = ep_u.connect_ticket(&ticket_b).await.unwrap();
@@ -142,6 +167,7 @@ async fn test_v2_handshake_negotiation_default_folder_off_and_v1_interop() {
     ep_u.close().await;
     ep_v1.close().await;
     ep_v2.close().await;
+    core_b_off.shutdown().await;
     core_b.shutdown().await;
 }
 

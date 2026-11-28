@@ -22,7 +22,8 @@ use crate::transfer_io::{
     PrepareProgressLimiter, ProgressCoalescer, classify_control_read_error, publish_transfer_state,
     write_control_cancellable,
 };
-use crate::transfer_state::{TransferState, TransferView, WireTransferKey};
+use crate::transfer_registry::IncomingDataStream;
+use crate::transfer_state::{TransferKind, TransferState, TransferView, WireTransferKey};
 use crate::transfer_stream_recv_fin::{
     check_auth_or_cancel, cleanup_handle_async, cleanup_staged_async,
     handle_terminal_or_bad_recv_msg, run_receiver_finalize,
@@ -134,7 +135,11 @@ pub(crate) async fn run_receiver_streaming(
         }
     };
 
-    let data_rx = shared.transfer_registry.lock().await.register_data_rendezvous(wire_key);
+    let data_rx = shared
+        .transfer_registry
+        .lock()
+        .await
+        .register_data_rendezvous(wire_key, TransferKind::SingleFile);
     let Ok(start) = fsm.on_local_start() else {
         cleanup_staged_async(shared, recv_root, staged).await;
         return TransferState::Failed { reason: "invalid receiver start transition".into() };
@@ -160,7 +165,7 @@ pub(crate) async fn run_receiver_streaming(
             return TransferState::Cancelled { reason: format!("{reason:?}") };
         }
         res = tokio::time::timeout(setup_timeout, data_rx) => match res {
-            Ok(Ok(stream)) => stream,
+            Ok(Ok(IncomingDataStream::SingleFile(stream))) => stream,
             _ => {
                 cleanup_staged_async(shared, recv_root, staged).await;
                 send_transfer_cancel(send, tid, TransferCancelReason::TimedOut, setup_timeout).await;

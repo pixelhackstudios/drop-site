@@ -128,3 +128,43 @@ pub async fn read_cbor_frame_with_timeout<T: for<'de> Deserialize<'de>>(
         .await
         .map_err(|_| CoreError::TimedOut("read CBOR frame timed out".into()))?
 }
+
+pub async fn read_canonical_cbor_frame_with_timeout<T: Serialize + for<'de> Deserialize<'de>>(
+    recv: &mut IrohRecvStream,
+    max_bytes: usize,
+    deadline: Duration,
+) -> Result<T, CoreError> {
+    tokio::time::timeout(deadline, read_canonical_cbor_frame(recv, max_bytes))
+        .await
+        .map_err(|_| CoreError::TimedOut("read canonical CBOR frame timed out".into()))?
+}
+
+/// Read `[u32 BE len][body]`, decode strictly canonical CBOR, and return `(decoded, raw_frame)`
+/// where `raw_frame` contains the exact length-prefixed wire bytes for replay into stream decoders.
+pub async fn read_framed_prefix_and_canonical_with_timeout<
+    T: Serialize + for<'de> Deserialize<'de>,
+>(
+    recv: &mut IrohRecvStream,
+    max_bytes: usize,
+    deadline: Duration,
+) -> Result<(T, Vec<u8>), CoreError> {
+    tokio::time::timeout(deadline, async {
+        let mut len_b = [0u8; 4];
+        recv.read_exact(&mut len_b).await?;
+        let len = u32::from_be_bytes(len_b) as usize;
+        if len == 0 || len > max_bytes {
+            return Err(ProtocolError::FrameTooLarge {
+                actual: len,
+                limit: max_bytes,
+            }
+            .into());
+        }
+        let mut raw = vec![0u8; 4 + len];
+        raw[..4].copy_from_slice(&len_b);
+        recv.read_exact(&mut raw[4..]).await?;
+        let decoded: T = decode_canonical_bounded(&raw[4..], max_bytes)?;
+        Ok((decoded, raw))
+    })
+    .await
+    .map_err(|_| CoreError::TimedOut("read framed canonical header timed out".into()))?
+}

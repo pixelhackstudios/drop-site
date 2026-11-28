@@ -5,7 +5,7 @@ use dropsite_identity::{DeviceId, TrustedDeviceRecord, UserId};
 use dropsite_transfers::RecoveryOutcome;
 use dropsite_transport::{PeerAnnouncement, TransportPrincipal};
 
-use crate::transfer_state::{TerminalTransferRecord, TransferState, TransferView};
+use crate::transfer_state::{TerminalTransferRecord, TransferKind, TransferState, TransferView};
 
 /// Surfaced startup crash-recovery outcome projected into `CoreSnapshot` (`P1-08`, `P1-16`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +45,7 @@ pub enum CoreCommand {
     PingTrustedPeer { ticket: String, seq: u64 },
     RevokeTrust { device_id: DeviceId },
     SendFile { ticket: String, source_path: PathBuf },
+    SendFolder { ticket: String, source_path: PathBuf },
     RespondToTransferOffer { local_id: u64, accept: bool },
     CancelTransfer { local_id: u64 },
     Shutdown,
@@ -145,10 +146,14 @@ pub enum CoreEvent {
         seq: u64,
         local_id: u64,
         transfer_id_hex: String,
+        kind: TransferKind,
         peer_device_id: DeviceId,
         peer_label: String,
         file_name: String,
         total_bytes: u64,
+        file_count: Option<u64>,
+        dir_count: Option<u64>,
+        manifest_bytes: Option<u64>,
     },
     TransferStateChanged {
         seq: u64,
@@ -168,6 +173,7 @@ pub enum CoreEvent {
         terminal_seq: u64,
         local_id: u64,
         transfer_id_hex: String,
+        kind: TransferKind,
         state: TransferState,
     },
 }

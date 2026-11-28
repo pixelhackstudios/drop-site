@@ -7,6 +7,7 @@
 //! `--passphrase-stdin` or `DROPSITE_PASSPHRASE` (or use `--ephemeral` for CI/testing).
 
 mod args;
+mod send_cli;
 mod transfer_cli;
 
 use std::io::{self, Write};
@@ -24,7 +25,8 @@ use crate::args::{
     flag_val, has_flag, load_or_create_identity, make_transport_cfg, make_trust_store,
     print_usage, prompt_pairing_yes_no, read_passphrase, reject_argv_passphrase,
 };
-use crate::transfer_cli::{cmd_listen, cmd_send};
+use crate::send_cli::cmd_send;
+use crate::transfer_cli::cmd_listen;
 
 #[tokio::main]
 async fn main() -> Result<()> {

@@ -68,6 +68,8 @@ pub async fn stream_send_folder_verified<S: TransferDataSink>(
 
     let data_hdr = FolderDataHeader { version: PROTOCOL_VERSION_V2, transfer_id };
     write_framed_cbor(&mut slab_writer, &data_hdr, MAX_FOLDER_DATA_HEADER_BYTES).await?;
+    // Flush FolderDataHeader immediately so receiver rendezvous never blocks behind file-0 Bao prep.
+    slab_writer.flush().await?;
 
     let mut tree_hasher = FolderTreeRootHasher::new(&plan.manifest_hash());
     let mut dir_cache = DirHandleCache::new();

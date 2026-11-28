@@ -8,12 +8,13 @@ use rand::rngs::OsRng;
 
 use crate::control::run_trusted_ping;
 use crate::engine::{RuntimeShared, mutate_snapshot};
+use crate::folder_outbound_cmd::handle_send_folder_command;
 use crate::session::initiate_pairing;
 use crate::state::{CommandResult, CoreCommand, CoreEvent, PairingState};
 use crate::transfer_outbound::{
     allocate_local_transfer_id, pin_source_for_send, run_outbound_transfer,
 };
-use crate::transfer_state::{TransferDirection, TransferState, TransferView};
+use crate::transfer_state::{TransferDirection, TransferKind, TransferState, TransferView};
 
 pub(crate) async fn handle_command(
     shared: Arc<RuntimeShared>,
@@ -209,11 +210,15 @@ pub(crate) async fn handle_command(
             let view = TransferView {
                 local_id,
                 transfer_id_hex: tid_hex.clone(),
+                kind: TransferKind::SingleFile,
                 direction: TransferDirection::Outbound,
                 peer_device_id: DeviceId::from_ed25519_bytes([0u8; 32]),
                 peer_label: String::new(),
                 file_name: pinned.file_name().as_str().to_owned(),
                 total_bytes: pinned.total_bytes(),
+                file_count: None,
+                dir_count: None,
+                manifest_bytes: None,
                 bytes_prepared: 0,
                 bytes_transferred: 0,
                 state: TransferState::Offered,
@@ -224,7 +229,7 @@ pub(crate) async fn handle_command(
                 .transfer_registry
                 .lock()
                 .await
-                .register_outbound_early(local_id);
+                .register_outbound_early(local_id, TransferKind::SingleFile);
             let seq = mutate_snapshot(&shared, |st| {
                 st.active_transfers.insert(local_id, view.clone());
             })
@@ -245,6 +250,9 @@ pub(crate) async fn handle_command(
                 accepted: true,
                 message: format!("transfer {local_id} started"),
             }
+        }
+        CoreCommand::SendFolder { ticket, source_path } => {
+            handle_send_folder_command(shared, id, ticket, source_path).await
         }
         CoreCommand::RespondToTransferOffer { local_id, accept } => {
             let ok = shared

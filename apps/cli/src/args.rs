@@ -17,7 +17,7 @@ pub fn reject_argv_passphrase(args: &[String]) -> Result<()> {
 
 pub fn print_usage() {
     println!(
-        "dropsite-cli (M1.2)\n\
+        "dropsite-cli (M1.3)\n\
          Passphrase input: --passphrase-stdin or DROPSITE_PASSPHRASE env var (CLI argv --passphrase is forbidden)\n\
          Commands:\n  \
            init         --data-dir <dir> --label <name> [--passphrase-stdin]\n  \
@@ -28,7 +28,7 @@ pub fn print_usage() {
                         [--auto-accept] [--test-auto-accept-transfers] [--loopback] [--timeout-secs <n>]\n  \
            pair         --data-dir <dir> --ticket <ds1:...> [--passphrase-stdin | --ephemeral --label <name>] [--auto-accept] [--loopback]\n  \
            ping         --data-dir <dir> --ticket <ds1:...> [--passphrase-stdin] [--loopback]\n  \
-           send         --data-dir <dir> --ticket <ds1:...> --file <path> [--passphrase-stdin | --ephemeral --label <name>] [--loopback] [--timeout-secs <n>]"
+           send         --data-dir <dir> --ticket <ds1:...> (--file <path> | --folder <path>) [--passphrase-stdin | --ephemeral --label <name>] [--loopback] [--timeout-secs <n>]"
     );
 }
 
@@ -114,6 +114,23 @@ pub fn prompt_transfer_yes_no(peer_label: &str, peer_id: &str, file_name: &str, 
     let safe_file = escape_for_terminal(file_name);
     eprint!(
         "[TRANSFER CONSENT] Accept file \"{safe_file}\" ({total_bytes} bytes) from \"{safe_label}\" ({peer_id})? [y/N] "
+    );
+    let _ = io::stderr().flush();
+    read_yes_no_line()
+}
+
+pub fn prompt_folder_transfer_yes_no(
+    peer_label: &str,
+    peer_id: &str,
+    root_name: &str,
+    file_count: u64,
+    dir_count: u64,
+    total_bytes: u64,
+) -> bool {
+    let safe_label = escape_for_terminal(peer_label);
+    let safe_root = escape_for_terminal(root_name);
+    eprint!(
+        "[TRANSFER CONSENT] Accept folder \"{safe_root}\" ({file_count} files, {dir_count} dirs, {total_bytes} bytes) from \"{safe_label}\" ({peer_id})? [y/N] "
     );
     let _ = io::stderr().flush();
     read_yes_no_line()

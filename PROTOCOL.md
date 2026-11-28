@@ -1,7 +1,7 @@
 # DropSite — Wire Protocol Specification (v1)
 
 > [!NOTE]
-> **Status:** §1–§4 are approved and verified in M1.1. §4 adopts the established Vaudenay / ZRTP (RFC 6189) commit-then-reveal SAS structure; no third-party external cryptographic audit has been performed yet. §5 (Single-File Transfers) is finalized for M1.2. §3.1 (v2 Extensible Capability Handshake) and §6 (Folder Transfers) are specified for M1.3 (Slice 1 protocol/validation implemented; folder runtime integration completes in Slice 3). Interrupted transfer resume/checkpoints (M1.4) remain explicitly deferred.
+> **Status:** §1–§4 are approved and verified in M1.1. §4 adopts the established Vaudenay / ZRTP (RFC 6189) commit-then-reveal SAS structure; no third-party external cryptographic audit has been performed yet. §5 (Single-File Transfers) is finalized for M1.2. §3.1 (v2 Extensible Capability Handshake) and §6 (Folder Transfers) are implemented for M1.3 (Slice 1 protocol/validation, Slice 2 filesystem/streaming, and Slice 3 Core/CLI integration). Interrupted transfer resume/checkpoints (M1.4) remain explicitly deferred.
 
 ## 1. Transport Layer Contract
 

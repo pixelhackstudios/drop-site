@@ -8,6 +8,17 @@ mod commands;
 mod config;
 mod control;
 pub mod engine;
+mod folder_inbound;
+mod folder_inbound_active;
+mod folder_inbound_stage;
+mod folder_io;
+mod folder_outbound;
+mod folder_outbound_active;
+mod folder_outbound_cmd;
+mod folder_outbound_manifest;
+mod folder_stream_recv;
+mod folder_stream_recv_fin;
+mod folder_stream_send;
 pub mod pairing;
 mod pairing_session;
 mod rate_limit;
@@ -50,8 +61,8 @@ pub use state::{
     StartupRecoveryItem,
 };
 pub use transfer_state::{
-    MAX_RETAINED_TERMINAL_TRANSFERS, TerminalTransferRecord, TransferDirection, TransferState,
-    TransferView, WireTransferKey,
+    MAX_RETAINED_TERMINAL_TRANSFERS, TerminalTransferRecord, TransferDirection, TransferKind,
+    TransferState, TransferView, WireTransferKey,
 };
 
 #[derive(Debug, Error)]

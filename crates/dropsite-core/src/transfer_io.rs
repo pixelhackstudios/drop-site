@@ -6,8 +6,9 @@ use dropsite_protocol::{
     TransferMessage, decode_bounded,
 };
 use dropsite_transfers::{
-    ConfinedReceiveRoot, RecoveryReport, STAGING_DIR_NAME, TransferDataSink, TransferDataSource,
-    TransferError, recover_all_finalizing,
+    ConfinedReceiveRoot, RecoveryReport, ResourceBudgetManager, STAGING_DIR_NAME,
+    TransferBudgetConfig, TransferDataSink, TransferDataSource, TransferError,
+    recover_all_finalizing_with_budgets,
 };
 use dropsite_transport::{IrohConnection, IrohRecvStream, IrohSendStream, TransportError};
 use serde::Serialize;
@@ -268,6 +269,7 @@ impl PrepareProgressLimiter {
 /// already exists (preserving zero pre-consent side effects while surfacing all per-record errors).
 pub(crate) async fn run_startup_recovery(
     receive_dir: Option<PathBuf>,
+    budget_cfg: TransferBudgetConfig,
 ) -> Result<RecoveryReport, CoreError> {
     let Some(dir) = receive_dir else {
         return Ok(RecoveryReport::default());
@@ -277,7 +279,8 @@ pub(crate) async fn run_startup_recovery(
             return Ok(RecoveryReport::default());
         }
         let root = ConfinedReceiveRoot::open(&dir)?;
-        recover_all_finalizing(&root)
+        let budgets = ResourceBudgetManager::new(budget_cfg);
+        recover_all_finalizing_with_budgets(&root, &budgets)
     })
     .await
     .map_err(|e| CoreError::Transfer(TransferError::Io(format!("recovery task failed: {e}"))))?

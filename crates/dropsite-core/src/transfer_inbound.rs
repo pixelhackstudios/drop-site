@@ -20,7 +20,9 @@ use crate::transfer_inbound_active::{
 };
 use crate::transfer_io::{ControlFrameReader, classify_control_read_error};
 use crate::transfer_registry::RegisterError;
-use crate::transfer_state::{TransferDirection, TransferState, TransferView, WireTransferKey};
+use crate::transfer_state::{
+    TransferDirection, TransferKind, TransferState, TransferView, WireTransferKey,
+};
 use crate::wire::{VerifiedPeerSession, read_cbor_frame_with_timeout, write_cbor_frame_with_timeout};
 
 /// Handle an inbound `STREAM_KIND_TRANSFER_CONTROL` (`0x04`) stream.
@@ -130,7 +132,7 @@ pub(crate) async fn handle_inbound_transfer_control(
     // P1-01 & P1-06: Drop registry guard BEFORE matching and awaiting reject network writes.
     let reg_res = {
         let mut reg = shared.transfer_registry.lock().await;
-        reg.register_inbound_if_trusted(wire_key, local_id, consent_tx, || {
+        reg.register_inbound_if_trusted(wire_key, TransferKind::SingleFile, local_id, consent_tx, || {
             shared.trust.is_trusted(&peer_id).unwrap_or(false)
         })
     };
@@ -153,11 +155,15 @@ pub(crate) async fn handle_inbound_transfer_control(
     let mut view = TransferView {
         local_id,
         transfer_id_hex: tid_hex.clone(),
+        kind: TransferKind::SingleFile,
         direction: TransferDirection::Inbound,
         peer_device_id: peer_id,
         peer_label: verified.remote_cert.device_label.clone(),
         file_name: validated.file_name.as_str().to_owned(),
         total_bytes: validated.total_bytes,
+        file_count: None,
+        dir_count: None,
+        manifest_bytes: None,
         bytes_prepared: 0,
         bytes_transferred: 0,
         state: TransferState::PendingConsent,
@@ -172,10 +178,14 @@ pub(crate) async fn handle_inbound_transfer_control(
         seq,
         local_id,
         transfer_id_hex: tid_hex,
+        kind: TransferKind::SingleFile,
         peer_device_id: peer_id,
         peer_label: view.peer_label.clone(),
         file_name: view.file_name.clone(),
         total_bytes: view.total_bytes,
+        file_count: None,
+        dir_count: None,
+        manifest_bytes: None,
     });
 
     // 6. Await explicit user consent using a cancellation-safe ControlFrameReader preserved across phases.

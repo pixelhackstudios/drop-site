@@ -1,4 +1,8 @@
 mod core_suite {
+    mod core_folder_consent_and_cancel_tests;
+    mod core_folder_e2e_tests;
+    mod core_folder_hardening_tests;
+    mod core_folder_isolation_and_hostile_tests;
     mod core_hardening_tests;
     mod core_m1_1_tests;
     mod core_slice1_p1_06_07_regressions;

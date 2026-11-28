@@ -2,9 +2,8 @@ use std::sync::Arc;
 
 use dropsite_identity::DeviceCertificate;
 use dropsite_protocol::{
-    ErrorCode, FolderErrorFrame, FolderMessage, HandshakeRole, MAX_CONTROL_FRAME_BYTES,
-    STREAM_KIND_CONTROL, STREAM_KIND_FOLDER_CONTROL, STREAM_KIND_PAIRING,
-    STREAM_KIND_TRANSFER_CONTROL, STREAM_KIND_TRANSFER_DATA,
+    HandshakeRole, STREAM_KIND_CONTROL, STREAM_KIND_FOLDER_CONTROL, STREAM_KIND_FOLDER_DATA,
+    STREAM_KIND_PAIRING, STREAM_KIND_TRANSFER_CONTROL, STREAM_KIND_TRANSFER_DATA,
 };
 use dropsite_transfers::ConnectionPermit;
 use dropsite_transport::{ConnectionTicket, IrohConnection};
@@ -15,14 +14,15 @@ use tokio::sync::oneshot;
 use crate::CoreError;
 use crate::control::handle_control_stream;
 use crate::engine::RuntimeShared;
+use crate::folder_inbound::handle_inbound_folder_control;
+use crate::folder_inbound_active::handle_inbound_folder_data;
 use crate::pairing::{PairingOutcome, execute_pairing_initiator};
 use crate::pairing_session::{finalize_pairing, handle_inbound_pairing, register_pairing_prompt};
 use crate::transfer_inbound::handle_inbound_transfer_control;
 use crate::transfer_inbound_active::handle_inbound_transfer_data;
 use crate::wire::{
     connect_ticket_with_timeout, open_bi_with_timeout, read_stream_kind_with_timeout,
-    run_identity_handshake_with_policy_timeout, write_cbor_frame_with_timeout,
-    write_stream_kind_with_timeout,
+    run_identity_handshake_with_policy_timeout, write_stream_kind_with_timeout,
 };
 
 pub(crate) async fn initiate_pairing(
@@ -161,21 +161,7 @@ pub(crate) async fn handle_incoming_connection(
                             let _ = handle_inbound_transfer_control(s, v, send, recv, admission).await;
                         }
                         STREAM_KIND_FOLDER_CONTROL => {
-                            // Pre-decode trust gate + mutual capability gate (folder transfer runtime completes in Slice 3).
-                            let _admission = admission;
-                            let trusted = s.trust.is_trusted(&v.remote_cert.device_id).unwrap_or(false);
-                            let (code, detail) = if !trusted {
-                                (ErrorCode::NotTrusted, "peer device is not trusted")
-                            } else {
-                                (ErrorCode::UnsupportedCapability, "folder transfer not supported on this build")
-                            };
-                            let err = FolderMessage::Error(FolderErrorFrame {
-                                transfer_id: None,
-                                code,
-                                detail: detail.into(),
-                            });
-                            let _ = write_cbor_frame_with_timeout(&mut send, &err, MAX_CONTROL_FRAME_BYTES, s.config.stream_setup_timeout).await;
-                            let _ = send.finish();
+                            let _ = handle_inbound_folder_control(s, v, send, recv, admission).await;
                         }
                         _ => {
                             c.close(3, b"unknown-stream-kind");
@@ -191,7 +177,7 @@ pub(crate) async fn handle_incoming_connection(
                     continue;
                 };
                 let s = shared.clone();
-                let h_id = verified.h_id;
+                let v = verified.clone();
                 let _conn_hold = conn_permit.clone();
                 tokio::spawn(async move {
                     let _hold = _conn_hold;
@@ -199,11 +185,16 @@ pub(crate) async fn handle_incoming_connection(
                         let _ = recv.stop(2);
                         return;
                     };
-                    if kind == STREAM_KIND_TRANSFER_DATA {
-                        handle_inbound_transfer_data(s, peer_id, h_id, recv, admission).await;
-                    } else {
-                        // Reject unknown uni-streams and STREAM_KIND_FOLDER_DATA until Slice 3.
-                        let _ = recv.stop(3);
+                    match kind {
+                        STREAM_KIND_TRANSFER_DATA => {
+                            handle_inbound_transfer_data(s, peer_id, v.h_id, recv, admission).await;
+                        }
+                        STREAM_KIND_FOLDER_DATA => {
+                            handle_inbound_folder_data(s, v, recv, admission).await;
+                        }
+                        _ => {
+                            let _ = recv.stop(3);
+                        }
                     }
                 });
             }
