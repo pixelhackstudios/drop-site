@@ -5,6 +5,7 @@
 //! Pure data and codecs: zero I/O, zero async runtime, zero transport-library dependencies.
 
 pub mod cbor;
+mod cbor_preflight;
 pub mod crypto;
 pub mod folder_fsm;
 mod folder_manifest_wire;

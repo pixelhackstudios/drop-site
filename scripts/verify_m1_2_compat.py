@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import selectors
 import subprocess
 import sys
 import tempfile
@@ -51,7 +52,7 @@ def build_m1_2_cli(work_dir: Path) -> Path:
     env = os.environ.copy()
     env["CARGO_TARGET_DIR"] = str(target_dir)
     run_cmd(
-        ["cargo", "build", "--offline", "-p", "dropsite-cli"],
+        ["cargo", "build", "--locked", "--offline", "-p", "dropsite-cli"],
         cwd=src_dir,
         env=env,
         timeout=300,
@@ -63,7 +64,12 @@ def build_m1_2_cli(work_dir: Path) -> Path:
 
 
 def build_current_cli() -> Path:
-    run_cmd(["cargo", "build", "--offline", "-p", "dropsite-cli"], cwd=ROOT, env=os.environ.copy(), timeout=300)
+    run_cmd(
+        ["cargo", "build", "--locked", "--offline", "-p", "dropsite-cli"],
+        cwd=ROOT,
+        env=os.environ.copy(),
+        timeout=300,
+    )
     exe = ROOT / "target" / "debug" / ("dropsite-cli.exe" if os.name == "nt" else "dropsite-cli")
     if not exe.is_file():
         raise RuntimeError(f"current binary missing at {exe}")
@@ -72,7 +78,7 @@ def build_current_cli() -> Path:
 
 def start_listener(
     cli: Path, data_dir: Path, recv_dir: Path, env: dict[str, str]
-) -> tuple[subprocess.Popen[str], str]:
+) -> tuple[subprocess.Popen[bytes], str]:
     proc = subprocess.Popen(
         [
             str(cli),
@@ -89,23 +95,49 @@ def start_listener(
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
         env=env,
     )
     assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    if hasattr(os, "set_blocking"):
+        os.set_blocking(fd, False)
     ticket = None
+    buf = b""
     deadline = time.monotonic() + 20.0
-    while time.monotonic() < deadline:
-        line = proc.stdout.readline()
-        if not line:
-            break
-        if line.startswith("TICKET="):
-            ticket = line.strip().split("=", 1)[1]
-            break
+    sel = selectors.DefaultSelector()
+    sel.register(fd, selectors.EVENT_READ)
+    try:
+        while time.monotonic() < deadline and ticket is None:
+            remaining = max(0.05, deadline - time.monotonic())
+            events = sel.select(timeout=remaining)
+            if not events:
+                if proc.poll() is not None:
+                    break
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                break
+            buf += chunk
+            while b"\n" in buf:
+                raw_line, buf = buf.split(b"\n", 1)
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if line.startswith("TICKET="):
+                    ticket = line.split("=", 1)[1]
+                    break
+    finally:
+        sel.close()
     if not ticket:
         proc.terminate()
-        stderr = proc.stderr.read() if proc.stderr else ""
-        raise RuntimeError(f"listener {cli} failed to emit TICKET\nstderr:\n{stderr}")
+        try:
+            _, stderr_b = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            _, stderr_b = proc.communicate()
+        stderr = stderr_b.decode("utf-8", errors="replace") if stderr_b else ""
+        raise RuntimeError(f"listener {cli} failed to emit TICKET within 20s\nstderr:\n{stderr}")
     return proc, ticket
 
 

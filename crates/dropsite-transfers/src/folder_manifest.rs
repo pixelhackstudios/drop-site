@@ -1,13 +1,17 @@
-use dropsite_protocol::{
-    FolderOffer, MAX_MANIFEST_RECORD_BYTES, ManifestDirRecord, ManifestFileRecord, ManifestHeader,
-    PROTOCOL_VERSION_V2, TransferId, encode_cde_bounded, folder_offer_commitment,
-};
+use std::mem::size_of;
+
+use dropsite_protocol::{FolderOffer, TransferId, folder_offer_commitment};
 use icu_casemap::CaseMapperBorrowed;
 use icu_normalizer::DecomposingNormalizerBorrowed;
 
-use crate::{TransferBudgetConfig, TransferError, ValidatedFileName, ValidatedRelPath};
+use crate::{
+    ManifestMemoryPermit, TransferBudgetConfig, TransferError, ValidatedFileName, ValidatedRelPath,
+};
 
 pub use crate::folder_manifest_decode::StreamingManifestDecoder;
+pub use crate::folder_manifest_encode::{
+    CanonicalManifestEncoder, compute_manifest_digest, encode_canonical_manifest_budgeted,
+};
 
 /// Pinned, versioned Unicode canonical caseless matching policy (`PROTOCOL.md` §6.2).
 /// Implemented via official Unicode Consortium ICU4X `2.4.0` (Unicode 18.0.0) without custom tables.
@@ -25,13 +29,14 @@ pub fn canonical_caseless_key(segment: &str) -> String {
 }
 
 pub fn normalized_collision_path(rel_path: &ValidatedRelPath) -> String {
-    let mut out = String::with_capacity(rel_path.as_str().len() + 16);
+    let mut out = String::with_capacity(rel_path.as_str().len());
     for (idx, seg) in rel_path.segments().enumerate() {
         if idx > 0 {
             out.push('/');
         }
         out.push_str(&canonical_caseless_key(seg));
     }
+    out.shrink_to_fit();
     out
 }
 
@@ -49,6 +54,72 @@ pub struct CanonicalFolderManifest {
     pub total_bytes: u64,
     pub manifest_bytes: u64,
     pub manifest_hash: [u8; 32],
+}
+
+/// Ownership-safe wrapper pairing a validated `CanonicalFolderManifest` with the single
+/// `ManifestMemoryPermit` accounting for its retained heap working set (`INV-PERF-02`, `P1-02`).
+///
+/// Intentionally does NOT implement `Clone` and does not expose owned extraction of its inner
+/// manifest or permit, preventing callers from duplicating or dropping permits early.
+#[derive(Debug)]
+pub struct BudgetedFolderManifest {
+    manifest: CanonicalFolderManifest,
+    _permit: ManifestMemoryPermit,
+}
+
+impl BudgetedFolderManifest {
+    pub(crate) fn new(manifest: CanonicalFolderManifest, permit: ManifestMemoryPermit) -> Self {
+        Self {
+            manifest,
+            _permit: permit,
+        }
+    }
+
+    pub fn root_name(&self) -> &ValidatedFileName {
+        &self.manifest.root_name
+    }
+
+    pub fn dirs(&self) -> &[ValidatedRelPath] {
+        &self.manifest.dirs
+    }
+
+    pub fn files(&self) -> &[ManifestFileEntry] {
+        &self.manifest.files
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.manifest.total_bytes
+    }
+
+    pub fn manifest_bytes(&self) -> u64 {
+        self.manifest.manifest_bytes
+    }
+
+    pub fn manifest_hash(&self) -> [u8; 32] {
+        self.manifest.manifest_hash
+    }
+
+    /// Bytes currently reserved against `ResourceBudgetManager::reserved_manifest_memory_bytes`.
+    pub fn accounted_bytes(&self) -> usize {
+        self._permit.bytes()
+    }
+
+    /// Exact retained heap allocation of the stored manifest structures (excluding future `bao_roots`
+    /// headroom reserved for Slice 2 streaming).
+    pub fn actual_retained_bytes(&self) -> usize {
+        let dir_strs: usize = self.manifest.dirs.iter().map(|d| d.capacity_bytes()).sum();
+        let file_strs: usize = self
+            .manifest
+            .files
+            .iter()
+            .map(|f| f.path.capacity_bytes())
+            .sum();
+        self.manifest.root_name.capacity_bytes()
+            + self.manifest.dirs.capacity() * size_of::<ValidatedRelPath>()
+            + dir_strs
+            + self.manifest.files.capacity() * size_of::<ManifestFileEntry>()
+            + file_strs
+    }
 }
 
 /// Validated pre-consent folder offer metadata (`INV-FS-01`, `INV-PERF-03`).
@@ -99,75 +170,4 @@ impl ValidatedFolderOffer {
             offer_commitment,
         })
     }
-}
-
-/// Encode a validated directory & file listing into the deterministic canonical manifest stream
-/// and return `(canonical_bytes, manifest_hash)`.
-pub fn encode_canonical_manifest(
-    root_name: &ValidatedFileName,
-    dirs: &[ValidatedRelPath],
-    files: &[ManifestFileEntry],
-    cfg: &TransferBudgetConfig,
-) -> Result<(Vec<u8>, [u8; 32]), TransferError> {
-    let total_entries = (dirs.len() as u64)
-        .checked_add(files.len() as u64)
-        .ok_or_else(|| TransferError::BudgetExceeded("folder entry count overflow".into()))?;
-    if total_entries > cfg.max_folder_entries {
-        return Err(TransferError::BudgetExceeded(format!(
-            "folder entry count {total_entries} exceeds max_folder_entries ({})",
-            cfg.max_folder_entries
-        )));
-    }
-    let mut total_bytes = 0u64;
-    for f in files {
-        total_bytes = total_bytes
-            .checked_add(f.size)
-            .ok_or_else(|| TransferError::InvalidFileName("folder total_bytes overflow".into()))?;
-    }
-    let mut out = Vec::new();
-    let header = ManifestHeader {
-        version: PROTOCOL_VERSION_V2,
-        root_name: root_name.as_str().to_owned(),
-        dir_count: dirs.len() as u64,
-        file_count: files.len() as u64,
-        total_bytes,
-    };
-    push_record(&mut out, &header, cfg.max_manifest_bytes)?;
-    for d in dirs {
-        push_record(
-            &mut out,
-            &ManifestDirRecord { path: d.as_str().to_owned() },
-            cfg.max_manifest_bytes,
-        )?;
-    }
-    for f in files {
-        push_record(
-            &mut out,
-            &ManifestFileRecord { path: f.path.as_str().to_owned(), size: f.size },
-            cfg.max_manifest_bytes,
-        )?;
-    }
-    let hash = blake3::derive_key("dropsite-v1-folder-manifest", &out);
-    Ok((out, hash))
-}
-
-fn push_record<T: serde::Serialize>(
-    out: &mut Vec<u8>,
-    rec: &T,
-    max_total: usize,
-) -> Result<(), TransferError> {
-    let enc = encode_cde_bounded(rec, MAX_MANIFEST_RECORD_BYTES)?;
-    let next_len = out
-        .len()
-        .checked_add(4)
-        .and_then(|v| v.checked_add(enc.len()))
-        .ok_or_else(|| TransferError::BudgetExceeded("manifest byte length overflow".into()))?;
-    if next_len > max_total {
-        return Err(TransferError::BudgetExceeded(format!(
-            "encoded manifest exceeds max_manifest_bytes ({max_total})"
-        )));
-    }
-    out.extend_from_slice(&(enc.len() as u32).to_be_bytes());
-    out.extend_from_slice(&enc);
-    Ok(())
 }

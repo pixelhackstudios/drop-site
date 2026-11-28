@@ -7,7 +7,8 @@ use dropsite_protocol::{
     TransferId, TransferMessage,
 };
 use dropsite_transfers::{
-    PinnedSourceFile, check_space_budget, expected_outboard_bytes, same_filesystem,
+    OUTBOARD_TEMP_INODES, PinnedSourceFile, check_inode_budget, check_space_budget,
+    expected_outboard_bytes, same_filesystem,
 };
 use dropsite_transport::{IrohConnection, IrohSendStream};
 
@@ -33,6 +34,7 @@ pub(crate) fn pin_source_for_send(
     if outboard_bytes > 0 {
         let temp_dir = std::env::temp_dir();
         let avail = shared.free_space.available_bytes(&temp_dir)?;
+        let avail_inodes = shared.free_space.available_inodes(&temp_dir);
         let share_fs = shared
             .config
             .receive_dir
@@ -46,6 +48,15 @@ pub(crate) fn pin_source_for_send(
         };
         let floor = shared.budgets.config().min_free_space_bytes;
         check_space_budget(avail, outboard_bytes, reserved, floor)?;
+        if let Some(avail_inodes) = avail_inodes {
+            let reserved_inodes = if share_fs {
+                bsnap.reserved_outboard_inodes.saturating_add(bsnap.reserved_staging_inodes)
+            } else {
+                bsnap.reserved_outboard_inodes
+            };
+            let inode_floor = shared.budgets.config().min_free_inodes;
+            check_inode_budget(avail_inodes, OUTBOARD_TEMP_INODES, reserved_inodes, inode_floor)?;
+        }
     }
     Ok((pinned, outboard_bytes))
 }
@@ -80,18 +91,28 @@ pub(crate) async fn run_post_accept_sender(
     let outboard_permit = if outboard_bytes > 0 {
         let fs = shared.free_space.clone();
         let recv_dir = shared.config.receive_dir.clone();
-        let Ok(Ok((avail, share_fs))) = tokio::task::spawn_blocking(move || {
+        let Ok(Ok((avail, avail_inodes, share_fs))) = tokio::task::spawn_blocking(move || {
             let temp_dir = std::env::temp_dir();
             let avail = fs.available_bytes(&temp_dir)?;
+            let avail_inodes = fs.available_inodes(&temp_dir);
             let shared_fs = recv_dir.as_deref().is_some_and(|r| same_filesystem(&temp_dir, r));
-            Ok::<(u64, bool), dropsite_transfers::TransferError>((avail, shared_fs))
+            Ok::<(u64, Option<u64>, bool), dropsite_transfers::TransferError>((
+                avail,
+                avail_inodes,
+                shared_fs,
+            ))
         })
         .await
         else {
             send_cancel(send, transfer_id, TransferCancelReason::StorageError, setup_timeout).await;
             return TransferState::Cancelled { reason: "OutboardSpaceQueryFailed".into() };
         };
-        match shared.budgets.try_reserve_outboard_with_space(outboard_bytes, avail, share_fs) {
+        match shared.budgets.try_reserve_outboard_with_space_and_inodes(
+            outboard_bytes,
+            avail,
+            avail_inodes,
+            share_fs,
+        ) {
             Ok(p) => Some(p),
             Err(_) => {
                 send_cancel(send, transfer_id, TransferCancelReason::StorageError, setup_timeout).await;

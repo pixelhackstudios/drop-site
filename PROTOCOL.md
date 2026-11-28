@@ -177,8 +177,9 @@ Folder transfers extend M1.2 with metadata-first offers, authenticated post-cons
   - `tree_root = BLAKE3_derive_key("dropsite-v1-folder-tree-root", manifest_hash || bao_root_0 || ... || bao_root_{N-1})`
 
 ### 6.3 Phase-Aware Liveness, Deadlines & Source Consistency
-- **Separate monotonic work units (all rate-limited `1/s`, burst `2`, with hard overall phase deadlines):**
-  - `FolderManifestChunk`: non-empty (`1..=48 KiB`), sequential `seq`, exact `manifest_bytes` match on `is_last == true`; overall deadline `clamp(manifest_bytes / 64 KiB, 60s, 300s)`.
+- **Manifest stream delivery (`FolderManifestChunk`, data-bearing — NOT heartbeat rate-limited):**
+  - `FolderManifestChunk`: non-empty (`1..=48 KiB`), sequential `seq`, exact `manifest_bytes` match on `is_last == true`. Governed by QUIC stream flow control, a `30s` chunk inactivity timeout, and a hard overall manifest-phase deadline `clamp(manifest_bytes / 64 KiB/s, 60s, 300s)` (a maximum `16 MiB` manifest = `342` × `48 KiB` chunks fits comfortably within its `256s` deadline).
+- **Phase liveness heartbeats (separate monotonic work units, rate-limited `1/s`, burst `2`; hard overall phase deadlines below are initial policy candidates subject to Slice 2/3 storage measurements):**
   - `FolderStageProgress { dirs_created }`: Receiver → Sender during `StagingDirs` (`<= dir_count`, strictly increasing); overall deadline `clamp(dir_count / 100, 60s, 600s)`.
   - `FolderPrepareProgress { entry_index, file_hashed_bytes }`: Sender → Receiver during lazy per-file Bao prep in `Streaming` (strictly lexicographically increasing, `>= 16 KiB` step or file end, forbidden once audit begins).
   - `FolderAuditProgress { entries_audited }`: Sender → Receiver during post-stream full tree audit in `Streaming` (`<= file_count + dir_count`, strictly increasing); overall deadline `clamp(total_entries / 200, 60s, 600s)`.

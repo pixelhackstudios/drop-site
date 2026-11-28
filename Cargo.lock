@@ -788,6 +788,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "ciborium",
+ "ciborium-ll",
  "dropsite-identity",
  "ed25519-dalek 2.2.0",
  "serde",

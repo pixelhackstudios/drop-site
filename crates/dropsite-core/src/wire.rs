@@ -12,6 +12,7 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 
 use crate::CoreError;
+use crate::config::FOLDER_TRANSFER_SUPPORTED;
 
 pub use crate::wire_io::{
     connect_ticket_with_timeout, open_bi_with_timeout, read_canonical_cbor_frame, read_cbor_frame,
@@ -24,15 +25,16 @@ pub use crate::wire_io::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HandshakePolicy {
     pub advertise_single_file_transfer: bool,
-    pub advertise_folder_transfer: bool,
+    pub(crate) advertise_folder_transfer: bool,
     pub enable_protocol_v2: bool,
 }
 
 impl HandshakePolicy {
-    pub fn v2(advertise_single_file_transfer: bool, advertise_folder_transfer: bool) -> Self {
+    /// Protocol v2 policy bound to compile-time `FOLDER_TRANSFER_SUPPORTED` (`P1-06`).
+    pub fn v2(advertise_single_file_transfer: bool) -> Self {
         Self {
             advertise_single_file_transfer,
-            advertise_folder_transfer,
+            advertise_folder_transfer: FOLDER_TRANSFER_SUPPORTED,
             enable_protocol_v2: true,
         }
     }
@@ -44,6 +46,10 @@ impl HandshakePolicy {
             enable_protocol_v2: false,
         }
     }
+
+    pub fn advertises_folder_transfer(&self) -> bool {
+        self.advertise_folder_transfer
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -53,15 +59,16 @@ pub struct VerifiedPeerSession {
     pub h_id: [u8; 32],
     pub negotiated_version: u16,
     pub remote_caps: Vec<Capability>,
+    pub local_ext_caps: ExtCapabilitiesV2,
     pub remote_ext_caps: ExtCapabilitiesV2,
 }
 
 impl VerifiedPeerSession {
     /// Returns `true` only when BOTH local and remote peers negotiated `PROTOCOL_VERSION_V2+`
-    /// and support `EXT_CAP_FOLDER_TRANSFER_V1`.
-    pub fn supports_folder_transfer(&self, local_enabled: bool) -> bool {
-        local_enabled
-            && self.negotiated_version >= PROTOCOL_VERSION_V2
+    /// and mutually advertised `EXT_CAP_FOLDER_TRANSFER_V1` in this handshake (`P1-06`).
+    pub fn supports_folder_transfer(&self) -> bool {
+        self.negotiated_version >= PROTOCOL_VERSION_V2
+            && self.local_ext_caps.contains(EXT_CAP_FOLDER_TRANSFER_V1)
             && self.remote_ext_caps.contains(EXT_CAP_FOLDER_TRANSFER_V1)
     }
 }
@@ -77,7 +84,7 @@ pub async fn run_identity_handshake(
         local_tp,
         local_id,
         role,
-        HandshakePolicy::v2(false, false),
+        HandshakePolicy::v2(false),
     )
     .await
 }
@@ -95,7 +102,7 @@ pub async fn run_identity_handshake_with_timeout(
         local_tp,
         local_id,
         role,
-        HandshakePolicy::v2(advertise_single_file_transfer, false),
+        HandshakePolicy::v2(advertise_single_file_transfer),
         deadline,
     )
     .await
@@ -132,7 +139,7 @@ pub async fn run_identity_handshake_with_caps(
         local_tp,
         local_id,
         role,
-        HandshakePolicy::v2(advertise_single_file_transfer, false),
+        HandshakePolicy::v2(advertise_single_file_transfer),
     )
     .await
 }
@@ -240,9 +247,9 @@ pub async fn run_identity_handshake_with_policy(
     };
     verify_identity_proof(&peer_hello, &peer_proof, role.opposite(), &h_id_base)?;
 
-    let (h_session, remote_ext_caps) = if negotiated_version >= PROTOCOL_VERSION_V2 {
+    let (h_session, local_ext_caps, remote_ext_caps) = if negotiated_version >= PROTOCOL_VERSION_V2 {
         let mut my_caps = Vec::new();
-        if policy.advertise_folder_transfer {
+        if policy.advertise_folder_transfer && FOLDER_TRANSFER_SUPPORTED {
             my_caps.push(EXT_CAP_FOLDER_TRANSFER_V1.to_owned());
         }
         let my_ext = ExtCapabilitiesV2 { caps: my_caps };
@@ -263,9 +270,9 @@ pub async fn run_identity_handshake_with_policy(
             HandshakeRole::Responder => (&peer_ext, &my_ext),
         };
         let hs = v2_session_transcript_hash(&h_id_base, init_ext, resp_ext)?;
-        (hs, peer_ext)
+        (hs, my_ext, peer_ext)
     } else {
-        (h_id_base, ExtCapabilitiesV2::default())
+        (h_id_base, ExtCapabilitiesV2::default(), ExtCapabilitiesV2::default())
     };
     let _ = send.finish();
 
@@ -279,6 +286,7 @@ pub async fn run_identity_handshake_with_policy(
         h_id: h_session,
         negotiated_version,
         remote_caps: peer_hello.supported_caps,
+        local_ext_caps,
         remote_ext_caps,
     })
 }

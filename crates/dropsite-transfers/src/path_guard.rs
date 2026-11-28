@@ -79,6 +79,10 @@ impl ValidatedFileName {
         &self.0
     }
 
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.0.capacity()
+    }
+
     /// Escaped representation safe for terminal prompts and diagnostic display.
     pub fn display_escaped(&self) -> String {
         sanitize_terminal_text(&self.0)
@@ -135,6 +139,10 @@ impl ValidatedRelPath {
         &self.0
     }
 
+    pub(crate) fn capacity_bytes(&self) -> usize {
+        self.0.capacity()
+    }
+
     pub fn segments(&self) -> impl Iterator<Item = &str> {
         self.0.split('/')
     }
@@ -175,7 +183,8 @@ pub(crate) fn truncate_utf8_clean(s: &str, max_bytes: usize) -> &str {
     s[..end].trim_end_matches(['.', ' '])
 }
 
-/// Non-clobber collision candidate for regular files (preserves extension, bounds to 255 UTF-8 bytes).
+/// Non-clobber collision candidate for regular files (preserves extension when room permits,
+/// always strictly bounded to `<= 255` UTF-8 bytes and valid per `ValidatedFileName::parse`).
 pub fn candidate_name(desired: &str, idx: u32) -> String {
     if idx == 0 {
         return desired.to_owned();
@@ -187,17 +196,22 @@ pub fn candidate_name(desired: &str, idx: u32) -> String {
         {
             let max_stem = MAX_FILENAME_BYTES - suffix.len() - 1 - ext.len();
             let base = truncate_utf8_clean(stem, max_stem);
-            if base.is_empty() {
-                format!("file{suffix}.{ext}")
-            } else {
-                format!("{base}{suffix}.{ext}")
+            if !base.is_empty() {
+                let cand = format!("{base}{suffix}.{ext}");
+                if cand.len() <= MAX_FILENAME_BYTES && ValidatedFileName::parse(&cand).is_ok() {
+                    return cand;
+                }
             }
+            // P1-08: When multibyte truncation leaves no valid stem alongside a long extension,
+            // fall back to full-name truncation instead of prepending past 255 bytes.
+            candidate_dir_name(desired, idx)
         }
         _ => candidate_dir_name(desired, idx),
     }
 }
 
-/// Non-clobber collision candidate for directories (never splits on `.`, bounds to 255 UTF-8 bytes).
+/// Non-clobber collision candidate for directories (never splits on `.`, strictly bounded to
+/// `<= 255` UTF-8 bytes and valid per `ValidatedFileName::parse`).
 pub fn candidate_dir_name(desired: &str, idx: u32) -> String {
     if idx == 0 {
         return desired.to_owned();
@@ -205,10 +219,15 @@ pub fn candidate_dir_name(desired: &str, idx: u32) -> String {
     let suffix = format!(" ({idx})");
     let max_base = MAX_FILENAME_BYTES.saturating_sub(suffix.len());
     let base = truncate_utf8_clean(desired, max_base);
-    if base.is_empty() {
+    let cand = if base.is_empty() {
         format!("folder{suffix}")
     } else {
         format!("{base}{suffix}")
+    };
+    if cand.len() <= MAX_FILENAME_BYTES && ValidatedFileName::parse(&cand).is_ok() {
+        cand
+    } else {
+        format!("folder{suffix}")
     }
 }
 

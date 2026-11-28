@@ -7,7 +7,9 @@ use dropsite_protocol::{
     TransferCancel, TransferCancelReason, TransferDataHeader, TransferErrorFrame, TransferId,
     TransferMessage, TransferReject, TransferRejectReason,
 };
-use dropsite_transfers::{PendingOfferPermit, StreamAdmissionPermit, same_filesystem};
+use dropsite_transfers::{
+    PendingOfferPermit, SINGLE_FILE_STAGING_OVERHEAD_INODES, StreamAdmissionPermit, same_filesystem,
+};
 use dropsite_transport::{IrohRecvStream, IrohSendStream};
 
 use crate::engine::{RuntimeShared, mutate_snapshot};
@@ -44,11 +46,16 @@ pub(crate) async fn run_post_consent_receiver(
     let dir_for_space = receive_dir.clone();
     let avail_and_shared = tokio::task::spawn_blocking(move || {
         let avail = fs.available_bytes(&dir_for_space)?;
+        let avail_inodes = fs.available_inodes(&dir_for_space);
         let shared_fs = same_filesystem(&dir_for_space, &std::env::temp_dir());
-        Ok::<(u64, bool), dropsite_transfers::TransferError>((avail, shared_fs))
+        Ok::<(u64, Option<u64>, bool), dropsite_transfers::TransferError>((
+            avail,
+            avail_inodes,
+            shared_fs,
+        ))
     })
     .await;
-    let Ok(Ok((avail, share_fs))) = avail_and_shared else {
+    let Ok(Ok((avail, avail_inodes, share_fs))) = avail_and_shared else {
         send_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
         return TransferState::Rejected { reason: "InsufficientStorage".into() };
     };
@@ -57,9 +64,13 @@ pub(crate) async fn run_post_consent_receiver(
         send_reject(send, tid, TransferRejectReason::ResourceLimit, setup_timeout).await;
         return TransferState::Rejected { reason: "ResourceLimit".into() };
     };
-    let Ok(_staging_permit) =
-        shared.budgets.try_reserve_staging_with_space(view.total_bytes, avail, share_fs)
-    else {
+    let Ok(_staging_permit) = shared.budgets.try_reserve_staging_and_inodes(
+        view.total_bytes,
+        SINGLE_FILE_STAGING_OVERHEAD_INODES,
+        avail,
+        avail_inodes,
+        share_fs,
+    ) else {
         send_reject(send, tid, TransferRejectReason::InsufficientStorage, setup_timeout).await;
         return TransferState::Rejected { reason: "InsufficientStorage".into() };
     };

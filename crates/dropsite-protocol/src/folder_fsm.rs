@@ -2,7 +2,7 @@ use crate::ProtocolError;
 use crate::folder_transfer::{
     FolderAccept, FolderAuditProgress, FolderCancel, FolderComplete, FolderErrorFrame,
     FolderFinalizeProgress, FolderManifestChunk, FolderOffer, FolderPrepareProgress, FolderReject,
-    FolderStageProgress, FolderStart, folder_offer_commitment,
+    FolderStageProgress, FolderStart, MAX_MANIFEST_CHUNK_BYTES, folder_offer_commitment,
 };
 use crate::transfer::{
     CompletionDurability, MIN_PREPARE_PROGRESS_STEP_BYTES, TransferCancelReason,
@@ -110,8 +110,11 @@ impl ReceiverFolderFsm {
                 self.expected_manifest_seq, chunk.seq
             )));
         }
-        if chunk.data.is_empty() {
-            return Err(ProtocolError::Violation("empty FolderManifestChunk forbidden".into()));
+        if chunk.data.is_empty() || chunk.data.len() > MAX_MANIFEST_CHUNK_BYTES {
+            return Err(ProtocolError::Violation(format!(
+                "FolderManifestChunk length {} out of bounds (1..={MAX_MANIFEST_CHUNK_BYTES})",
+                chunk.data.len()
+            )));
         }
         let next_total = self
             .received_manifest_bytes

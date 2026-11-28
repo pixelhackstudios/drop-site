@@ -61,11 +61,22 @@ impl Drop for ActiveTransferPermit {
 pub struct StagingSpacePermit {
     pub(crate) inner: Arc<BudgetInner>,
     pub(crate) bytes: u64,
+    pub(crate) inodes: u64,
+}
+impl StagingSpacePermit {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn inodes(&self) -> u64 {
+        self.inodes
+    }
 }
 impl Drop for StagingSpacePermit {
     fn drop(&mut self) {
         let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
         c.staging_bytes = c.staging_bytes.saturating_sub(self.bytes);
+        c.staging_inodes = c.staging_inodes.saturating_sub(self.inodes);
     }
 }
 
@@ -74,33 +85,20 @@ pub struct OutboardSpacePermit {
     pub(crate) bytes: u64,
     pub(crate) inodes: u64,
 }
+impl OutboardSpacePermit {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    pub fn inodes(&self) -> u64 {
+        self.inodes
+    }
+}
 impl Drop for OutboardSpacePermit {
     fn drop(&mut self) {
         let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
         c.outboard_bytes = c.outboard_bytes.saturating_sub(self.bytes);
         c.outboard_inodes = c.outboard_inodes.saturating_sub(self.inodes);
-    }
-}
-
-/// RAII reservation of filesystem inodes for active staging or outboard objects (`INV-PERF-03`).
-pub struct InodeReservationPermit {
-    pub(crate) inner: Arc<BudgetInner>,
-    pub(crate) inodes: u64,
-    pub(crate) is_outboard: bool,
-}
-impl InodeReservationPermit {
-    pub fn inodes(&self) -> u64 {
-        self.inodes
-    }
-}
-impl Drop for InodeReservationPermit {
-    fn drop(&mut self) {
-        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
-        if self.is_outboard {
-            c.outboard_inodes = c.outboard_inodes.saturating_sub(self.inodes);
-        } else {
-            c.staging_inodes = c.staging_inodes.saturating_sub(self.inodes);
-        }
     }
 }
 
@@ -112,6 +110,35 @@ pub struct ManifestMemoryPermit {
 impl ManifestMemoryPermit {
     pub fn bytes(&self) -> usize {
         self.bytes
+    }
+
+    /// Atomically grow this reservation under the owning `ResourceBudgetManager`'s global cap.
+    pub fn try_grow(&mut self, additional_bytes: usize) -> Result<(), crate::TransferError> {
+        if additional_bytes == 0 {
+            return Ok(());
+        }
+        let mut c = self.inner.counters.lock().expect("budget lock poisoned");
+        let next = c.manifest_memory_bytes.checked_add(additional_bytes).ok_or_else(|| {
+            crate::TransferError::BudgetExceeded("manifest memory reservation overflow".into())
+        })?;
+        if next > self.inner.cfg.max_manifest_memory_bytes {
+            return Err(crate::TransferError::BudgetExceeded(
+                "max_manifest_memory_bytes limit reached".into(),
+            ));
+        }
+        let next_self = self.bytes.checked_add(additional_bytes).ok_or_else(|| {
+            crate::TransferError::BudgetExceeded("manifest permit byte overflow".into())
+        })?;
+        c.manifest_memory_bytes = next;
+        self.bytes = next_self;
+        Ok(())
+    }
+}
+impl std::fmt::Debug for ManifestMemoryPermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManifestMemoryPermit")
+            .field("bytes", &self.bytes)
+            .finish()
     }
 }
 impl Drop for ManifestMemoryPermit {

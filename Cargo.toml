@@ -26,6 +26,7 @@ blake3 = "1.8"
 bytes = "1"
 cap-std = "4"
 ciborium = "0.2"
+ciborium-ll = "0.2.2"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
 icu_casemap = "=2.4.0"

@@ -11,10 +11,13 @@ pub mod bao_stream;
 pub mod budget;
 mod budget_config;
 mod budget_permits;
+mod budget_storage;
 pub mod confinement;
 pub mod durability;
 pub mod folder_manifest;
+mod folder_manifest_accounting;
 mod folder_manifest_decode;
+mod folder_manifest_encode;
 pub mod fs;
 pub mod metadata;
 pub mod path_guard;
@@ -37,11 +40,11 @@ pub use budget::{
     ActiveTransferPermit, BudgetSnapshot, BufferPoolPermit, ConnectionPermit,
     DEFAULT_MAX_FOLDER_DEPTH, DEFAULT_MAX_FOLDER_ENTRIES, DEFAULT_MAX_MANIFEST_BYTES,
     DEFAULT_MAX_MANIFEST_MEMORY_BYTES, DEFAULT_MIN_FREE_INODES, FOLDER_STAGING_OVERHEAD_INODES,
-    HashWorkerPermit, InodeReservationPermit, METADATA_OVERHEAD_BYTES_PER_ENTRY,
-    ManifestMemoryPermit, OUTBOARD_TEMP_INODES, OpenFilePermit, OutboardSpacePermit,
-    PendingOfferPermit, ResourceBudgetManager, SINGLE_FILE_STAGING_OVERHEAD_INODES,
-    StagingSpacePermit, StreamAdmissionPermit, TransferBudgetConfig,
-    folder_estimated_staging_bytes, folder_required_inodes,
+    HashWorkerPermit, METADATA_OVERHEAD_BYTES_PER_ENTRY, ManifestMemoryPermit,
+    OUTBOARD_TEMP_INODES, OpenFilePermit, OutboardSpacePermit, PendingOfferPermit,
+    ResourceBudgetManager, SINGLE_FILE_STAGING_OVERHEAD_INODES, StagingSpacePermit,
+    StreamAdmissionPermit, TransferBudgetConfig, folder_estimated_staging_bytes,
+    folder_required_inodes,
 };
 pub use confinement::{
     ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES, STAGED_PAYLOAD_NAME, STAGING_COORD_LOCK_NAME,
@@ -54,9 +57,10 @@ pub use durability::{
     stream_blake3_file,
 };
 pub use folder_manifest::{
-    CanonicalFolderManifest, ManifestFileEntry, StreamingManifestDecoder,
-    UNICODE_CASEFOLD_POLICY_VERSION, ValidatedFolderOffer, canonical_caseless_key,
-    encode_canonical_manifest, normalized_collision_path,
+    BudgetedFolderManifest, CanonicalFolderManifest, CanonicalManifestEncoder, ManifestFileEntry,
+    StreamingManifestDecoder, UNICODE_CASEFOLD_POLICY_VERSION, ValidatedFolderOffer,
+    canonical_caseless_key, compute_manifest_digest, encode_canonical_manifest_budgeted,
+    normalized_collision_path,
 };
 pub use fs::{
     FileIdentity, FreeSpaceProvider, MockFreeSpaceProvider, OsFreeSpaceProvider, TransferDataSink,
