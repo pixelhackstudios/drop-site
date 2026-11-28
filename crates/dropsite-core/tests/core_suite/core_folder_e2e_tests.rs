@@ -61,6 +61,11 @@ async fn test_e2e_folder_transfers_empty_nested_large_unicode_collision_and_egre
         receive_dir: Some(recv_dir.path().to_path_buf()),
         ..cfg_a.clone()
     };
+    // Progress coalesces every 50 ms. Throttle source reads (10 ms per 256 KiB
+    // slab) so the 3 MiB stream spans several intervals on any runner instead
+    // of depending on host throughput.
+    let mut cfg_a = cfg_a;
+    cfg_a.stream_io_fault_hooks.read_delay_ms = 10;
     let core_a = start_core_with_config(id_a, trust_a, cfg_a).await.unwrap();
     let core_b = start_core_with_config(id_b, trust_b, cfg_b).await.unwrap();
     assert_eq!(fs::read_dir(recv_dir.path()).unwrap().count(), 0);

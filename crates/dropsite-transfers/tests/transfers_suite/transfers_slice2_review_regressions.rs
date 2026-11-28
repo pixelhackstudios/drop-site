@@ -293,12 +293,13 @@ fn test_p1_04_pre_commit_abandonment_crash_at_every_cleanup_boundary() {
             "sub/f.txt",
             b"cancel-me",
         );
+        // Cancel once every directory is synced, so the cancel lands in the
+        // pre-rename window where the cleanup crash hooks apply. A timer-based
+        // cancel raced slow directory syncs (macOS `F_FULLFSYNC`) and took the
+        // earlier, unhooked cancel path.
         let cancel_ref = Arc::new(AtomicBool::new(false));
-        let cancel_bg = cancel_ref.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(25));
-            cancel_bg.store(true, Ordering::SeqCst);
-        });
+        let cancel_on_sync = cancel_ref.clone();
+        let dirs_to_sync = manifest.dirs().len() as u64 + 1;
         let res = finalize_folder_durable_with_hooks(
             &root,
             staged,
@@ -313,7 +314,11 @@ fn test_p1_04_pre_commit_abandonment_crash_at_every_cleanup_boundary() {
                 pre_commit_cleanup_hooks: *cleanup_hooks,
                 ..Default::default()
             },
-            |_| {},
+            move |synced| {
+                if synced == dirs_to_sync {
+                    cancel_on_sync.store(true, Ordering::SeqCst);
+                }
+            },
         );
         assert!(
             res.is_err(),

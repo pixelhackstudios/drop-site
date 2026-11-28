@@ -47,7 +47,7 @@ Windows and macOS have not executed this tree.
 | J / R-03 | Implemented | Core `resume_lifecycle.rs` | Startup sweep inside `start_core`; periodic sweep every 30 s; immediate sweep after local revocation. Tests: discard, live expiry, revocation and re-pairing, failed discard, receiver cancel | None locally |
 | K / R-05 | Implemented | `CoreSnapshot::resumable_transfers`, `CoreCommand::{RetryTransfer, DiscardResumable}`; CLI `resumable`, `retry`, `discard` | `wt-k-cli-suite`; process tests below | None locally |
 | L / R-06 | Implemented | `apps/cli/tests/cli_suite/cli_resume_process_tests.rs` | `wt-l-cli-process-3`, `wt-m-cli-process`: separate CLI processes, SIGKILL of both peers, persistent keystore and trust, exact repair, byte-for-byte output, no remaining records or stages. Receiver exit at four checkpoint boundaries resumes from the expected durable prefix | Physical power loss not performed |
-| M | Implemented, not natively verified | identity `trust_sync.rs`; Linux gates removed from `FILE_RESUME_SUPPORTED` and resume tests | Linux only. Run 46178095887 (at `af9e313`) failed Windows and macOS on missing generations | Native CI on Windows and macOS (D1) |
+| M | Implemented; native resume suites pass | identity `trust_sync.rs`; Linux gates removed from `FILE_RESUME_SUPPORTED` and resume tests | CI run [46185208851](https://github.com/pixelhackstudios/drop-site/actions/runs/46185208851) at `9d4f8c5`: Windows job passed entirely, including all 24 resume tests and the separate-process CLI tests. macOS passed the same 24 resume tests | macOS and Ubuntu each failed one pre-existing timing-dependent test (below); binaries after the failure did not run there. Rerun needed on the exact candidate |
 | N | Passing locally | Workspace | `wt-final-2-check`, `wt-final-2-test`, `wt-final-2-lint` all exit 0 on the final working tree | Native CI |
 | Release gate | Disabled | `config.rs` `FILE_RESUME_SUPPORTED`; features `unreleased-file-resume`, `resume-test-hooks`; `scripts/check_repo.py` | `wt-release-gate-normal-*` carry neither feature; `wt-test-gate-dev-*` carry both | Activation after acceptance |
 
@@ -75,11 +75,29 @@ about 1.6 s at 2 MiB/s, 4 s at 1 MiB/s and 41 s at 100 KiB/s. No approved
 threshold exists for a time trigger (D3). The 256 MiB peak RSS figures are
 whole-process values for two Cores in one test process.
 
+## Native CI at `9d4f8c5`
+
+Governance and Windows passed. Two non-resume tests failed, neither in earlier
+CI history:
+
+- macOS `test_p1_04_pre_commit_abandonment_crash_at_every_cleanup_boundary`:
+  its 25 ms timer cancel can land during slow `F_FULLFSYNC` directory syncs,
+  where finalize takes the earlier unhooked cancel path and returns `Ok`.
+  Nothing is published, so the product behavior is correct. The test now cancels from the
+  sync-progress callback once every directory is synced.
+- Ubuntu `test_e2e_folder_transfers_empty_nested_large_unicode_collision_and_egress`:
+  it requires progress events, which coalesce every 50 ms, for a 3 MiB folder,
+  so it depends on host throughput. The test now throttles source reads to
+  10 ms per 256 KiB slab.
+
+Neither reproduced locally in 15 isolated or 6 full-suite runs pinned to two
+CPUs; the fixes pass 16 of 16 pinned repeats and the gates `wt-ci1-fix-check`,
+`wt-ci1-fix-test`, `wt-ci1-fix-lint`. They are uncommitted.
+
 ## Owner decisions and blockers
 
-- **D1, blocker:** native Windows and macOS execution needs the tree committed
-  and pushed for production CI. Commits and pushes require explicit
-  authorization.
+- **D1, blocker:** a full green three-platform run needs the two test fixes
+  committed and pushed. Commits and pushes require explicit authorization.
 - **D2:** Windows trust records use `FlushFileBuffers` before and after rename.
   Unprivileged NTFS has no directory flush, so power loss can roll back a trust
   replacement, including a revocation. This follows `INV-FS-03` and is stated in
