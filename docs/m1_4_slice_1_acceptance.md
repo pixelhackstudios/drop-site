@@ -1,8 +1,9 @@
 # M1.4 Slice 1 acceptance inventory
 
-Status: open. Review base `42d874809938acb0c317d11db4bf459d835f0d95`; last
-commit `2a4a1f0d4fbb3ec212dd9b7972bdbb574b78f639`. The recovery work below is
-uncommitted on local `main`. The release capability remains disabled.
+Status: open pending owner decisions and independent review. Review base
+`42d874809938acb0c317d11db4bf459d835f0d95`; verified candidate
+`7249f2d023fd28f288228403255977b727c2ea94` (local gates and three-platform
+production CI green). The release capability remains disabled.
 
 This inventory applies the corrective directive and independent review alongside
 [the approved spike contract](../spikes/transfer-resume/README.md), the
@@ -27,7 +28,7 @@ Routine tests use `tempfile` under `/tmp`, which is **tmpfs** on this host, so
 their durability syncs never reach a disk. Earlier entries in this inventory
 described that context as ext4; that was incorrect. Measurements ran with
 `TMPDIR` on ext4 (`/dev/nvme0n1p2`), and each result line names its file system.
-Windows and macOS have not executed this tree.
+Native Windows and macOS results come from production CI at `7249f2d`.
 
 ## Requirements
 
@@ -47,8 +48,8 @@ Windows and macOS have not executed this tree.
 | J / R-03 | Implemented | Core `resume_lifecycle.rs` | Startup sweep inside `start_core`; periodic sweep every 30 s; immediate sweep after local revocation. Tests: discard, live expiry, revocation and re-pairing, failed discard, receiver cancel | None locally |
 | K / R-05 | Implemented | `CoreSnapshot::resumable_transfers`, `CoreCommand::{RetryTransfer, DiscardResumable}`; CLI `resumable`, `retry`, `discard` | `wt-k-cli-suite`; process tests below | None locally |
 | L / R-06 | Implemented | `apps/cli/tests/cli_suite/cli_resume_process_tests.rs` | `wt-l-cli-process-3`, `wt-m-cli-process`: separate CLI processes, SIGKILL of both peers, persistent keystore and trust, exact repair, byte-for-byte output, no remaining records or stages. Receiver exit at four checkpoint boundaries resumes from the expected durable prefix | Physical power loss not performed |
-| M | Implemented; native resume suites pass | identity `trust_sync.rs`; Linux gates removed from `FILE_RESUME_SUPPORTED` and resume tests | CI run [46185208851](https://github.com/pixelhackstudios/drop-site/actions/runs/46185208851) at `9d4f8c5`: Windows job passed entirely, including all 24 resume tests and the separate-process CLI tests. macOS passed the same 24 resume tests | macOS and Ubuntu each failed one pre-existing timing-dependent test (below); binaries after the failure did not run there. Rerun needed on the exact candidate |
-| N | Passing locally | Workspace | `wt-final-2-check`, `wt-final-2-test`, `wt-final-2-lint` all exit 0 on the final working tree | Native CI |
+| M | Natively verified in CI | identity `trust_sync.rs`; Linux gates removed from `FILE_RESUME_SUPPORTED` and resume tests | CI run [46187984483](https://github.com/pixelhackstudios/drop-site/actions/runs/46187984483) at `7249f2d`: governance, Ubuntu, Windows and macOS passed; each platform ran all 24 resume tests, including the separate-process CLI tests | macOS mDNS discovery stays an existing non-blocking diagnostic (Local Network Privacy on headless runners). Physical power loss untested |
+| N | Passing locally and in native CI | Workspace | `wt-ci1-fix-check`, `wt-ci1-fix-test`, `wt-ci1-fix-lint`; CI run 46187984483 at `7249f2d` | None |
 | Release gate | Disabled | `config.rs` `FILE_RESUME_SUPPORTED`; features `unreleased-file-resume`, `resume-test-hooks`; `scripts/check_repo.py` | `wt-release-gate-normal-*` carry neither feature; `wt-test-gate-dev-*` carry both | Activation after acceptance |
 
 Fixed in passing: the receiver and folder finalizer authorization early return
@@ -96,8 +97,6 @@ CPUs; the fixes pass 16 of 16 pinned repeats and the gates `wt-ci1-fix-check`,
 
 ## Owner decisions and blockers
 
-- **D1, blocker:** a full green three-platform run needs the two test fixes
-  committed and pushed. Commits and pushes require explicit authorization.
 - **D2:** Windows trust records use `FlushFileBuffers` before and after rename.
   Unprivileged NTFS has no directory flush, so power loss can roll back a trust
   replacement, including a revocation. This follows `INV-FS-03` and is stated in
