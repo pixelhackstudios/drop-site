@@ -1,4 +1,4 @@
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::File;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
@@ -113,8 +113,14 @@ fn final_path_for_raw_handle(handle: HANDLE) -> Result<PathBuf, TransferError> {
     Ok(PathBuf::from(OsString::from_wide(&buf[..written as usize])))
 }
 
-/// Shared handle-relative atomic no-clobber rename using `FILE_RENAME_INFO.RootDirectory = root_dir`
-/// and a validated single-component `dst_name` (zero source/destination pathname reconstruction).
+/// Atomic no-clobber rename into pinned `root_dir` (`P1-05`, `P1-09`).
+///
+/// Win32 `SetFileInformationByHandle(FileRenameInfo / FileRenameInfoEx)` rejects a non-null
+/// `FILE_RENAME_INFO.RootDirectory` handle with `ERROR_INVALID_PARAMETER` (only native
+/// `NtSetInformationFile` accepts a relative `RootDirectory`). Resolve the kernel-canonical `\\?\`
+/// path of pinned `root_dir` (opened without `FILE_SHARE_DELETE` so neither `root_dir` nor any
+/// ancestor can be renamed or deleted while held) and append validated single-component `dst_name`
+/// with `RootDirectory = NULL`.
 #[allow(unsafe_code)]
 pub(crate) fn execute_handle_relative_rename_noreplace(
     src_handle: &File,
@@ -122,25 +128,27 @@ pub(crate) fn execute_handle_relative_rename_noreplace(
     dst_name: &str,
 ) -> Result<RenameOutcome, TransferError> {
     validate_single_component(dst_name)?;
-    let wide_dst: Vec<u16> = OsStr::new(dst_name).encode_wide().collect();
+    let canonical_root = final_path_for_dir(root_dir)?;
+    let dst_path = canonical_root.join(dst_name);
+    let wide_dst: Vec<u16> = dst_path.as_os_str().encode_wide().collect();
     let name_bytes = wide_dst
         .len()
         .checked_mul(2)
         .and_then(|n| u32::try_from(n).ok())
-        .ok_or_else(|| TransferError::InvalidFileName("destination name too long".into()))?;
+        .ok_or_else(|| TransferError::InvalidFileName("destination path too long".into()))?;
 
     let header_size = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
     let total_size = header_size + (wide_dst.len() + 1) * 2;
     let mut backing = vec![0u64; total_size.div_ceil(8).max(8)];
 
     // SAFETY: `backing` is 8-byte aligned (>= align_of::<FILE_RENAME_INFO>()) and has length
-    // >= `total_size` bytes. `RootDirectory` is a live pinned directory handle opened with
-    // add/traverse rights, and `FileName` is a validated single relative component with `Flags = 0`
-    // / `ReplaceIfExists = false` (atomic no-clobber).
+    // >= `total_size` bytes. `RootDirectory = NULL` with canonical `\\?\` destination path
+    // resolved from pinned `root_dir` (locked without `FILE_SHARE_DELETE`). `Flags = 0` /
+    // `ReplaceIfExists = false` guarantees atomic no-clobber semantics.
     let ok = unsafe {
         let info_ptr = backing.as_mut_ptr().cast::<FILE_RENAME_INFO>();
         (*info_ptr).Anonymous = FILE_RENAME_INFO_0 { Flags: 0 };
-        (*info_ptr).RootDirectory = root_dir.as_raw_handle() as HANDLE;
+        (*info_ptr).RootDirectory = std::ptr::null_mut();
         (*info_ptr).FileNameLength = name_bytes;
         let dst_name_ptr = std::ptr::addr_of_mut!((*info_ptr).FileName).cast::<u16>();
         std::ptr::copy_nonoverlapping(wide_dst.as_ptr(), dst_name_ptr, wide_dst.len());
