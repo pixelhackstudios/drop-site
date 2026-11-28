@@ -30,6 +30,22 @@ Use established, audited cryptographic primitives only:
   - Windows: Credential Manager / DPAPI (unverified on Linux host; requires Windows hardware verification).
 - **Unavailable Keyring Policy:** If no OS keyring is available (e.g., headless Linux), DropSite must never silently write unencrypted keys to disk. Require either a passphrase-encrypted local keystore or an explicit ephemeral/test mode.
 
+### Persistent device trust
+
+- The file-backed store serializes reads, mutations, and legacy migration under
+  a stable profile lock. Each operation reads the current records from disk.
+  Processes accessing the same profile must use the same lock protocol.
+- Revocation publishes a pending intent before replacing trust records. Readers
+  deny devices with pending intents. If replacement or synchronization fails, retry
+  revocation to complete it. A write failure before the intent can be persisted
+  denies trust for that device within the requesting process. Other processes
+  and restarts can observe only an intent or revocation that reached storage.
+- Linux resume authorization requires file and parent-directory synchronization.
+  macOS and Windows retain ordinary trust operations and withhold resume trust
+  generations until their durability contracts are established. Hardware
+  power-loss testing remains outstanding.
+
+
 ## 4. `unsafe` Rust Policy
 
 - `#![forbid(unsafe_code)]` is mandatory in `dropsite-identity`, `dropsite-protocol`, and `dropsite-core`.

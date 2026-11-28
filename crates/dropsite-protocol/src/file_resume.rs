@@ -120,7 +120,7 @@ mod tests {
 
     #[test]
     fn attempt_commitment_binds_the_session_attempt_content_and_ranges() {
-        let mut accepted = FileResumeCommitment {
+        let accepted = FileResumeCommitment {
             id: FileResumeId([1; 16]),
             sender: DeviceId::from_ed25519_bytes([2; 32]),
             receiver: DeviceId::from_ed25519_bytes([3; 32]),
@@ -132,6 +132,32 @@ mod tests {
         let missing = [MissingFileRange { start: 0, end: 4 }];
         let original =
             file_resume_attempt_commitment(&[6; 32], attempt, &accepted, &missing).unwrap();
+        let hex: String = original.iter().map(|byte| format!("{byte:02x}")).collect();
+        assert_eq!(
+            hex,
+            "bfb0391d60815403c67d72084f9a6cf74ef024e52da3b0fdfca948bb788f8873"
+        );
+        let mutations: [fn(&mut FileResumeCommitment); 5] = [
+            |record| record.id.0[0] ^= 1,
+            |record| record.sender = DeviceId::from_ed25519_bytes([9; 32]),
+            |record| record.receiver = DeviceId::from_ed25519_bytes([9; 32]),
+            |record| record.file_name.push('x'),
+            |record| record.bao_root[0] ^= 1,
+        ];
+        for mutate in mutations {
+            let mut changed = accepted.clone();
+            mutate(&mut changed);
+            assert_ne!(
+                original,
+                file_resume_attempt_commitment(&[6; 32], attempt, &changed, &missing).unwrap()
+            );
+        }
+        let mut resized = accepted.clone();
+        resized.total_bytes += 1;
+        assert_ne!(
+            file_resume_attempt_commitment(&[6; 32], attempt, &accepted, &[]).unwrap(),
+            file_resume_attempt_commitment(&[6; 32], attempt, &resized, &[]).unwrap(),
+        );
         assert_ne!(
             original,
             file_resume_attempt_commitment(&[7; 32], attempt, &accepted, &missing).unwrap()
@@ -144,11 +170,6 @@ mod tests {
         assert_ne!(
             original,
             file_resume_attempt_commitment(&[6; 32], attempt, &accepted, &[]).unwrap()
-        );
-        accepted.bao_root[0] ^= 1;
-        assert_ne!(
-            original,
-            file_resume_attempt_commitment(&[6; 32], attempt, &accepted, &missing).unwrap()
         );
     }
 }

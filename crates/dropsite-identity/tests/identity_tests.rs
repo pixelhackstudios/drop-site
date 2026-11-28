@@ -107,6 +107,7 @@ fn test_trust_store_device_specific_persistence_and_revocation() {
 }
 
 #[test]
+#[cfg(target_os = "linux")]
 fn trust_generation_survives_reopen_and_changes_after_repairing() {
     #[derive(serde::Serialize)]
     struct LegacyTrustFile {
@@ -158,4 +159,77 @@ fn trust_generation_survives_reopen_and_changes_after_repairing() {
             .unwrap(),
         Some(renewed)
     );
+}
+
+fn trusted_record(label: &str) -> TrustedDeviceRecord {
+    let identity = LocalIdentity::generate(label).unwrap();
+    TrustedDeviceRecord {
+        device_id: identity.device_id(),
+        user_id: identity.user_id(),
+        device_label: label.into(),
+        trusted_at_unix: 1,
+    }
+}
+
+#[test]
+fn independently_opened_trust_stores_observe_revocations_and_merge_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("trust.cbor");
+    let listener = FileTrustStore::open(&path).unwrap();
+    let revoked = trusted_record("revoked");
+    let other = trusted_record("other");
+    listener.trust_device(revoked.clone()).unwrap();
+    let cli = FileTrustStore::open(&path).unwrap();
+    assert!(cli.revoke_device(&revoked.device_id).unwrap());
+    assert!(!listener.is_trusted(&revoked.device_id).unwrap());
+    cli.trust_device(other.clone()).unwrap();
+    assert!(listener.is_trusted(&other.device_id).unwrap());
+    listener.trust_device(trusted_record("third")).unwrap();
+    assert!(cli.is_trusted(&other.device_id).unwrap());
+    assert!(!cli.is_trusted(&revoked.device_id).unwrap());
+}
+
+#[test]
+fn failed_trust_replacement_leaves_revocation_pending_and_retryable() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("trust.cbor");
+    let store = FileTrustStore::open(&path).unwrap();
+    let peer = trusted_record("peer");
+    store.trust_device(peer.clone()).unwrap();
+    let obstruction = path.with_extension("trust.tmp");
+    std::fs::create_dir(&obstruction).unwrap();
+    assert!(store.revoke_device(&peer.device_id).is_err());
+    assert!(!store.is_trusted(&peer.device_id).unwrap());
+    assert!(
+        !FileTrustStore::open(&path)
+            .unwrap()
+            .is_trusted(&peer.device_id)
+            .unwrap()
+    );
+    std::fs::remove_dir(obstruction).unwrap();
+    assert!(store.revoke_device(&peer.device_id).unwrap());
+    assert!(
+        !FileTrustStore::open(&path)
+            .unwrap()
+            .is_trusted(&peer.device_id)
+            .unwrap()
+    );
+}
+
+#[test]
+fn failed_journal_write_denies_trust_for_other_instances_in_the_process() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("trust.cbor");
+    let store = FileTrustStore::open(&path).unwrap();
+    let peer = trusted_record("peer");
+    store.trust_device(peer.clone()).unwrap();
+    let obstruction = path.with_extension("trust.revocations.tmp");
+    std::fs::create_dir(&obstruction).unwrap();
+    assert!(store.revoke_device(&peer.device_id).is_err());
+    drop(store);
+
+    let reopened = FileTrustStore::open(&path).unwrap();
+    assert!(!reopened.is_trusted(&peer.device_id).unwrap());
+    std::fs::remove_dir(obstruction).unwrap();
+    assert!(reopened.revoke_device(&peer.device_id).unwrap());
 }
