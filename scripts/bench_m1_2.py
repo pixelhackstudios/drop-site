@@ -21,7 +21,16 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BIN = REPO_ROOT / "target" / "release" / "dropsite-cli"
 WORK = REPO_ROOT / "target" / "bench_m1_2_tmp"
 PASS = "m12-bench-pass"
+STAGING_COORD_LOCK_NAME = ".staging.lock"
 CLK_TCK = os.sysconf(os.sysconf_names["SC_CLK_TCK"]) if hasattr(os, "sysconf") else 100
+
+
+def staging_leftovers(recv_dir: Path) -> list[Path]:
+    """Return leftover staging entries, excluding the intentionally persistent `.staging.lock`."""
+    staging_dir = recv_dir / ".dropsite-staging"
+    if not staging_dir.exists():
+        return []
+    return [p for p in staging_dir.iterdir() if p.name != STAGING_COORD_LOCK_NAME]
 
 
 def read_proc_metrics(pid: int) -> tuple[float, float]:
@@ -148,8 +157,8 @@ def run_single_size(binary: Path, env: dict, dir_a: Path, dir_b: Path, src_dir: 
     dst_file = recv_dir / fname
     assert dst_file.stat().st_size == size_mib * 1024 * 1024
     assert sha256_file(dst_file) == expected_sha
-    leftovers = list((recv_dir / ".dropsite-staging").iterdir())
-    assert len(leftovers) == 0
+    leftovers = staging_leftovers(recv_dir)
+    assert len(leftovers) == 0, f"unexpected staging leftovers: {[p.name for p in leftovers]}"
     e2e = t_send_done - t_start
     dst_file.unlink()
     if size_mib >= 1024:
@@ -195,8 +204,7 @@ def run_cancel_case(binary: Path, env: dict, dir_a: Path, dir_b: Path, src_dir: 
     rproc.terminate()
     rproc.wait(timeout=5)
     leftover_files = [p.name for p in recv_cancel.iterdir() if p.name != ".dropsite-staging"]
-    staging_dir = recv_cancel / ".dropsite-staging"
-    staging_left = list(staging_dir.iterdir()) if staging_dir.exists() else []
+    staging_left = staging_leftovers(recv_cancel)
     return {
         "observed_phase_at_cancel": observed_phase, "observed_bytes_at_cancel": observed_bytes,
         "sender_exit_code": sproc.returncode, "sender_cancel_ms": round((t_s_exit - t_sig) * 1000.0, 1),
@@ -231,8 +239,8 @@ def run_concurrent_case(binary: Path, env: dict, dir_a: Path, dir_b: Path, src_d
     rproc.wait(timeout=5)
     files = sorted([p for p in recv_conc.iterdir() if p.is_file()])
     assert len(files) == 2 and all(sha256_file(f) == sha_256 for f in files)
-    staging_left = list((recv_conc / ".dropsite-staging").iterdir())
-    assert len(staging_left) == 0
+    staging_left = staging_leftovers(recv_conc)
+    assert len(staging_left) == 0, f"unexpected staging leftovers: {[p.name for p in staging_left]}"
     return {
         "total_mib": 512, "wall_secs": round(t1 - t0, 3),
         "aggregate_throughput_mib_s": round(512.0 / (t1 - t0), 1),
