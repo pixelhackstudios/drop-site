@@ -156,7 +156,7 @@ fn test_16_thread_concurrent_folder_publication_file_collision_and_255_byte_root
     let recv_dir = tmp.path().join("recv");
     let root = Arc::new(ConfinedReceiveRoot::open(&recv_dir).unwrap());
     let budgets = ResourceBudgetManager::new(TransferBudgetConfig {
-        max_open_files: 64,
+        max_open_files: 128,
         ..TransferBudgetConfig::default()
     });
 
@@ -203,12 +203,13 @@ fn test_16_thread_concurrent_folder_publication_file_collision_and_255_byte_root
                     &key,
                     budgets_c.try_acquire_open_file().unwrap(),
                     budgets_c.try_acquire_open_file().unwrap(),
+                    budgets_c.try_acquire_open_file().unwrap(),
                 )
                 .unwrap();
             let cancel = AtomicBool::new(false);
             let out = finalize_folder_durable(
                 &root_c, staged, &manifest, [0xAA; 32], &[],
-                DurabilityLevel::FullDirectoryAndFileSync, &cancel, |_| {},
+                DurabilityLevel::FullDirectoryAndFileSync, &budgets_c, &cancel, |_| {},
             )
             .unwrap();
             match out {
@@ -238,12 +239,15 @@ fn test_16_thread_concurrent_folder_publication_file_collision_and_255_byte_root
 
     // Chained rollback diagnostic (`Sec 4`): duplicate staging_key creation fails cleanly.
     let key = "0000000000000000000000000000cafe";
+    let p0 = budgets.try_acquire_open_file().unwrap();
     let p1 = budgets.try_acquire_open_file().unwrap();
     let p2 = budgets.try_acquire_open_file().unwrap();
-    let live = root.create_staged_folder_transfer(key, p1, p2).unwrap();
+    let live = root.create_staged_folder_transfer(key, p0, p1, p2).unwrap();
+    assert_eq!(budgets.snapshot().active_open_files, 3);
     assert!(
         root.create_staged_folder_transfer(
             key,
+            budgets.try_acquire_open_file().unwrap(),
             budgets.try_acquire_open_file().unwrap(),
             budgets.try_acquire_open_file().unwrap(),
         )
@@ -259,7 +263,7 @@ fn test_16_thread_cold_receive_root_open_and_staging_coord_lock_race() {
     let recv_dir = Arc::new(tmp.path().join("cold-recv"));
     let barrier = Arc::new(std::sync::Barrier::new(16));
     let budgets = ResourceBudgetManager::new(TransferBudgetConfig {
-        max_open_files: 64,
+        max_open_files: 128,
         ..TransferBudgetConfig::default()
     });
     let mut handles = Vec::new();
@@ -274,6 +278,7 @@ fn test_16_thread_cold_receive_root_open_and_staging_coord_lock_race() {
             let staged = root
                 .create_staged_folder_transfer(
                     &key,
+                    b.try_acquire_open_file().unwrap(),
                     b.try_acquire_open_file().unwrap(),
                     b.try_acquire_open_file().unwrap(),
                 )

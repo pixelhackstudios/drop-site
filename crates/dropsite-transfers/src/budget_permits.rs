@@ -188,6 +188,7 @@ impl OpenFilePermit {
             ));
         }
         c.open_files += 1;
+        c.peak_open_files = c.peak_open_files.max(c.open_files);
         Ok(Self { inner: self.inner.clone() })
     }
 }

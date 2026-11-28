@@ -1,12 +1,13 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use cap_std::ambient_authority;
-use cap_std::fs::{Dir, OpenOptions};
+use cap_std::fs::Dir;
 
 use crate::platform::{
-    DurabilityLevel, RenameOutcome, atomic_rename_noreplace, available_bytes_for_dir,
-    sync_dir_handle, verify_staging_dir_security,
+    DurabilityLevel, OpenRwOutcome, RenameOutcome, atomic_rename_noreplace,
+    available_bytes_for_dir, open_child_dir_nofollow, open_child_file_create_new_nofollow,
+    open_child_file_nofollow, open_child_file_rw_nofollow, open_receive_root_dir, sync_dir_handle,
+    verify_staging_dir_security,
 };
 use crate::{FileIdentity, OpenFilePermit, TransferError};
 
@@ -16,13 +17,15 @@ pub const STAGING_LOCK_NAME: &str = "staging.lock";
 pub const STAGING_COORD_LOCK_NAME: &str = ".staging.lock";
 pub const MAX_COLLISION_SUFFIXES: u32 = 10_000;
 
-/// Pinned-handle confined receive directory (`INV-FS-02`).
+/// Pinned-handle confined receive directory (`INV-FS-02`, `P1-05`).
 /// All staging, journal, finalization, directory sync, and cleanup operations execute strictly
-/// relative to pinned `cap_std::fs::Dir` handles (never path-only preflight checks).
+/// relative to pinned `cap_std::fs::Dir` handles with no-follow and identity verification.
 pub struct ConfinedReceiveRoot {
     root_path: PathBuf,
     root_dir: Dir,
+    root_identity: FileIdentity,
     staging_dir: Dir,
+    staging_identity: FileIdentity,
 }
 
 /// Exclusive staged transfer directory, kernel liveness lock (`P1-17`), and payload file inside
@@ -56,43 +59,15 @@ impl ConfinedReceiveRoot {
             }
         }
 
-        let root_dir = Dir::open_ambient_dir(root, ambient_authority())
-            .map_err(|e| TransferError::Io(format!("open confined receive_dir failed: {e}")))?;
+        let (root_dir, root_ev) = open_receive_root_dir(root)?;
 
         let mut created_staging = false;
-        match root_dir.symlink_metadata(STAGING_DIR_NAME) {
-            Ok(meta) => {
-                if meta.is_symlink() || !meta.is_dir() {
-                    return Err(TransferError::Io(
-                        "hostile .dropsite-staging entry (symlink or non-directory)".into(),
-                    ));
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                match create_dir_restricted_raw(&root_dir, STAGING_DIR_NAME) {
-                    Ok(()) => created_staging = true,
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                        // Another concurrent transfer created `.dropsite-staging` first;
-                        // re-verify it is a real directory (not a symlink) before opening.
-                        let meta = root_dir.symlink_metadata(STAGING_DIR_NAME).map_err(|e2| {
-                            TransferError::Io(format!("re-inspect .dropsite-staging failed: {e2}"))
-                        })?;
-                        if meta.is_symlink() || !meta.is_dir() {
-                            return Err(TransferError::Io(
-                                "hostile .dropsite-staging entry (symlink or non-directory)".into(),
-                            ));
-                        }
-                    }
-                    Err(e) => {
-                        return Err(TransferError::Io(format!(
-                            "create restricted dir {STAGING_DIR_NAME} failed: {e}"
-                        )));
-                    }
-                }
-            }
+        match create_dir_restricted_raw(&root_dir, STAGING_DIR_NAME) {
+            Ok(()) => created_staging = true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => {
                 return Err(TransferError::Io(format!(
-                    "inspect .dropsite-staging failed: {e}"
+                    "create restricted dir {STAGING_DIR_NAME} failed: {e}"
                 )));
             }
         }
@@ -101,22 +76,31 @@ impl ConfinedReceiveRoot {
             let _ = sync_dir_handle(&root_dir)?;
         }
 
-        let staging_dir = root_dir
-            .open_dir(STAGING_DIR_NAME)
-            .map_err(|e| TransferError::Io(format!("open pinned staging dir failed: {e}")))?;
+        let (staging_dir, staging_ev) =
+            open_child_dir_nofollow(&root_dir, STAGING_DIR_NAME, Some(root_ev.identity)).map_err(
+                |e| {
+                    TransferError::Io(format!(
+                        "hostile .dropsite-staging entry (symlink, reparse point, or non-directory): {e}"
+                    ))
+                },
+            )?;
         verify_staging_dir_security(&staging_dir)?;
-        let _ = crate::staging_lock::open_or_create_coord_lock_file(&staging_dir)?;
+        let _ = crate::staging_lock::open_or_create_coord_lock_file(&staging_dir, staging_ev.identity)?;
 
         Ok(Self {
             root_path: root.to_path_buf(),
             root_dir,
+            root_identity: root_ev.identity,
             staging_dir,
+            staging_identity: staging_ev.identity,
         })
     }
 
     pub fn root_path(&self) -> &Path { &self.root_path }
     pub fn root_dir(&self) -> &Dir { &self.root_dir }
+    pub fn root_identity(&self) -> FileIdentity { self.root_identity }
     pub fn staging_dir(&self) -> &Dir { &self.staging_dir }
+    pub fn staging_identity(&self) -> FileIdentity { self.staging_identity }
     pub fn available_bytes(&self) -> Result<u64, TransferError> { available_bytes_for_dir(&self.root_dir, &self.root_path) }
     pub fn sync_root_dir(&self) -> Result<DurabilityLevel, TransferError> { sync_dir_handle(&self.root_dir) }
     pub fn sync_staging_dir(&self) -> Result<DurabilityLevel, TransferError> { sync_dir_handle(&self.staging_dir) }
@@ -124,8 +108,7 @@ impl ConfinedReceiveRoot {
     /// Create an isolated `.dropsite-staging/<staging_key>/` directory and open `payload.part`
     /// with **exclusive creation** (`create_new(true)`, mode `0o600` on Unix) under the staging
     /// coordination lock (`.staging.lock`) so concurrent recovery can never observe an unlocked
-    /// initializing directory (`P1-17`). Accounts for both persistent handles (`payload_permit`
-    /// and `lock_permit`) in `ResourceBudgetManager`.
+    /// initializing directory (`P1-17`).
     pub fn create_staged_transfer(
         &self,
         staging_key: &str,
@@ -147,46 +130,43 @@ impl ConfinedReceiveRoot {
         F: FnOnce(),
     {
         validate_staging_key(staging_key)?;
-        // Hold `.staging.lock` across directory creation, liveness lock acquisition, and
-        // `payload.part` creation so concurrent startup recovery blocks until `staging.lock`
-        // is exclusively held (or rolls back cleanly on init failure).
         let _coord_lock = self.acquire_coord_lock()?;
         create_dir_restricted(&self.staging_dir, staging_key)?;
         let init_res = (|| -> Result<(Dir, File, File), TransferError> {
             let _ = sync_dir_handle(&self.staging_dir)?;
             after_dir_created_before_lock();
-            let transfer_dir = self
-                .staging_dir
-                .open_dir(staging_key)
-                .map_err(|e| TransferError::Io(format!("open transfer staging dir failed: {e}")))?;
+            let (transfer_dir, _) = open_child_dir_nofollow(
+                &self.staging_dir,
+                staging_key,
+                Some(self.staging_identity),
+            )
+            .map_err(|e| TransferError::Io(format!("open transfer staging dir failed: {e}")))?;
             verify_staging_dir_security(&transfer_dir)?;
 
-            let mut lock_opts = OpenOptions::new();
-            lock_opts.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use cap_std::fs::OpenOptionsExt;
-                lock_opts.mode(0o600);
-            }
-            let lock_file = transfer_dir
-                .open_with(STAGING_LOCK_NAME, &lock_opts)
-                .map_err(|e| TransferError::Io(format!("create staging lock failed: {e}")))?
-                .into_std();
+            let lock_file = match open_child_file_rw_nofollow(
+                &transfer_dir,
+                STAGING_LOCK_NAME,
+                true,
+                Some(self.staging_identity),
+            )? {
+                OpenRwOutcome::Opened(f) => f,
+                OpenRwOutcome::AlreadyExists | OpenRwOutcome::NotFound => {
+                    return Err(TransferError::Io(
+                        "create staging lock failed: unexpected entry state".into(),
+                    ));
+                }
+            };
             lock_file
                 .try_lock()
                 .map_err(|e| TransferError::Io(format!("acquire staging liveness lock failed: {e}")))?;
 
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use cap_std::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let cap_file = transfer_dir
-                .open_with(STAGED_PAYLOAD_NAME, &opts)
-                .map_err(|e| TransferError::Io(format!("exclusive staging create failed: {e}")))?;
-            Ok((transfer_dir, cap_file.into_std(), lock_file))
+            let (payload_file, _) = open_child_file_create_new_nofollow(
+                &transfer_dir,
+                STAGED_PAYLOAD_NAME,
+                Some(self.staging_identity),
+            )
+            .map_err(|e| TransferError::Io(format!("exclusive staging create failed: {e}")))?;
+            Ok((transfer_dir, payload_file, lock_file))
         })();
 
         match init_res {
@@ -199,10 +179,9 @@ impl ConfinedReceiveRoot {
                 _lock_permit: lock_permit,
             }),
             Err(e) => {
-                // Roll back partial staging directory while still holding `_coord_lock` and chain
-                // any secondary rollback failure onto the primary error (`Sec 4` carry-forward).
                 match crate::staging_lock::cleanup_transfer_staging_locked(
                     &self.staging_dir,
+                    self.staging_identity,
                     staging_key,
                 ) {
                     Ok(()) => Err(e),
@@ -214,22 +193,17 @@ impl ConfinedReceiveRoot {
         }
     }
 
-    /// Open an existing regular non-symlink file inside pinned `root_dir` (used by crash recovery).
+    /// Open an existing regular non-symlink file inside pinned `root_dir` strictly handle-relatively
+    /// with `O_NOFOLLOW` / `FILE_FLAG_OPEN_REPARSE_POINT` (used by crash recovery, `P1-05`).
     pub fn open_finalized_file_readonly(&self, rel_name: &str) -> Result<File, TransferError> {
-        let meta = self
-            .root_dir
-            .symlink_metadata(rel_name)
-            .map_err(|e| TransferError::Io(format!("inspect finalized file failed: {e}")))?;
-        if meta.is_symlink() || !meta.is_file() {
-            return Err(TransferError::Io(
-                "finalized candidate is a symlink or non-regular file".into(),
-            ));
-        }
-        let f = self
-            .root_dir
-            .open(rel_name)
-            .map_err(|e| TransferError::Io(format!("open finalized candidate failed: {e}")))?;
-        Ok(f.into_std())
+        let (file, _) =
+            open_child_file_nofollow(&self.root_dir, rel_name, Some(self.root_identity), false)
+                .map_err(|e| {
+                    TransferError::Io(format!(
+                        "open finalized candidate `{rel_name}` failed: {e}"
+                    ))
+                })?;
+        Ok(file)
     }
 
     /// Non-authoritative hint probing the first non-existent filename candidate.

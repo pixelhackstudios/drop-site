@@ -264,6 +264,9 @@ fn print_transfer_terminal(local_id: u64, state: &TransferState) {
 fn durability_label(d: DurabilityLevel) -> &'static str {
     match d {
         DurabilityLevel::FullDirectoryAndFileSync => "full_dir_and_file_sync",
+        DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier => {
+            "dir_and_file_synced_without_full_barrier"
+        }
         DurabilityLevel::FileFlushedDirectorySyncUnavailable => "file_flushed_dir_sync_unavailable",
     }
 }

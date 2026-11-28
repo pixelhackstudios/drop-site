@@ -186,7 +186,7 @@ pub async fn stream_send_verified_with_hooks<S: TransferDataSink>(
     let mut slab_writer = SlabStreamWriter::new(sink, DEFAULT_SLAB_BYTES, cancel.clone(), bytes_sent);
     encode_large_file_bao_into_slab(
         src_file, pinned.total_bytes(), outboard, &mut slab_writer, cancel, src_clone_permit,
-        Arc::new(buf_permit), io_tracker, hooks,
+        Arc::new(buf_permit), io_tracker, hooks, None,
     ).await?;
     slab_writer.flush().await?;
     pinned.verify_unchanged(source_path)?;

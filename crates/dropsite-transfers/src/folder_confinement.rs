@@ -1,20 +1,22 @@
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cap_std::fs::{Dir, OpenOptions};
+use cap_std::fs::Dir;
 
 use crate::confinement::{
     ConfinedReceiveRoot, STAGING_LOCK_NAME, create_dir_restricted, validate_staging_key,
 };
 use crate::folder_manifest::BudgetedFolderManifest;
-use crate::platform::{sync_dir_handle, verify_staging_dir_security};
-use crate::source_dir_pin::DirHandleCache;
-use crate::{OpenFilePermit, ResourceBudgetManager, TransferError, ValidatedRelPath};
-
-pub use crate::folder_recovery_manifest::{
-    FolderRecoveryFileEntry, FolderRecoveryManifest, persist_recovery_manifest,
+use crate::platform::{
+    OpenRwOutcome, open_child_dir_nofollow, open_child_file_create_new_nofollow,
+    open_child_file_rw_nofollow, sync_dir_handle, verify_staging_dir_security,
 };
-pub(crate) use crate::folder_recovery_manifest::load_recovery_manifest_bounded;
+use crate::source_dir_pin::DirHandleCache;
+use crate::{
+    FileIdentity, OpenFilePermit, ResourceBudgetManager, TransferError, ValidatedRelPath,
+};
+
+pub use crate::folder_recovery_manifest::persist_recovery_manifest;
 
 pub const STAGED_FOLDER_TREE_NAME: &str = "payload-tree";
 pub const STAGED_MANIFEST_NAME: &str = "manifest.cbor";
@@ -22,31 +24,42 @@ pub const STAGED_MANIFEST_TMP_NAME: &str = "manifest.tmp";
 
 /// Exclusive staged folder transfer directory, `payload-tree/` root handle, and kernel liveness
 /// lock (`staging.lock`) inside `.dropsite-staging/<staging_key>/`.
+/// Accounts for ALL THREE retained OS handles (`transfer_dir`, `tree_dir`, `lock_file`) (`P1-06`).
 pub struct StagedFolderTransfer {
     pub staging_key: String,
     pub transfer_dir: Dir,
     pub tree_dir: Dir,
+    pub tree_identity: FileIdentity,
     pub lock_file: File,
+    pub _transfer_dir_permit: OpenFilePermit,
     pub _tree_dir_permit: OpenFilePermit,
     pub _lock_permit: OpenFilePermit,
 }
 
 impl ConfinedReceiveRoot {
     /// Create `.dropsite-staging/<staging_key>/`, `staging.lock`, and `payload-tree/` under
-    /// `.staging.lock`, chaining any rollback error onto the primary error (`Sec 4`).
+    /// `.staging.lock`, chaining any rollback error onto the primary error (`P1-05`, `P1-06`).
     pub fn create_staged_folder_transfer(
         &self,
         staging_key: &str,
+        transfer_dir_permit: OpenFilePermit,
         tree_dir_permit: OpenFilePermit,
         lock_permit: OpenFilePermit,
     ) -> Result<StagedFolderTransfer, TransferError> {
-        self.create_staged_folder_transfer_with_hook(staging_key, tree_dir_permit, lock_permit, || {})
+        self.create_staged_folder_transfer_with_hook(
+            staging_key,
+            transfer_dir_permit,
+            tree_dir_permit,
+            lock_permit,
+            || {},
+        )
     }
 
     #[doc(hidden)]
     pub fn create_staged_folder_transfer_with_hook<F>(
         &self,
         staging_key: &str,
+        transfer_dir_permit: OpenFilePermit,
         tree_dir_permit: OpenFilePermit,
         lock_permit: OpenFilePermit,
         after_dir_created_before_lock: F,
@@ -57,49 +70,59 @@ impl ConfinedReceiveRoot {
         validate_staging_key(staging_key)?;
         let _coord_lock = self.acquire_coord_lock()?;
         create_dir_restricted(self.staging_dir(), staging_key)?;
-        let init_res = (|| -> Result<(Dir, Dir, File), TransferError> {
+        let init_res = (|| -> Result<(Dir, Dir, FileIdentity, File), TransferError> {
             let _ = sync_dir_handle(self.staging_dir())?;
             after_dir_created_before_lock();
-            let transfer_dir = self
-                .staging_dir()
-                .open_dir(staging_key)
-                .map_err(|e| TransferError::Io(format!("open folder staging dir failed: {e}")))?;
+            let (transfer_dir, _) = open_child_dir_nofollow(
+                self.staging_dir(),
+                staging_key,
+                Some(self.staging_identity()),
+            )
+            .map_err(|e| TransferError::Io(format!("open folder staging dir failed: {e}")))?;
             verify_staging_dir_security(&transfer_dir)?;
 
-            let mut lock_opts = OpenOptions::new();
-            lock_opts.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use cap_std::fs::OpenOptionsExt;
-                lock_opts.mode(0o600);
-            }
-            let lock_file = transfer_dir
-                .open_with(STAGING_LOCK_NAME, &lock_opts)
-                .map_err(|e| TransferError::Io(format!("create folder staging lock failed: {e}")))?
-                .into_std();
+            let lock_file = match open_child_file_rw_nofollow(
+                &transfer_dir,
+                STAGING_LOCK_NAME,
+                true,
+                Some(self.staging_identity()),
+            )? {
+                OpenRwOutcome::Opened(f) => f,
+                OpenRwOutcome::AlreadyExists | OpenRwOutcome::NotFound => {
+                    return Err(TransferError::Io(
+                        "create folder staging lock failed: unexpected entry state".into(),
+                    ));
+                }
+            };
             lock_file
                 .try_lock()
                 .map_err(|e| TransferError::Io(format!("acquire folder staging lock failed: {e}")))?;
 
             create_dir_restricted(&transfer_dir, STAGED_FOLDER_TREE_NAME)?;
-            let tree_dir = transfer_dir
-                .open_dir(STAGED_FOLDER_TREE_NAME)
-                .map_err(|e| TransferError::Io(format!("open payload-tree dir failed: {e}")))?;
+            let (tree_dir, tree_ev) = open_child_dir_nofollow(
+                &transfer_dir,
+                STAGED_FOLDER_TREE_NAME,
+                Some(self.staging_identity()),
+            )
+            .map_err(|e| TransferError::Io(format!("open payload-tree dir failed: {e}")))?;
             verify_staging_dir_security(&tree_dir)?;
-            Ok((transfer_dir, tree_dir, lock_file))
+            Ok((transfer_dir, tree_dir, tree_ev.identity, lock_file))
         })();
 
         match init_res {
-            Ok((transfer_dir, tree_dir, lock_file)) => Ok(StagedFolderTransfer {
+            Ok((transfer_dir, tree_dir, tree_identity, lock_file)) => Ok(StagedFolderTransfer {
                 staging_key: staging_key.to_owned(),
                 transfer_dir,
                 tree_dir,
+                tree_identity,
                 lock_file,
+                _transfer_dir_permit: transfer_dir_permit,
                 _tree_dir_permit: tree_dir_permit,
                 _lock_permit: lock_permit,
             }),
             Err(e) => match crate::staging_lock::cleanup_transfer_staging_locked(
                 self.staging_dir(),
+                self.staging_identity(),
                 staging_key,
             ) {
                 Ok(()) => Err(e),
@@ -164,7 +187,12 @@ impl StagedFolderTransfer {
             }
             let parent_dir = match rel.parent() {
                 None => &self.tree_dir,
-                Some(p) => cache.get_or_open(p, budgets, || open_staged_subdir(&self.tree_dir, p))?,
+                Some(p) => {
+                    let parent_rel = ValidatedRelPath::parse(p, budgets.config().max_folder_depth)?;
+                    cache.get_or_open(p, || {
+                        open_staged_subdir(&self.tree_dir, &parent_rel, self.tree_identity, budgets)
+                    })?
+                }
             };
             create_dir_restricted(parent_dir, rel.file_name()).map_err(|e| {
                 TransferError::InvalidFileName(format!(
@@ -177,8 +205,8 @@ impl StagedFolderTransfer {
         Ok(())
     }
 
-    /// Exclusively create (`create_new(true)`, mode `0o600` on Unix) a staged regular file inside
-    /// `payload-tree/`, using `dir_cache` so peak open directory handles stays `<= 1`.
+    /// Exclusively create (`create_new(true)`, no-follow, mode `0o600` on Unix) a staged regular
+    /// file inside `payload-tree/`, using `dir_cache` so retained open dir handles stays `<= 1`.
     pub fn create_staged_file_exclusive(
         &self,
         rel_path: &ValidatedRelPath,
@@ -188,26 +216,24 @@ impl StagedFolderTransfer {
         let parent_dir = match rel_path.parent() {
             None => &self.tree_dir,
             Some(p) => {
-                dir_cache.get_or_open(p, budgets, || open_staged_subdir(&self.tree_dir, p))?
+                let parent_rel = ValidatedRelPath::parse(p, budgets.config().max_folder_depth)?;
+                dir_cache.get_or_open(p, || {
+                    open_staged_subdir(&self.tree_dir, &parent_rel, self.tree_identity, budgets)
+                })?
             }
         };
         let file_permit = budgets.try_acquire_open_file()?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use cap_std::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let file = parent_dir
-            .open_with(rel_path.file_name(), &opts)
-            .map_err(|e| {
-                TransferError::Io(format!(
-                    "exclusive staged file create failed for `{}`: {e}",
-                    rel_path.display_escaped()
-                ))
-            })?
-            .into_std();
+        let (file, _) = open_child_file_create_new_nofollow(
+            parent_dir,
+            rel_path.file_name(),
+            Some(self.tree_identity),
+        )
+        .map_err(|e| {
+            TransferError::Io(format!(
+                "exclusive staged file create failed for `{}`: {e}",
+                rel_path.display_escaped()
+            ))
+        })?;
         Ok((file, file_permit))
     }
 
@@ -217,26 +243,36 @@ impl StagedFolderTransfer {
             staging_key,
             transfer_dir,
             tree_dir,
+            tree_identity: _,
             lock_file,
+            _transfer_dir_permit,
             _tree_dir_permit,
             _lock_permit,
         } = self;
         drop(tree_dir);
         drop(_tree_dir_permit);
         let res = root.cleanup_owned_folder_staging(&staging_key, transfer_dir, lock_file);
+        drop(_transfer_dir_permit);
         drop(_lock_permit);
         res
     }
 }
 
-pub(crate) fn open_staged_subdir(tree_dir: &Dir, rel_dir: &str) -> Result<Dir, TransferError> {
-    let mut cur: Option<Dir> = None;
-    for seg in rel_dir.split('/') {
-        let parent = cur.as_ref().unwrap_or(tree_dir);
-        let next = parent
-            .open_dir(seg)
-            .map_err(|e| TransferError::Io(format!("open staged subdir `{seg}` failed: {e}")))?;
-        cur = Some(next);
+/// Strictly no-follow, handle-relative, budget-accounted descent inside `payload-tree/` (`P1-05`, `P1-06`).
+pub(crate) fn open_staged_subdir(
+    tree_dir: &Dir,
+    rel_dir: &ValidatedRelPath,
+    expected_root: FileIdentity,
+    budgets: &ResourceBudgetManager,
+) -> Result<(Dir, OpenFilePermit), TransferError> {
+    let mut cur: Option<(Dir, OpenFilePermit)> = None;
+    for seg in rel_dir.segments() {
+        let next_permit = budgets.try_acquire_open_file()?;
+        let parent = cur.as_ref().map_or(tree_dir, |(d, _)| d);
+        let (next, _) = open_child_dir_nofollow(parent, seg, Some(expected_root)).map_err(|e| {
+            TransferError::Io(format!("open staged subdir `{seg}` failed: {e}"))
+        })?;
+        cur = Some((next, next_permit));
     }
     cur.ok_or_else(|| TransferError::InvalidFileName("empty staged subdir path".into()))
 }

@@ -84,7 +84,7 @@ pub(crate) fn sync_dir_handle(dir: &Dir) -> Result<DurabilityLevel, TransferErro
     if fullfsync_fd(dir.as_raw_fd())? {
         Ok(DurabilityLevel::FullDirectoryAndFileSync)
     } else {
-        Ok(DurabilityLevel::FileFlushedDirectorySyncUnavailable)
+        Ok(DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier)
     }
 }
 
@@ -92,7 +92,7 @@ pub(crate) fn sync_file_durable_level(file: &File) -> Result<DurabilityLevel, Tr
     if fullfsync_fd(file.as_raw_fd())? {
         Ok(DurabilityLevel::FullDirectoryAndFileSync)
     } else {
-        Ok(DurabilityLevel::FileFlushedDirectorySyncUnavailable)
+        Ok(DurabilityLevel::DirectoryAndFileSyncedWithoutFullBarrier)
     }
 }
 

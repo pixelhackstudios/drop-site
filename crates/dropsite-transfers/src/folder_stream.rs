@@ -20,6 +20,10 @@ use crate::{BufferPoolPermit, ResourceBudgetManager, TransferDataSource, Transfe
 pub use crate::folder_stream_send::{FolderSendProgress, stream_send_folder_verified};
 
 /// Result of verified folder data-stream reception across all canonical files.
+///
+/// **Slice 3 integration lifetime requirement:** `file_roots` (`32 * file_count` bytes) is
+/// accounted within the owning `BudgetedFolderManifest`'s per-file headroom reservation. Callers
+/// MUST keep the `BudgetedFolderManifest` alive until `file_roots` and finalization finish.
 #[derive(Debug)]
 pub struct FolderReceiveResult {
     pub tree_root: [u8; 32],
@@ -28,13 +32,14 @@ pub struct FolderReceiveResult {
 }
 
 /// Receive and verify all canonical files from a single `STREAM_KIND_FOLDER_DATA` stream into
-/// `staged_folder`, using shared `decode_file_bao_from_slab` and one `verify_clean_eof()` at the end.
+/// `staged_folder`, offloading all blocking filesystem opens/writes/syncs to `spawn_blocking`
+/// tracked by `io_tracker`, using shared `decode_file_bao_from_slab`, and checking clean EOF once.
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_recv_folder_verified<S: TransferDataSource>(
     source: &mut S,
     expected_transfer_id: TransferId,
     manifest: &BudgetedFolderManifest,
-    staged_folder: &StagedFolderTransfer,
+    staged_folder: Arc<StagedFolderTransfer>,
     budgets: ResourceBudgetManager,
     stream_buf_permit: BufferPoolPermit,
     cancel: Arc<AtomicBool>,
@@ -85,8 +90,19 @@ pub async fn stream_recv_folder_verified<S: TransferDataSource>(
                 entry.size, fhdr.size
             )));
         }
-        let (staged_file, file_permit) =
-            staged_folder.create_staged_file_exclusive(&entry.path, &mut dir_cache, &budgets)?;
+        let staged_c = staged_folder.clone();
+        let rel_path = entry.path.clone();
+        let budgets_c = budgets.clone();
+        let open_tok = io_tracker.begin();
+        let (next_cache, staged_file, file_permit) = tokio::task::spawn_blocking(move || {
+            let _tok = open_tok;
+            let (f, p) = staged_c.create_staged_file_exclusive(&rel_path, &mut dir_cache, &budgets_c)?;
+            Ok::<_, TransferError>((dir_cache, f, p))
+        })
+        .await
+        .map_err(|e| TransferError::Io(format!("blocking staged file create failed: {e}")))??;
+        dir_cache = next_cache;
+
         let (next_reader, synced_file, returned_permit, file_dur) = decode_file_bao_from_slab(
             slab_reader,
             &mut write_slab,

@@ -19,7 +19,7 @@ use crate::{
     expected_outboard_bytes, same_filesystem,
 };
 
-/// Optional progress hooks for Slice 3 liveness heartbeats during lazy prep and post-stream audit.
+/// Optional progress hooks for Slice 3 liveness heartbeats during lazy prep, streaming, and audit.
 pub struct FolderSendProgress {
     pub payload_bytes_sent: Arc<AtomicU64>,
     pub prep_entry_index: Arc<AtomicU64>,
@@ -39,8 +39,9 @@ impl Default for FolderSendProgress {
 }
 
 /// Stream every file in `plan` in canonical manifest order over a single `STREAM_KIND_FOLDER_DATA`
-/// stream using shared Bao primitives (`P1-07`), separating logical payload progress from wire/Bao
-/// overhead, and executing a full post-stream source tree audit BEFORE `sink.finish()` (`P1-03`).
+/// stream using shared Bao primitives (`P1-07`), offloading all blocking FS opens/reads/audits to
+/// `spawn_blocking`, reporting intermediate logical payload progress on large files, and executing
+/// a full post-stream source tree audit BEFORE `sink.finish()` (`P1-03`, `P2`).
 #[allow(clippy::too_many_arguments)]
 pub async fn stream_send_folder_verified<S: TransferDataSink>(
     plan: Arc<ScannedFolderPlan>,
@@ -79,25 +80,39 @@ pub async fn stream_send_folder_verified<S: TransferDataSink>(
         }
         let expected_size = plan.files()[idx].size;
         let ob_bytes = expected_outboard_bytes(expected_size);
-        let (mut src_file, src_permit) = plan.open_verified_file(idx, &mut dir_cache, &budgets)?;
 
         let file_root = if ob_bytes == 0 {
-            small_buf.clear();
-            small_buf.resize(expected_size as usize, 0);
-            if expected_size > 0 {
-                src_file
-                    .read_exact(&mut small_buf)
-                    .map_err(|e| TransferError::SourceMutated(format!("small file read failed: {e}")))?;
-            }
-            let mut extra = [0u8; 1];
-            if src_file.read(&mut extra).unwrap_or(0) != 0 {
-                return Err(TransferError::SourceMutated("small file grew during read".into()));
-            }
-            plan.verify_open_file_unchanged(idx, &src_file)?;
-            drop(src_file);
-            drop(src_permit);
+            let plan_c = plan.clone();
+            let budgets_c = budgets.clone();
+            let read_tok = io_tracker.begin();
+            let (next_cache, returned_buf, root) = tokio::task::spawn_blocking(move || {
+                let _tok = read_tok;
+                let (mut src_file, src_permit) =
+                    plan_c.open_verified_file(idx, &mut dir_cache, &budgets_c)?;
+                small_buf.clear();
+                small_buf.resize(expected_size as usize, 0);
+                if expected_size > 0 {
+                    src_file.read_exact(&mut small_buf).map_err(|e| {
+                        TransferError::SourceMutated(format!("small file read failed: {e}"))
+                    })?;
+                }
+                let mut extra = [0u8; 1];
+                if src_file.read(&mut extra).unwrap_or(0) != 0 {
+                    return Err(TransferError::SourceMutated(
+                        "small file grew during read".into(),
+                    ));
+                }
+                plan_c.verify_open_file_unchanged(idx, &src_file)?;
+                drop(src_file);
+                drop(src_permit);
+                let root = *blake3::hash(&small_buf).as_bytes();
+                Ok::<_, TransferError>((dir_cache, small_buf, root))
+            })
+            .await
+            .map_err(|e| TransferError::Io(format!("blocking small file read failed: {e}")))??;
+            dir_cache = next_cache;
+            small_buf = returned_buf;
 
-            let root = *blake3::hash(&small_buf).as_bytes();
             let fhdr = FileStreamHeader { entry_index: idx as u64, size: expected_size, bao_root: root };
             write_framed_cbor(&mut slab_writer, &fhdr, MAX_FILE_STREAM_HEADER_BYTES).await?;
             encode_small_file_bao_into_slab(&small_buf, root, &mut slab_writer, &cancel).await?;
@@ -105,17 +120,26 @@ pub async fn stream_send_folder_verified<S: TransferDataSink>(
         } else {
             progress.prep_entry_index.store(idx as u64, Ordering::Relaxed);
             progress.prep_file_hashed_bytes.store(0, Ordering::Relaxed);
+
+            let plan_open = plan.clone();
+            let budgets_open = budgets.clone();
             let fs_clone = free_space.clone();
             let recv_check = receive_dir_for_fs_check.clone();
-            let (avail_bytes, avail_inodes, share_fs) = tokio::task::spawn_blocking(move || {
-                let tmp = std::env::temp_dir();
-                let ab = fs_clone.available_bytes(&tmp)?;
-                let ai = fs_clone.available_inodes(&tmp);
-                let sf = recv_check.as_deref().is_some_and(|r| same_filesystem(&tmp, r));
-                Ok::<(u64, Option<u64>, bool), TransferError>((ab, ai, sf))
-            })
-            .await
-            .map_err(|e| TransferError::Io(format!("outboard space check failed: {e}")))??;
+            let open_tok = io_tracker.begin();
+            let (next_cache, src_file, src_permit, avail_bytes, avail_inodes, share_fs) =
+                tokio::task::spawn_blocking(move || {
+                    let _tok = open_tok;
+                    let (sf, sp) = plan_open.open_verified_file(idx, &mut dir_cache, &budgets_open)?;
+                    let tmp = std::env::temp_dir();
+                    let ab = fs_clone.available_bytes(&tmp)?;
+                    let ai = fs_clone.available_inodes(&tmp);
+                    let same = recv_check.as_deref().is_some_and(|r| same_filesystem(&tmp, r));
+                    Ok::<_, TransferError>((dir_cache, sf, sp, ab, ai, same))
+                })
+                .await
+                .map_err(|e| TransferError::Io(format!("blocking file open/space check failed: {e}")))??;
+            dir_cache = next_cache;
+
             let ob_space = budgets.try_reserve_outboard_with_space_and_inodes(
                 ob_bytes, avail_bytes, avail_inodes, share_fs,
             )?;
@@ -124,38 +148,50 @@ pub async fn stream_send_folder_verified<S: TransferDataSink>(
             let prep_buf_permit = budgets.try_reserve_buffer_bytes(SENDER_PREP_BUFFER_BYTES)?;
             let hash_permit = budgets.try_acquire_hash_worker()?;
 
-            let file_for_prep = src_file
-                .try_clone()
-                .map_err(|e| TransferError::Io(format!("clone file for prep failed: {e}")))?;
+            let plan_prep = plan.clone();
             let cancel_prep = cancel.clone();
             let hashed_prep = progress.prep_file_hashed_bytes.clone();
             let prep_tok = io_tracker.begin();
-            let outboard = tokio::task::spawn_blocking(move || {
+            let (src_file, outboard, stream_clone) = tokio::task::spawn_blocking(move || {
                 let _tok = prep_tok;
-                DiskBackedOutboard::build_from_open_file(
+                let file_for_prep = src_file
+                    .try_clone()
+                    .map_err(|e| TransferError::Io(format!("clone file for prep failed: {e}")))?;
+                let ob = DiskBackedOutboard::build_from_open_file(
                     &file_for_prep, expected_size, &cancel_prep, &hashed_prep, Some(ob_space),
                     ob_file_permit, src_clone_permit, prep_buf_permit, hash_permit,
-                )
+                )?;
+                plan_prep.verify_open_file_unchanged(idx, &src_file)?;
+                let stream_clone = src_file
+                    .try_clone()
+                    .map_err(|e| TransferError::Io(format!("clone file for stream failed: {e}")))?;
+                Ok::<_, TransferError>((src_file, ob, stream_clone))
             })
             .await
             .map_err(|e| TransferError::Io(format!("blocking outboard prep failed: {e}")))??;
-            plan.verify_open_file_unchanged(idx, &src_file)?;
 
             let root = outboard.root();
             let fhdr = FileStreamHeader { entry_index: idx as u64, size: expected_size, bao_root: root };
             write_framed_cbor(&mut slab_writer, &fhdr, MAX_FILE_STREAM_HEADER_BYTES).await?;
-            let stream_clone = src_file
-                .try_clone()
-                .map_err(|e| TransferError::Io(format!("clone file for stream failed: {e}")))?;
             let stream_clone_permit = budgets.try_acquire_open_file()?;
             encode_large_file_bao_into_slab(
                 stream_clone, expected_size, outboard, &mut slab_writer, cancel.clone(),
                 stream_clone_permit, buf_permit.clone(), io_tracker.clone(), hooks,
+                Some((progress.payload_bytes_sent.clone(), logical_sent)),
             )
             .await?;
-            plan.verify_open_file_unchanged(idx, &src_file)?;
-            drop(src_file);
-            drop(src_permit);
+
+            let plan_post = plan.clone();
+            let verify_tok = io_tracker.begin();
+            tokio::task::spawn_blocking(move || {
+                let _tok = verify_tok;
+                plan_post.verify_open_file_unchanged(idx, &src_file)?;
+                drop(src_file);
+                drop(src_permit);
+                Ok::<_, TransferError>(())
+            })
+            .await
+            .map_err(|e| TransferError::Io(format!("blocking post-stream verify failed: {e}")))??;
             root
         };
 

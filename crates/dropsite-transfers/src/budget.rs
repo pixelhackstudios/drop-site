@@ -35,6 +35,7 @@ pub(crate) struct BudgetCounters {
     pub outboard_inodes: u64,
     pub hash_workers: usize,
     pub open_files: usize,
+    pub peak_open_files: usize,
 }
 
 pub(crate) struct BudgetInner {
@@ -191,12 +192,21 @@ impl ResourceBudgetManager {
         Ok(HashWorkerPermit { inner: self.inner.clone() })
     }
 
+    pub fn peak_open_files(&self) -> usize {
+        self.inner
+            .counters
+            .lock()
+            .expect("budget lock poisoned")
+            .peak_open_files
+    }
+
     pub fn try_acquire_open_file(&self) -> Result<OpenFilePermit, TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
         if c.open_files >= self.inner.cfg.max_open_files {
             return Err(TransferError::BudgetExceeded("max_open_files limit reached".into()));
         }
         c.open_files += 1;
+        c.peak_open_files = c.peak_open_files.max(c.open_files);
         Ok(OpenFilePermit { inner: self.inner.clone() })
     }
 }

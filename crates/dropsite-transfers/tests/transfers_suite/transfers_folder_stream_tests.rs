@@ -131,13 +131,15 @@ async fn test_shared_bao_folder_streaming_all_size_boundaries_and_publication() 
     // Receive via tiny fragmented 37-byte reads to stress header & Bao boundaries across slab refills.
     let recv_dir = tmp.path().join("recv");
     let root = ConfinedReceiveRoot::open(&recv_dir).unwrap();
-    let staged = root
-        .create_staged_folder_transfer(
+    let staged = Arc::new(
+        root.create_staged_folder_transfer(
             "0123456789abcdef0123456789abcdef",
             budgets.try_acquire_open_file().unwrap(),
             budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
         )
-        .unwrap();
+        .unwrap(),
+    );
     let mut dirs_created = 0u64;
     staged.create_manifest_dirs(&manifest, &budgets, &cancel, |n| dirs_created = n).unwrap();
     assert_eq!(dirs_created, manifest.dirs().len() as u64);
@@ -148,7 +150,7 @@ async fn test_shared_bao_folder_streaming_all_size_boundaries_and_publication() 
         &mut source,
         tid,
         &manifest,
-        &staged,
+        staged.clone(),
         budgets.clone(),
         budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES).unwrap(),
         cancel.clone(),
@@ -161,10 +163,11 @@ async fn test_shared_bao_folder_streaming_all_size_boundaries_and_publication() 
     assert_eq!(recv_res.tree_root, send_tree_root);
     assert_eq!(payload_recvd.load(Ordering::Relaxed), plan.total_bytes());
 
+    let staged = Arc::try_unwrap(staged).ok().unwrap();
     let mut dirs_synced = 0u64;
     let fin = finalize_folder_durable(
         &root, staged, &manifest, recv_res.tree_root, &recv_res.file_roots,
-        recv_res.files_durability, &cancel, |n| dirs_synced = n,
+        recv_res.files_durability, &budgets, &cancel, |n| dirs_synced = n,
     )
     .unwrap();
     assert_eq!(dirs_synced, manifest.dirs().len() as u64 + 1);
@@ -181,49 +184,53 @@ async fn test_shared_bao_folder_streaming_all_size_boundaries_and_publication() 
     }
 
     // Trailing garbage byte after final file MUST be rejected by verify_clean_eof().
-    let staged_trail = root
-        .create_staged_folder_transfer(
+    let staged_trail = Arc::new(
+        root.create_staged_folder_transfer(
             "fedcba9876543210fedcba9876543210",
             budgets.try_acquire_open_file().unwrap(),
             budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
         )
-        .unwrap();
+        .unwrap(),
+    );
     staged_trail.create_manifest_dirs(&manifest, &budgets, &cancel, |_| {}).unwrap();
     let mut bad_wire = sink.buf.clone();
     bad_wire.push(0xFF);
     let mut bad_src = ChunkedSource { data: bad_wire, pos: 0, chunk_size: 4096 };
     let res_trail = stream_recv_folder_verified(
-        &mut bad_src, tid, &manifest, &staged_trail, budgets.clone(),
+        &mut bad_src, tid, &manifest, staged_trail.clone(), budgets.clone(),
         budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES).unwrap(),
         cancel.clone(), Arc::new(AtomicU64::new(0)), BlockingIoTracker::new(),
         StreamIoFaultHooks::default(),
     )
     .await;
     assert!(matches!(res_trail, Err(TransferError::IntegrityMismatch(_))));
-    staged_trail.cleanup(&root).unwrap();
+    Arc::try_unwrap(staged_trail).ok().unwrap().cleanup(&root).unwrap();
 
     // Tampered byte in payload MUST be rejected by Bao leaf verification.
-    let staged_tamper = root
-        .create_staged_folder_transfer(
+    let staged_tamper = Arc::new(
+        root.create_staged_folder_transfer(
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             budgets.try_acquire_open_file().unwrap(),
             budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
         )
-        .unwrap();
+        .unwrap(),
+    );
     staged_tamper.create_manifest_dirs(&manifest, &budgets, &cancel, |_| {}).unwrap();
     let mut tampered = sink.buf;
     let mid = tampered.len() / 2;
     tampered[mid] ^= 0x5A;
     let mut tamper_src = ChunkedSource { data: tampered, pos: 0, chunk_size: 4096 };
     let res_tamper = stream_recv_folder_verified(
-        &mut tamper_src, tid, &manifest, &staged_tamper, budgets.clone(),
+        &mut tamper_src, tid, &manifest, staged_tamper.clone(), budgets.clone(),
         budgets.try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES).unwrap(),
         cancel, Arc::new(AtomicU64::new(0)), BlockingIoTracker::new(),
         StreamIoFaultHooks::default(),
     )
     .await;
     assert!(matches!(res_tamper, Err(TransferError::IntegrityMismatch(_))));
-    staged_tamper.cleanup(&root).unwrap();
+    Arc::try_unwrap(staged_tamper).ok().unwrap().cleanup(&root).unwrap();
 
     drop(manifest);
     drop(plan);

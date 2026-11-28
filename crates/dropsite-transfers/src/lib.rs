@@ -13,7 +13,9 @@ pub mod budget;
 mod budget_config;
 mod budget_permits;
 mod budget_storage;
+mod confined_remove;
 pub mod confinement;
+mod dir_enum;
 pub mod durability;
 pub mod folder_confinement;
 pub mod folder_durability;
@@ -23,6 +25,7 @@ mod folder_manifest_decode;
 mod folder_manifest_encode;
 mod folder_recovery;
 mod folder_recovery_manifest;
+mod folder_recovery_tree;
 pub mod folder_stream;
 mod folder_stream_send;
 pub mod fs;
@@ -59,6 +62,8 @@ pub use confinement::{
     ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES, STAGED_PAYLOAD_NAME, STAGING_COORD_LOCK_NAME,
     STAGING_DIR_NAME, STAGING_LOCK_NAME, StagedTransfer, candidate_name,
 };
+#[doc(hidden)]
+pub use staging_lock::CleanupFaultHooks;
 pub use staging_lock::StagedCleanupHandle;
 pub use durability::{
     FinalizationPhase, FinalizationRecord, FinalizeFaultHooks, FinalizeOutcome,
@@ -66,8 +71,8 @@ pub use durability::{
     finalize_transfer_durable, finalize_transfer_durable_with_hooks, stream_blake3_file,
 };
 pub use folder_confinement::{
-    FolderRecoveryFileEntry, FolderRecoveryManifest, STAGED_FOLDER_TREE_NAME, STAGED_MANIFEST_NAME,
-    STAGED_MANIFEST_TMP_NAME, StagedFolderTransfer,
+    STAGED_FOLDER_TREE_NAME, STAGED_MANIFEST_NAME, STAGED_MANIFEST_TMP_NAME, StagedFolderTransfer,
+    persist_recovery_manifest,
 };
 pub use folder_durability::{finalize_folder_durable, finalize_folder_durable_with_hooks};
 pub use folder_manifest::{
@@ -92,7 +97,9 @@ pub use path_guard::{
 pub use platform::{DurabilityLevel, RenameOutcome, StagedFileEvidence, file_evidence_from_handle};
 pub use recovery::{
     IdentityMatchQuality, RecoveryFaultHooks, RecoveryOutcome, RecoveryReport,
-    recover_all_finalizing, recover_post_finalization_crash,
+    recover_all_finalizing, recover_all_finalizing_with_budgets, recover_post_finalization_crash,
+    recover_post_finalization_crash_with_budgets,
+    recover_post_finalization_crash_with_budgets_and_hooks,
     recover_post_finalization_crash_with_hooks, verify_recovery_evidence,
 };
 pub use source_dir_pin::{DirHandleCache, ScannedDirMeta, ScannedFolderPlan};

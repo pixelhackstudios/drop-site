@@ -142,9 +142,13 @@ pub struct TransferCancel {
 /// Wire-visible durability level achieved by the receiver upon finalization (`PROTOCOL.md` §5.2, `INV-FS-03`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompletionDurability {
-    /// File payload flushed AND parent directory metadata synchronously flushed
-    /// (Linux `fsync(dir_fd)`, macOS `F_FULLFSYNC` / `fsync`).
+    /// File payload flushed AND parent directory metadata synchronously flushed with full host
+    /// barrier semantics (Linux `fsync(dir_fd)`, macOS `F_FULLFSYNC`).
     FullDirectoryAndFileSync,
+    /// File payload AND parent directory metadata flushed via POSIX `fsync` when the host
+    /// filesystem does not support stronger disk-cache barrier ioctls (e.g., macOS volumes where
+    /// `F_FULLFSYNC` returns `ENOTSUP`/`EINVAL` and fallback `fsync` succeeds).
+    DirectoryAndFileSyncedWithoutFullBarrier,
     /// Payload flushed pre-rename, atomic rename executed with `FILE_FLAG_WRITE_THROUGH`, and
     /// renamed file handle flushed post-rename (`FlushFileBuffers`), while unprivileged Win32/NTFS
     /// provides no user-mode guarantee that parent directory index buffers survive sudden power loss.

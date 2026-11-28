@@ -68,6 +68,7 @@ fn stage_verified_folder(
             key,
             budgets.try_acquire_open_file().unwrap(),
             budgets.try_acquire_open_file().unwrap(),
+            budgets.try_acquire_open_file().unwrap(),
         )
         .unwrap();
     let cancel = AtomicBool::new(false);
@@ -113,7 +114,7 @@ fn test_folder_crash_recovery_pre_rename_post_rename_and_live_lock() {
         stage_verified_folder(&root, &budgets, key_post, "Recovered", &[("sub/a.txt", b"hello-world")]);
     let fin = finalize_folder_durable_with_hooks(
         &root, staged_post, &man_post, tree_root, &file_roots,
-        DurabilityLevel::FullDirectoryAndFileSync, &cancel,
+        DurabilityLevel::FullDirectoryAndFileSync, &budgets, &cancel,
         FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
         |_| {},
     )
@@ -155,7 +156,7 @@ fn test_p1_10_persistent_uncertainty_survives_second_crash_and_isolates_corrupt_
         stage_verified_folder(&root, &budgets, key_nb, "NoBtimeDir", &[("sub/f.txt", b"payload")]);
     let _ = finalize_folder_durable_with_hooks(
         &root, staged_nb, &man_nb, tr_nb, &fr_nb, DurabilityLevel::FullDirectoryAndFileSync,
-        &cancel, FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+        &budgets, &cancel, FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
         |_| {},
     )
     .unwrap();
@@ -169,7 +170,7 @@ fn test_p1_10_persistent_uncertainty_survives_second_crash_and_isolates_corrupt_
 
     // First recovery crashes right AFTER persisting CompletedIdentityUncertain.
     let err_second_crash = recover_post_finalization_crash_with_hooks(
-        &root, key_nb, RecoveryFaultHooks { simulate_crash_after_phase_persist: true },
+        &root, key_nb, RecoveryFaultHooks { simulate_crash_after_phase_persist: true, ..Default::default() },
     );
     assert!(err_second_crash.is_err());
     // Second recovery after crash MUST still report RecoveredIdentityUncertain (never Completed!).
@@ -186,13 +187,13 @@ fn test_p1_10_persistent_uncertainty_survives_second_crash_and_isolates_corrupt_
         stage_verified_folder(&root, &budgets, key_div, "DivergedDir", &[("sub/f.txt", b"original")]);
     let _ = finalize_folder_durable_with_hooks(
         &root, staged_div, &man_div, tr_div, &fr_div, DurabilityLevel::FullDirectoryAndFileSync,
-        &cancel, FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+        &budgets, &cancel, FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
         |_| {},
     )
     .unwrap();
     fs::write(recv_dir.join("DivergedDir/sub/f.txt"), b"user-edited-after-publish").unwrap();
     let _ = recover_post_finalization_crash_with_hooks(
-        &root, key_div, RecoveryFaultHooks { simulate_crash_after_phase_persist: true },
+        &root, key_div, RecoveryFaultHooks { simulate_crash_after_phase_persist: true, ..Default::default() },
     );
     let outcome_div = recover_post_finalization_crash(&root, key_div).unwrap();
     assert!(matches!(
@@ -211,7 +212,7 @@ fn test_p1_10_persistent_uncertainty_survives_second_crash_and_isolates_corrupt_
         stage_verified_folder(&root, &budgets, key_decoy, "DecoyDir", &[("sub/f.txt", b"real")]);
     let _ = finalize_folder_durable_with_hooks(
         &root, staged_dec, &man_dec, tr_dec, &fr_dec, DurabilityLevel::FullDirectoryAndFileSync,
-        &cancel, FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
+        &budgets, &cancel, FinalizeFaultHooks { simulate_crash_after_rename: true, ..Default::default() },
         |_| {},
     )
     .unwrap();

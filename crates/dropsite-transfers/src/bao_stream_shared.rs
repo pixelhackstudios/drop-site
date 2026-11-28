@@ -77,6 +77,32 @@ pub(crate) async fn encode_small_file_bao_into_slab<S: TransferDataSink>(
     )
 }
 
+/// Wraps an `AsyncSliceReader` to report monotonic logical payload bytes read (excluding wire
+/// headers and Bao parent hashes) for large individual files (`P2`).
+struct ProgressSliceReader<R> {
+    inner: R,
+    progress: Option<(Arc<AtomicU64>, u64)>,
+    max_end: u64,
+}
+
+impl<R: AsyncSliceReader> AsyncSliceReader for ProgressSliceReader<R> {
+    async fn read_at(&mut self, offset: u64, len: usize) -> io::Result<Bytes> {
+        let bytes = self.inner.read_at(offset, len).await?;
+        if let Some((ref counter, base)) = self.progress {
+            let end = offset.saturating_add(bytes.len() as u64);
+            if end > self.max_end {
+                self.max_end = end;
+                counter.store(base.saturating_add(end), Ordering::Relaxed);
+            }
+        }
+        Ok(bytes)
+    }
+
+    async fn size(&mut self) -> io::Result<u64> {
+        self.inner.size().await
+    }
+}
+
 /// Shared disk-outboard Bao encoder (`P1-07`) writing into a caller-owned `SlabStreamWriter`
 /// without calling `flush()` or `sink.finish()`.
 #[allow(clippy::too_many_arguments)]
@@ -90,37 +116,25 @@ pub(crate) async fn encode_large_file_bao_into_slab<S: TransferDataSink>(
     buf_permit: Arc<BufferPoolPermit>,
     io_tracker: Arc<BlockingIoTracker>,
     hooks: StreamIoFaultHooks,
+    payload_progress: Option<(Arc<AtomicU64>, u64)>,
 ) -> Result<(), TransferError> {
     let (ob_root, ob_tree, ob_file, ob_bytes, ob_space, ob_file_permit) = outboard.into_parts();
     let permits = Arc::new(SendWorkerPermits {
-        _buf: buf_permit,
-        _src_clone: src_clone_permit,
-        _ob_file: ob_file_permit,
-        _ob_space: ob_space,
+        _buf: buf_permit, _src_clone: src_clone_permit, _ob_file: ob_file_permit, _ob_space: ob_space,
     });
-    let src_reader = SlabFileSliceReader::new(
-        src_file,
-        total_bytes,
-        DEFAULT_SLAB_BYTES,
-        cancel.clone(),
-        permits.clone(),
-        io_tracker.clone(),
-        hooks.read_delay_ms,
-    );
-    let ob_reader = SlabFileSliceReader::new(
-        ob_file,
-        ob_bytes,
-        OUTBOARD_SLAB_BYTES,
-        cancel.clone(),
-        permits,
-        io_tracker,
-        hooks.read_delay_ms,
-    );
-    let mut post_ob = PostOrderOutboard {
-        root: blake3::Hash::from(ob_root),
-        tree: ob_tree,
-        data: ob_reader,
+    let src_reader = ProgressSliceReader {
+        inner: SlabFileSliceReader::new(
+            src_file, total_bytes, DEFAULT_SLAB_BYTES, cancel.clone(),
+            permits.clone(), io_tracker.clone(), hooks.read_delay_ms,
+        ),
+        progress: payload_progress,
+        max_end: 0,
     };
+    let ob_reader = SlabFileSliceReader::new(
+        ob_file, ob_bytes, OUTBOARD_SLAB_BYTES, cancel.clone(),
+        permits, io_tracker, hooks.read_delay_ms,
+    );
+    let mut post_ob = PostOrderOutboard { root: blake3::Hash::from(ob_root), tree: ob_tree, data: ob_reader };
     map_encode_res(
         encode_ranges_validated(src_reader, &mut post_ob, &ChunkRanges::all(), slab_writer).await,
         &cancel,
