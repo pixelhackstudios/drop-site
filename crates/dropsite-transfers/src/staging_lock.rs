@@ -3,7 +3,7 @@ use std::io::ErrorKind;
 
 use cap_std::fs::Dir;
 
-use crate::confined_remove::{remove_dir_if_present, remove_dir_tree_confined};
+use crate::confined_remove::{CleanupOpGuard, remove_dir_if_present, remove_dir_tree_confined};
 use crate::confinement::{
     ConfinedReceiveRoot, STAGED_PAYLOAD_NAME, STAGING_COORD_LOCK_NAME, STAGING_LOCK_NAME,
     StagedTransfer, validate_staging_key,
@@ -117,8 +117,11 @@ pub(crate) fn cleanup_transfer_staging_locked(
     staging_dir: &Dir,
     staging_id: FileIdentity,
     staging_key: &str,
+    op: &CleanupOpGuard<'_>,
 ) -> Result<(), TransferError> {
-    cleanup_transfer_staging_locked_with_hooks(staging_dir, staging_id, staging_key, CleanupFaultHooks::default())
+    cleanup_transfer_staging_locked_with_hooks(
+        staging_dir, staging_id, staging_key, CleanupFaultHooks::default(), op,
+    )
 }
 
 pub(crate) fn cleanup_transfer_staging_locked_with_hooks(
@@ -126,17 +129,22 @@ pub(crate) fn cleanup_transfer_staging_locked_with_hooks(
     staging_id: FileIdentity,
     staging_key: &str,
     hooks: CleanupFaultHooks,
+    op: &CleanupOpGuard<'_>,
 ) -> Result<(), TransferError> {
+    let tdir_permit = op.acquire_handle();
     let tdir = match open_child_dir_nofollow_classified(staging_dir, staging_key, Some(staging_id))? {
         OpenChildDirOutcome::Opened(d, _) => d,
         OpenChildDirOutcome::NotFound => return Ok(()),
         OpenChildDirOutcome::NotDirectoryOrLink(_) => {
+            drop(tdir_permit);
             remove_non_dir_or_reparse_entry(staging_dir, staging_key)?;
             let _ = sync_dir_handle(staging_dir)?;
             return Ok(());
         }
     };
-    remove_dir_tree_confined(&tdir, crate::folder_confinement::STAGED_FOLDER_TREE_NAME, Some(staging_id))?;
+    remove_dir_tree_confined(
+        &tdir, crate::folder_confinement::STAGED_FOLDER_TREE_NAME, Some(staging_id), op,
+    )?;
     if hooks.crash_after_tree_delete {
         return Err(TransferError::Io("simulated crash after payload-tree delete".into()));
     }
@@ -157,7 +165,7 @@ pub(crate) fn cleanup_transfer_staging_locked_with_hooks(
         return Err(TransferError::Io("simulated crash after finalize.cbor delete".into()));
     }
     remove_file_if_present(&tdir, STAGING_LOCK_NAME)?;
-    drop(tdir);
+    drop((tdir, tdir_permit));
     remove_dir_if_present(staging_dir, staging_key)?;
     let _ = sync_dir_handle(staging_dir)?;
     Ok(())
@@ -175,11 +183,14 @@ pub(crate) fn verify_staging_unlocked_for_cleanup(
     staging_dir: &Dir,
     staging_id: FileIdentity,
     staging_key: &str,
+    op: &CleanupOpGuard<'_>,
 ) -> Result<(), TransferError> {
+    let _tdir_p = op.acquire_handle();
     let tdir = match open_child_dir_nofollow_classified(staging_dir, staging_key, Some(staging_id))? {
         OpenChildDirOutcome::Opened(d, _) => d,
         OpenChildDirOutcome::NotFound | OpenChildDirOutcome::NotDirectoryOrLink(_) => return Ok(()),
     };
+    let _lock_p = op.acquire_handle();
     let lock_file = match open_child_file_rw_nofollow(&tdir, STAGING_LOCK_NAME, false, Some(staging_id))? {
         OpenRwOutcome::Opened(f) => f,
         OpenRwOutcome::NotFound | OpenRwOutcome::AlreadyExists => return Ok(()),
@@ -207,13 +218,18 @@ impl ConfinedReceiveRoot {
         &self, staging_key: &str, transfer_dir: Dir, lock_file: File, hooks: CleanupFaultHooks,
     ) -> Result<(), TransferError> {
         validate_staging_key(staging_key)?;
+        // Strict lock hierarchy: `.staging.lock` BEFORE `cleanup_allowance.enter_op()`.
         let _coord_lock = self.acquire_coord_lock()?;
         drop(lock_file);
         drop(transfer_dir);
-        cleanup_transfer_staging_locked_with_hooks(self.staging_dir(), self.staging_identity(), staging_key, hooks)
+        let op = self.cleanup_allowance().enter_op();
+        let _coord_p = op.acquire_handle();
+        cleanup_transfer_staging_locked_with_hooks(
+            self.staging_dir(), self.staging_identity(), staging_key, hooks, &op,
+        )
     }
 
-    /// Two-phase non-blocking folder cleanup (`P1-04`, `P1-05`, `P1-06`).
+    /// Two-phase non-blocking folder cleanup (`P1-04`, `P1-05`).
     pub fn cleanup_owned_folder_staging(
         &self, staging_key: &str, transfer_dir: Dir, lock_file: File,
     ) -> Result<(), TransferError> {
@@ -225,7 +241,13 @@ impl ConfinedReceiveRoot {
         &self, staging_key: &str, transfer_dir: Dir, lock_file: File, hooks: CleanupFaultHooks,
     ) -> Result<(), TransferError> {
         validate_staging_key(staging_key)?;
-        remove_dir_tree_confined(&transfer_dir, crate::folder_confinement::STAGED_FOLDER_TREE_NAME, Some(self.staging_identity()))?;
+        {
+            let op = self.cleanup_allowance().enter_op();
+            remove_dir_tree_confined(
+                &transfer_dir, crate::folder_confinement::STAGED_FOLDER_TREE_NAME,
+                Some(self.staging_identity()), &op,
+            )?;
+        }
         if hooks.crash_after_tree_delete {
             return Err(TransferError::Io("simulated crash after payload-tree delete".into()));
         }
@@ -237,13 +259,19 @@ impl ConfinedReceiveRoot {
         let _coord_lock = self.acquire_coord_lock()?;
         drop(lock_file);
         drop(transfer_dir);
-        cleanup_transfer_staging_locked_with_hooks(self.staging_dir(), self.staging_identity(), staging_key, hooks)
+        let op = self.cleanup_allowance().enter_op();
+        let _coord_p = op.acquire_handle();
+        cleanup_transfer_staging_locked_with_hooks(
+            self.staging_dir(), self.staging_identity(), staging_key, hooks, &op,
+        )
     }
 
     pub fn cleanup_transfer_staging(&self, staging_key: &str) -> Result<(), TransferError> {
         validate_staging_key(staging_key)?;
         let _coord_lock = self.acquire_coord_lock()?;
-        verify_staging_unlocked_for_cleanup(self.staging_dir(), self.staging_identity(), staging_key)?;
-        cleanup_transfer_staging_locked(self.staging_dir(), self.staging_identity(), staging_key)
+        let op = self.cleanup_allowance().enter_op();
+        let _coord_p = op.acquire_handle();
+        verify_staging_unlocked_for_cleanup(self.staging_dir(), self.staging_identity(), staging_key, &op)?;
+        cleanup_transfer_staging_locked(self.staging_dir(), self.staging_identity(), staging_key, &op)
     }
 }

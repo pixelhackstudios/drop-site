@@ -155,6 +155,28 @@ pub enum CompletionDurability {
     FileFlushedDirectorySyncUnavailable,
 }
 
+impl CompletionDurability {
+    /// Map a local durability classification to a wire-compatible value for the negotiated
+    /// session protocol version (`PROTOCOL.md` §5.2):
+    /// - `PROTOCOL_VERSION_V2`+: supports all variants including `DirectoryAndFileSyncedWithoutFullBarrier`.
+    /// - `PROTOCOL_VERSION_V1` (M1.2 peers): conservatively maps `DirectoryAndFileSyncedWithoutFullBarrier`
+    ///   to `FileFlushedDirectorySyncUnavailable` so legacy peers never receive an unknown enum variant
+    ///   and barrier guarantees are never overstated.
+    pub fn for_wire_protocol_version(self, negotiated_version: u16) -> Self {
+        if negotiated_version >= crate::PROTOCOL_VERSION_V2 {
+            self
+        } else {
+            match self {
+                Self::FullDirectoryAndFileSync => Self::FullDirectoryAndFileSync,
+                Self::DirectoryAndFileSyncedWithoutFullBarrier
+                | Self::FileFlushedDirectorySyncUnavailable => {
+                    Self::FileFlushedDirectorySyncUnavailable
+                }
+            }
+        }
+    }
+}
+
 /// Application-level durable completion confirmation (sent ONLY after durable finalization).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferComplete {
@@ -222,10 +244,7 @@ impl TransferMessage {
 impl TransferOffer {
     pub fn validate_bounds(&self) -> Result<(), ProtocolError> {
         if self.version != PROTOCOL_VERSION_V1 {
-            return Err(ProtocolError::Violation(format!(
-                "unsupported transfer offer version {}",
-                self.version
-            )));
+            return Err(ProtocolError::Violation(format!("unsupported transfer offer version {}", self.version)));
         }
         if self.chunk_group_log != BAO_CHUNK_GROUP_LOG {
             return Err(ProtocolError::Violation(format!(
@@ -234,10 +253,7 @@ impl TransferOffer {
             )));
         }
         if self.file_name.is_empty() || self.file_name.len() > MAX_TRANSFER_FILENAME_BYTES {
-            return Err(ProtocolError::Violation(format!(
-                "invalid transfer filename byte length {}",
-                self.file_name.len()
-            )));
+            return Err(ProtocolError::Violation(format!("invalid transfer filename byte length {}", self.file_name.len())));
         }
         Ok(())
     }
@@ -253,10 +269,7 @@ pub struct TransferDataHeader {
 impl TransferDataHeader {
     pub fn validate_bounds(&self) -> Result<(), ProtocolError> {
         if self.version != PROTOCOL_VERSION_V1 {
-            return Err(ProtocolError::Violation(format!(
-                "unsupported transfer data header version {}",
-                self.version
-            )));
+            return Err(ProtocolError::Violation(format!("unsupported transfer data header version {}", self.version)));
         }
         Ok(())
     }
@@ -264,28 +277,16 @@ impl TransferDataHeader {
 
 /// Deterministic commitment binding `TransferOffer` metadata to the authenticated session `H_id`.
 /// Carried and verified in both `TransferReady` and `TransferComplete`.
-pub fn transfer_offer_commitment(
-    h_id: &[u8; 32],
-    offer: &TransferOffer,
-) -> Result<[u8; 32], ProtocolError> {
+pub fn transfer_offer_commitment(h_id: &[u8; 32], offer: &TransferOffer) -> Result<[u8; 32], ProtocolError> {
     offer.validate_bounds()?;
-    let bytes = encode_cde_bounded(
-        &(serde_bytes::Bytes::new(h_id), offer),
-        MAX_CONTROL_FRAME_BYTES,
-    )?;
+    let bytes = encode_cde_bounded(&(serde_bytes::Bytes::new(h_id), offer), MAX_CONTROL_FRAME_BYTES)?;
     Ok(blake3::derive_key("dropsite-v1-transfer-offer", &bytes))
 }
 
-pub fn verify_offer_commitment(
-    h_id: &[u8; 32],
-    offer: &TransferOffer,
-    received: &[u8; 32],
-) -> Result<(), ProtocolError> {
+pub fn verify_offer_commitment(h_id: &[u8; 32], offer: &TransferOffer, received: &[u8; 32]) -> Result<(), ProtocolError> {
     let expected = transfer_offer_commitment(h_id, offer)?;
     if !bool::from(expected.ct_eq(received)) {
-        return Err(ProtocolError::CryptoFailed(
-            "transfer offer_commitment mismatch".into(),
-        ));
+        return Err(ProtocolError::CryptoFailed("transfer offer_commitment mismatch".into()));
     }
     Ok(())
 }

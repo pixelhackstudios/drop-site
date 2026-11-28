@@ -5,6 +5,7 @@ use dropsite_protocol::{
     BAO_CHUNK_GROUP_LOG, FolderTreeRootHasher, MAX_MANIFEST_CHUNK_BYTES, TransferId,
 };
 
+use crate::durability::FinalizationPhase;
 use crate::folder_confinement::{STAGED_MANIFEST_NAME, STAGED_MANIFEST_TMP_NAME};
 use crate::folder_durability::FolderFinalizationRecord;
 use crate::folder_manifest::{
@@ -15,21 +16,102 @@ use crate::platform::{
     DurabilityLevel, combine_durability, open_child_file_create_new_nofollow,
     open_child_file_nofollow, sync_dir_handle, sync_file_durable_level,
 };
-use crate::{ResourceBudgetManager, TransferError, ValidatedFileName};
+use crate::{ResourceBudgetManager, TransferBudgetConfig, TransferError, ValidatedFileName};
 
 /// Verified, budget-owned recovery manifest loaded from `manifest.cbor` (`P1-02`, `P1-03`).
-/// Every field, path, ordering rule, collision rule, canonical `manifest_hash`, and aggregate
-/// `tree_root` has been cryptographically verified against `finalize.cbor` before construction.
 pub(crate) struct VerifiedRecoveryManifest {
     pub manifest: BudgetedFolderManifest,
     pub file_roots: Vec<[u8; 32]>,
 }
 
-/// Stream the canonical manifest representation followed by raw 32-byte per-file `bao_root`s
-/// directly to `manifest.tmp`, sync, and atomically rename to `manifest.cbor` (`P1-02`, `P1-06`).
-///
-/// Reuses `CanonicalManifestEncoder` with bounded `48 KiB` chunks under `ResourceBudgetManager`
-/// — zero duplicated path vectors and zero contiguous full-manifest buffer allocation.
+/// Basic untrusted journal validation executed BEFORE dispatching on ANY recovery phase (`P1-02`).
+/// Verifies staging-key association, `desired_name`/`attempted_name` validity, entry/byte bounds,
+/// and phase-field consistency (terminal names, durability presence, non-empty uncertainty reasons).
+pub(crate) fn validate_folder_journal_basic(
+    staging_key: &str,
+    record: &FolderFinalizationRecord,
+    cfg: &TransferBudgetConfig,
+) -> Result<(ValidatedFileName, u64), TransferError> {
+    if record.staging_key != staging_key {
+        return Err(TransferError::Io(format!(
+            "finalize.cbor staging_key `{}` does not match directory `{staging_key}`",
+            record.staging_key
+        )));
+    }
+    let root_name = ValidatedFileName::parse(&record.desired_name).map_err(|e| {
+        TransferError::Io(format!("invalid desired_name in finalize.cbor: {e}"))
+    })?;
+    let _ = ValidatedFileName::parse(&record.attempted_name).map_err(|e| {
+        TransferError::Io(format!("invalid attempted_name in finalize.cbor: {e}"))
+    })?;
+    let total_entries = record
+        .dir_count
+        .checked_add(record.file_count)
+        .ok_or_else(|| TransferError::Io("finalize.cbor entry count overflow".into()))?;
+    if total_entries > cfg.max_folder_entries {
+        return Err(TransferError::Io(format!(
+            "finalize.cbor entry count {total_entries} exceeds max_folder_entries ({})",
+            cfg.max_folder_entries
+        )));
+    }
+    if record.manifest_bytes == 0 || record.manifest_bytes > cfg.max_manifest_bytes as u64 {
+        return Err(TransferError::Io(format!(
+            "finalize.cbor manifest_bytes {} out of bounds (1..={})",
+            record.manifest_bytes, cfg.max_manifest_bytes
+        )));
+    }
+    let roots_bytes = record
+        .file_count
+        .checked_mul(32)
+        .ok_or_else(|| TransferError::Io("finalize.cbor file_roots byte overflow".into()))?;
+    let expected_file_len = record
+        .manifest_bytes
+        .checked_add(roots_bytes)
+        .ok_or_else(|| TransferError::Io("manifest.cbor expected size overflow".into()))?;
+
+    match &record.phase {
+        FinalizationPhase::Completed { final_name } => {
+            validate_terminal_name(final_name, &record.attempted_name)?;
+            if record.final_durability.is_none() {
+                return Err(TransferError::Io(
+                    "Completed folder finalize.cbor missing final_durability".into(),
+                ));
+            }
+        }
+        FinalizationPhase::CompletedIdentityUncertain { final_name, reason }
+        | FinalizationPhase::PublishedContentUncertain { final_name, reason } => {
+            validate_terminal_name(final_name, &record.attempted_name)?;
+            if reason.trim().is_empty() {
+                return Err(TransferError::Io(
+                    "uncertain folder finalize.cbor has empty reason".into(),
+                ));
+            }
+        }
+        FinalizationPhase::Finalizing | FinalizationPhase::AbortingPreCommit => {
+            if record.final_durability.is_some() {
+                return Err(TransferError::Io(
+                    "non-completed folder finalize.cbor has unexpected final_durability".into(),
+                ));
+            }
+        }
+    }
+    Ok((root_name, expected_file_len))
+}
+
+fn validate_terminal_name(final_name: &str, attempted_name: &str) -> Result<(), TransferError> {
+    let _ = ValidatedFileName::parse(final_name).map_err(|e| {
+        TransferError::Io(format!("invalid terminal final_name in finalize.cbor: {e}"))
+    })?;
+    if final_name != attempted_name {
+        return Err(TransferError::Io(format!(
+            "terminal final_name `{final_name}` contradicts attempted_name `{attempted_name}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Stream canonical manifest + raw 32-byte per-file `bao_root`s directly to `manifest.tmp`, sync,
+/// and atomically rename to `manifest.cbor` (`P1-02`, `P1-06`).
 pub fn persist_recovery_manifest(
     transfer_dir: &Dir,
     manifest: &BudgetedFolderManifest,
@@ -65,7 +147,6 @@ pub fn persist_recovery_manifest(
     }
     drop(enc);
 
-    // Stream raw 32-byte per-file roots via a fixed 4 KiB stack buffer (zero heap allocation).
     let mut root_buf = [0u8; 4096];
     let mut off = 0usize;
     for root in file_roots {
@@ -83,9 +164,7 @@ pub fn persist_recovery_manifest(
     }
 
     let d_file = sync_file_durable_level(&tmp)?;
-    drop(tmp);
-    drop(tmp_permit);
-
+    drop((tmp, tmp_permit));
     transfer_dir
         .rename(STAGED_MANIFEST_TMP_NAME, transfer_dir, STAGED_MANIFEST_NAME)
         .map_err(|e| TransferError::Io(format!("atomic replace manifest.cbor failed: {e}")))?;
@@ -94,56 +173,15 @@ pub fn persist_recovery_manifest(
     Ok(combine_durability(d_file, d_dir))
 }
 
-/// Treat persisted `finalize.cbor` and `manifest.cbor` as untrusted until validated (`P1-02`, `P1-03`).
-///
-/// Validates staging-key association, root/attempted names, entry and byte limits, streams
-/// `manifest.cbor` through `StreamingManifestDecoder` under `budgets` (recomputing and verifying
-/// the canonical `manifest_hash`, every `ValidatedRelPath`, canonical ordering, parent existence,
-/// D145 collisions, counts, and sizes), then verifies the trailing per-file `bao_root`s against
-/// `record.tree_root` and exact EOF before returning.
+/// Stream and verify `manifest.cbor` canonical commitment and trailing `file_roots` (`P1-02`, `P1-03`).
 pub(crate) fn load_and_verify_recovery_manifest(
     transfer_dir: &Dir,
     staging_key: &str,
     record: &FolderFinalizationRecord,
     budgets: &ResourceBudgetManager,
 ) -> Result<VerifiedRecoveryManifest, TransferError> {
-    if record.staging_key != staging_key {
-        return Err(TransferError::Io(format!(
-            "finalize.cbor staging_key `{}` does not match directory `{staging_key}`",
-            record.staging_key
-        )));
-    }
-    let root_name = ValidatedFileName::parse(&record.desired_name).map_err(|e| {
-        TransferError::Io(format!("invalid desired_name in finalize.cbor: {e}"))
-    })?;
-    let _ = ValidatedFileName::parse(&record.attempted_name).map_err(|e| {
-        TransferError::Io(format!("invalid attempted_name in finalize.cbor: {e}"))
-    })?;
-    let cfg = budgets.config();
-    let total_entries = record
-        .dir_count
-        .checked_add(record.file_count)
-        .ok_or_else(|| TransferError::Io("finalize.cbor entry count overflow".into()))?;
-    if total_entries > cfg.max_folder_entries {
-        return Err(TransferError::Io(format!(
-            "finalize.cbor entry count {total_entries} exceeds max_folder_entries ({})",
-            cfg.max_folder_entries
-        )));
-    }
-    if record.manifest_bytes == 0 || record.manifest_bytes > cfg.max_manifest_bytes as u64 {
-        return Err(TransferError::Io(format!(
-            "finalize.cbor manifest_bytes {} out of bounds (1..={})",
-            record.manifest_bytes, cfg.max_manifest_bytes
-        )));
-    }
-    let roots_bytes = record
-        .file_count
-        .checked_mul(32)
-        .ok_or_else(|| TransferError::Io("finalize.cbor file_roots byte overflow".into()))?;
-    let expected_file_len = record
-        .manifest_bytes
-        .checked_add(roots_bytes)
-        .ok_or_else(|| TransferError::Io("manifest.cbor expected size overflow".into()))?;
+    let (root_name, expected_file_len) =
+        validate_folder_journal_basic(staging_key, record, budgets.config())?;
 
     let file_permit = budgets.try_acquire_open_file()?;
     let (mut file, ev) = open_child_file_nofollow(transfer_dir, STAGED_MANIFEST_NAME, None, false)
@@ -181,16 +219,12 @@ pub(crate) fn load_and_verify_recovery_manifest(
         })?;
         remaining -= want as u64;
     }
-    drop(buf);
-    drop(read_buf_permit);
+    drop((buf, read_buf_permit));
 
     let manifest = decoder.finish().map_err(|e| {
-        TransferError::Io(format!(
-            "recovery manifest.cbor commitment verification failed: {e}"
-        ))
+        TransferError::Io(format!("recovery manifest.cbor commitment verification failed: {e}"))
     })?;
 
-    // Per-file 32-byte root storage is already reserved inside `manifest`'s retained permit headroom.
     let file_count = usize::try_from(record.file_count)
         .map_err(|_| TransferError::Io("recovery file_count exceeds usize".into()))?;
     let mut file_roots = Vec::with_capacity(file_count);
@@ -208,12 +242,9 @@ pub(crate) fn load_and_verify_recovery_manifest(
         .map_err(|e| TransferError::Io(format!("verify manifest.cbor EOF failed: {e}")))?
         != 0
     {
-        return Err(TransferError::Io(
-            "manifest.cbor contains unexpected trailing bytes".into(),
-        ));
+        return Err(TransferError::Io("manifest.cbor contains unexpected trailing bytes".into()));
     }
-    drop(file);
-    drop(file_permit);
+    drop((file, file_permit));
 
     if tree_hasher.finalize() != record.tree_root {
         return Err(TransferError::Io(

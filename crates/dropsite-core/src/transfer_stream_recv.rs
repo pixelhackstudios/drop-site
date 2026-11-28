@@ -31,6 +31,7 @@ use crate::transfer_stream_recv_fin::{
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_receiver_streaming(
     shared: &Arc<RuntimeShared>,
+    negotiated_version: u16,
     receive_dir: PathBuf,
     wire_key: WireTransferKey,
     fsm: &mut ReceiverTransferFsm,
@@ -270,7 +271,8 @@ pub(crate) async fn run_receiver_streaming(
 
     let staged_ready = cleanup_handle.reassemble(synced_file, open_permit);
     run_receiver_finalize(
-        shared, recv_root, staged_ready, bao_root, fsm, view, tid, send, ctrl_rx, cancel_rx, cancel_flag,
+        shared, negotiated_version, recv_root, staged_ready, bao_root, fsm, view, tid, send,
+        ctrl_rx, cancel_rx, cancel_flag,
     )
     .await
 }

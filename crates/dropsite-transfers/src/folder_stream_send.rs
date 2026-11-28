@@ -149,31 +149,32 @@ pub async fn stream_send_folder_verified<S: TransferDataSink>(
             let hash_permit = budgets.try_acquire_hash_worker()?;
 
             let plan_prep = plan.clone();
+            let budgets_prep = budgets.clone();
             let cancel_prep = cancel.clone();
             let hashed_prep = progress.prep_file_hashed_bytes.clone();
             let prep_tok = io_tracker.begin();
-            let (src_file, outboard, stream_clone) = tokio::task::spawn_blocking(move || {
-                let _tok = prep_tok;
-                let file_for_prep = src_file
-                    .try_clone()
-                    .map_err(|e| TransferError::Io(format!("clone file for prep failed: {e}")))?;
-                let ob = DiskBackedOutboard::build_from_open_file(
-                    &file_for_prep, expected_size, &cancel_prep, &hashed_prep, Some(ob_space),
-                    ob_file_permit, src_clone_permit, prep_buf_permit, hash_permit,
-                )?;
-                plan_prep.verify_open_file_unchanged(idx, &src_file)?;
-                let stream_clone = src_file
-                    .try_clone()
-                    .map_err(|e| TransferError::Io(format!("clone file for stream failed: {e}")))?;
-                Ok::<_, TransferError>((src_file, ob, stream_clone))
-            })
-            .await
-            .map_err(|e| TransferError::Io(format!("blocking outboard prep failed: {e}")))??;
+            let (src_file, src_permit, outboard, stream_clone, stream_clone_permit) =
+                tokio::task::spawn_blocking(move || {
+                    let _tok = prep_tok;
+                    let ob = DiskBackedOutboard::build_from_open_file(
+                        &src_file, expected_size, &cancel_prep, &hashed_prep, Some(ob_space),
+                        ob_file_permit, src_clone_permit, prep_buf_permit, hash_permit,
+                    )?;
+                    plan_prep.verify_open_file_unchanged(idx, &src_file)?;
+                    let stream_clone_permit = budgets_prep.try_acquire_open_file()?;
+                    let stream_clone = src_file
+                        .try_clone()
+                        .map_err(|e| TransferError::Io(format!("clone file for stream failed: {e}")))?;
+                    Ok::<_, TransferError>((
+                        src_file, src_permit, ob, stream_clone, stream_clone_permit,
+                    ))
+                })
+                .await
+                .map_err(|e| TransferError::Io(format!("blocking outboard prep failed: {e}")))??;
 
             let root = outboard.root();
             let fhdr = FileStreamHeader { entry_index: idx as u64, size: expected_size, bao_root: root };
             write_framed_cbor(&mut slab_writer, &fhdr, MAX_FILE_STREAM_HEADER_BYTES).await?;
-            let stream_clone_permit = budgets.try_acquire_open_file()?;
             encode_large_file_bao_into_slab(
                 stream_clone, expected_size, outboard, &mut slab_writer, cancel.clone(),
                 stream_clone_permit, buf_permit.clone(), io_tracker.clone(), hooks,

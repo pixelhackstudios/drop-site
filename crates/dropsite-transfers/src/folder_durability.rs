@@ -148,7 +148,8 @@ where
             final_durability: None,
             phase: FinalizationPhase::Finalizing,
         };
-        persist_record_budgeted(&transfer_dir, &record, budgets)?;
+        let rec_dur = persist_record_budgeted(&transfer_dir, &record, budgets)?;
+        durability = combine_durability(durability, rec_dur);
         if hooks.simulate_crash_before_rename {
             return Err(TransferError::Io(
                 "simulated crash after Finalizing journal before atomic rename".into(),
@@ -169,7 +170,7 @@ where
         // `payload-tree/` so a crash mid-cleanup never misroutes recovery post-commit (`P1-04`).
         if cancel_flag.load(Ordering::SeqCst) {
             record.phase = FinalizationPhase::AbortingPreCommit;
-            persist_record_budgeted(&transfer_dir, &record, budgets)?;
+            let _ = persist_record_budgeted(&transfer_dir, &record, budgets)?;
             root.cleanup_owned_folder_staging_with_hooks(
                 &staging_key,
                 transfer_dir,
@@ -234,15 +235,22 @@ where
                         });
                     }
                 };
-                let final_dur = combine_durability(durability, post_dur);
+                let mut final_dur = combine_durability(durability, post_dur);
+                if let Some(forced) = hooks.force_durability_override {
+                    final_dur = combine_durability(final_dur, forced);
+                }
                 record.final_durability = Some(final_dur);
                 record.phase = FinalizationPhase::Completed { final_name: cand.clone() };
-                if let Err(e) = persist_record_budgeted(&transfer_dir, &record, budgets) {
-                    return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
-                        final_name: cand,
-                        reason: e.to_string(),
-                    });
-                }
+                let comp_dur = match persist_record_budgeted(&transfer_dir, &record, budgets) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
+                            final_name: cand,
+                            reason: e.to_string(),
+                        });
+                    }
+                };
+                final_dur = combine_durability(final_dur, comp_dur);
                 let cleanup_error = root
                     .cleanup_owned_folder_staging(&staging_key, transfer_dir, lock_file)
                     .err()
@@ -263,7 +271,7 @@ fn persist_record_budgeted<T: Serialize>(
     dir: &Dir,
     record: &T,
     budgets: &ResourceBudgetManager,
-) -> Result<(), TransferError> {
+) -> Result<DurabilityLevel, TransferError> {
     let _tmp_or_sync_permit = budgets.try_acquire_open_file()?;
     persist_record_durable(dir, record)
 }

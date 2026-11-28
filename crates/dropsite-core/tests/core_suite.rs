@@ -5,6 +5,7 @@ mod core_suite {
     mod core_slice1_p1_cancel_regressions;
     mod core_slice1_p1_fsm_cancel_regressions;
     mod core_slice1_p1_regressions;
+    mod core_slice2_durability_compat_tests;
     mod core_slice2_p1_14_17_regressions;
     mod core_slice2_p1_17_staging_ownership_tests;
     mod core_slice2_p1_hardening_tests;

@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 
 use cap_std::fs::Dir;
 
+use crate::budget_config::PERSISTENT_RECEIVE_ROOT_HANDLES;
+use crate::confined_remove::EmergencyCleanupAllowance;
 use crate::platform::{
     DurabilityLevel, OpenRwOutcome, RenameOutcome, atomic_rename_noreplace,
     available_bytes_for_dir, open_child_dir_nofollow, open_child_file_create_new_nofollow,
@@ -26,6 +28,7 @@ pub struct ConfinedReceiveRoot {
     root_identity: FileIdentity,
     staging_dir: Dir,
     staging_identity: FileIdentity,
+    cleanup_allowance: EmergencyCleanupAllowance,
 }
 
 /// Exclusive staged transfer directory, kernel liveness lock (`P1-17`), and payload file inside
@@ -93,6 +96,7 @@ impl ConfinedReceiveRoot {
             root_identity: root_ev.identity,
             staging_dir,
             staging_identity: staging_ev.identity,
+            cleanup_allowance: EmergencyCleanupAllowance::default(),
         })
     }
 
@@ -101,6 +105,12 @@ impl ConfinedReceiveRoot {
     pub fn root_identity(&self) -> FileIdentity { self.root_identity }
     pub fn staging_dir(&self) -> &Dir { &self.staging_dir }
     pub fn staging_identity(&self) -> FileIdentity { self.staging_identity }
+    pub(crate) fn cleanup_allowance(&self) -> &EmergencyCleanupAllowance { &self.cleanup_allowance }
+    /// Persistent OS directory handles retained by this root (`root_dir` + `staging_dir`).
+    pub fn persistent_handle_count(&self) -> usize { PERSISTENT_RECEIVE_ROOT_HANDLES }
+    pub fn active_cleanup_handles(&self) -> usize { self.cleanup_allowance.active_handles() }
+    pub fn peak_cleanup_handles(&self) -> usize { self.cleanup_allowance.peak_handles() }
+    pub fn emergency_cleanup_handle_allowance(&self) -> usize { self.cleanup_allowance.max_handles() }
     pub fn available_bytes(&self) -> Result<u64, TransferError> { available_bytes_for_dir(&self.root_dir, &self.root_path) }
     pub fn sync_root_dir(&self) -> Result<DurabilityLevel, TransferError> { sync_dir_handle(&self.root_dir) }
     pub fn sync_staging_dir(&self) -> Result<DurabilityLevel, TransferError> { sync_dir_handle(&self.staging_dir) }
@@ -179,10 +189,13 @@ impl ConfinedReceiveRoot {
                 _lock_permit: lock_permit,
             }),
             Err(e) => {
+                let op = self.cleanup_allowance.enter_op();
+                let _coord_p = op.acquire_handle();
                 match crate::staging_lock::cleanup_transfer_staging_locked(
                     &self.staging_dir,
                     self.staging_identity,
                     staging_key,
+                    &op,
                 ) {
                     Ok(()) => Err(e),
                     Err(cleanup_err) => Err(TransferError::Io(format!(

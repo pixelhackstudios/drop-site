@@ -25,6 +25,7 @@ use crate::wire::{read_cbor_frame_with_timeout, write_cbor_frame_with_timeout};
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_post_consent_receiver(
     shared: &Arc<RuntimeShared>,
+    negotiated_version: u16,
     wire_key: WireTransferKey,
     fsm: &mut ReceiverTransferFsm,
     view: &mut TransferView,
@@ -125,6 +126,7 @@ pub(crate) async fn run_post_consent_receiver(
 
     run_receiver_streaming(
         shared,
+        negotiated_version,
         receive_dir,
         wire_key,
         fsm,

@@ -27,6 +27,7 @@ use crate::wire::write_cbor_frame_with_timeout;
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_receiver_finalize(
     shared: &Arc<RuntimeShared>,
+    negotiated_version: u16,
     recv_root: Arc<ConfinedReceiveRoot>,
     staged: StagedTransfer,
     bao_root: [u8; 32],
@@ -108,10 +109,12 @@ pub(crate) async fn run_receiver_finalize(
             if let Some(err) = cleanup_error {
                 record_staging_cleanup_error(shared, &staging_key, err).await;
             }
-            // Commit boundary crossed! Preserve file even if a cancel raced post-rename.
+            // Commit boundary crossed! Preserve local durability in CoreSnapshot while mapping
+            // wire `TransferComplete.durability` for the negotiated protocol version (`P1-01`).
             view.durability = Some(durability);
             if remote_abort.is_none()
-                && let Ok(complete) = fsm.on_durably_finalized(durability)
+                && let Ok(complete) =
+                    fsm.on_durably_finalized_for_version(durability, negotiated_version)
             {
                 let _ = write_cbor_frame_with_timeout(
                     send,

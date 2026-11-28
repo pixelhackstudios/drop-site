@@ -23,6 +23,17 @@ pub const DEFAULT_MAX_MANIFEST_BYTES: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_MANIFEST_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MIN_FREE_INODES: u64 = 1024;
 
+/// Persistent pinned directory handles owned by each `ConfinedReceiveRoot` (`root_dir` + `staging_dir`).
+pub const PERSISTENT_RECEIVE_ROOT_HANDLES: usize = 2;
+
+/// Maximum simultaneous OS handles held by a single emergency cleanup operation
+/// (`coord_lock` + `transfer_dir` + `payload-tree` root + hand-over-hand/enumerator pair).
+pub const MAX_CLEANUP_HANDLES_PER_OP: usize = 5;
+
+/// Bounded per-root emergency cleanup handle allowance (`P1-04`), kept separate from
+/// `TransferBudgetConfig::max_open_files` so cleanup never deadlocks when transfer handles saturate.
+pub const DEFAULT_EMERGENCY_CLEANUP_HANDLE_ALLOWANCE: usize = 15;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferBudgetConfig {
     pub max_connections: usize,

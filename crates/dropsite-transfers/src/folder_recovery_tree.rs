@@ -5,7 +5,9 @@ use cap_std::fs::Dir;
 use dropsite_protocol::FolderTreeRootHasher;
 
 use crate::dir_enum::{BoundedChildNames, read_sorted_child_names_bounded};
-use crate::durability::{FolderFinalizationRecord, stream_blake3_file};
+use crate::durability::{
+    FolderFinalizationRecord, STREAM_HASH_BUF_BYTES, stream_blake3_file_with_buf,
+};
 use crate::folder_manifest::BudgetedFolderManifest;
 use crate::platform::{open_child_dir_nofollow, open_child_file_nofollow};
 use crate::source_dir_audit::DirHandleCache;
@@ -34,7 +36,16 @@ pub(crate) fn verify_published_tree(
     let files = manifest.files();
     let dir_slots = dirs.len() + 1;
     let total_entries = dirs.len() + files.len();
-    let csr_bytes = (dir_slots + 1 + dir_slots + total_entries).saturating_mul(size_of::<u32>());
+    // Simultaneously live CSR arrays: counts (D+1) + offsets (D+2) + cursor (D+1) + children (N)
+    // = 3*D + 4 + N = 3*dir_slots + 1 + total_entries (`P1-03`).
+    let csr_elems = dir_slots
+        .checked_mul(3)
+        .and_then(|v| v.checked_add(1))
+        .and_then(|v| v.checked_add(total_entries))
+        .ok_or_else(|| TransferError::BudgetExceeded("recovery CSR index overflow".into()))?;
+    let csr_bytes = csr_elems
+        .checked_mul(size_of::<u32>())
+        .ok_or_else(|| TransferError::BudgetExceeded("recovery CSR byte overflow".into()))?;
     let _csr_permit = budgets.try_reserve_manifest_memory(csr_bytes)?;
 
     let mut counts = vec![0u32; dir_slots];
@@ -112,7 +123,10 @@ pub(crate) fn verify_published_tree(
     }
     drop((children, offsets, _csr_permit));
 
-    // 2. Verify every canonical file's size and BLAKE3 root using cached O(1) parent handles.
+    // 2. Verify every canonical file's size and BLAKE3 root using cached O(1) parent handles
+    //    and a single explicitly budgeted 64 KiB hashing scratch buffer (`P1-03`).
+    let _hash_buf_permit = budgets.try_reserve_manifest_memory(STREAM_HASH_BUF_BYTES)?;
+    let mut hash_buf = vec![0u8; STREAM_HASH_BUF_BYTES];
     let mut dir_cache = DirHandleCache::new();
     let mut tree_hasher = FolderTreeRootHasher::new(&record.manifest_hash);
     let mut total_bytes = 0u64;
@@ -146,7 +160,7 @@ pub(crate) fn verify_published_tree(
                 }
                 Err(e) => return Err(e),
             };
-        let (actual_len, actual_hash) = stream_blake3_file(&mut file)?;
+        let (actual_len, actual_hash) = stream_blake3_file_with_buf(&mut file, &mut hash_buf)?;
         drop((file, file_permit));
         if actual_len != f.size || actual_hash != *expected_root {
             return Ok(TreeVerifyResult::Diverged(format!(

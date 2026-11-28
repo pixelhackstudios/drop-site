@@ -3,8 +3,9 @@ use std::io::ErrorKind;
 
 use crate::confinement::{ConfinedReceiveRoot, STAGED_PAYLOAD_NAME};
 use crate::durability::{
-    FINALIZE_RECORD_NAME, FinalizationPhase, StoredFinalizationRecord, load_stored_record_bounded,
-    persist_record_durable, stream_blake3_file,
+    FINALIZE_RECORD_NAME, FinalizationPhase, FinalizationRecord, STREAM_HASH_BUF_BYTES,
+    StoredFinalizationRecord, load_stored_record_bounded, persist_record_durable,
+    stream_blake3_file_with_buf,
 };
 use crate::folder_recovery::recover_folder_record;
 use crate::platform::{
@@ -12,7 +13,7 @@ use crate::platform::{
     open_child_dir_nofollow_classified,
 };
 use crate::staging_lock::{CleanupFaultHooks, open_or_create_staging_lock_file};
-use crate::{ResourceBudgetManager, TransferBudgetConfig, TransferError};
+use crate::{ResourceBudgetManager, TransferBudgetConfig, TransferError, ValidatedFileName};
 
 /// Strength of kernel identity verification during post-finalization crash recovery (`P1-08`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,104 +72,105 @@ pub fn verify_recovery_evidence(
     }
 }
 
-/// Recover or safely clean up a single `.dropsite-staging/<staging_key>/` entry (M1.2-compatible).
-pub fn recover_post_finalization_crash(
-    root: &ConfinedReceiveRoot,
-    staging_key: &str,
-) -> Result<RecoveryOutcome, TransferError> {
-    let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
-    recover_post_finalization_crash_with_budgets_and_hooks(root, staging_key, &budgets, RecoveryFaultHooks::default())
+fn validate_single_file_journal_basic(staging_key: &str, rec: &FinalizationRecord) -> Result<(), TransferError> {
+    if rec.staging_key != staging_key {
+        return Err(TransferError::Io(format!("single-file finalize.cbor staging_key `{}` mismatches `{staging_key}`", rec.staging_key)));
+    }
+    ValidatedFileName::parse(&rec.desired_name).map_err(|e| TransferError::Io(format!("invalid desired_name: {e}")))?;
+    ValidatedFileName::parse(&rec.attempted_name).map_err(|e| TransferError::Io(format!("invalid attempted_name: {e}")))?;
+    match &rec.phase {
+        FinalizationPhase::Completed { final_name } => {
+            ValidatedFileName::parse(final_name).map_err(|e| TransferError::Io(format!("invalid final_name: {e}")))?;
+            if final_name != &rec.attempted_name {
+                return Err(TransferError::Io(format!("terminal final_name `{final_name}` contradicts `{}`", rec.attempted_name)));
+            }
+        }
+        FinalizationPhase::CompletedIdentityUncertain { final_name, reason }
+        | FinalizationPhase::PublishedContentUncertain { final_name, reason } => {
+            ValidatedFileName::parse(final_name).map_err(|e| TransferError::Io(format!("invalid final_name: {e}")))?;
+            if final_name != &rec.attempted_name || reason.trim().is_empty() {
+                return Err(TransferError::Io("contradictory uncertain terminal single-file finalize.cbor".into()));
+            }
+        }
+        FinalizationPhase::Finalizing | FinalizationPhase::AbortingPreCommit => {}
+    }
+    Ok(())
 }
 
-/// Budget-owned single-entry recovery (`P1-02`, `P1-06`).
-pub fn recover_post_finalization_crash_with_budgets(
-    root: &ConfinedReceiveRoot,
-    staging_key: &str,
-    budgets: &ResourceBudgetManager,
-) -> Result<RecoveryOutcome, TransferError> {
+/// Recover or safely clean up a single `.dropsite-staging/<staging_key>/` entry (M1.2-compatible).
+pub fn recover_post_finalization_crash(root: &ConfinedReceiveRoot, staging_key: &str) -> Result<RecoveryOutcome, TransferError> {
+    recover_post_finalization_crash_with_budgets_and_hooks(root, staging_key, &ResourceBudgetManager::new(TransferBudgetConfig::default()), RecoveryFaultHooks::default())
+}
+
+/// Budget-owned single-entry recovery (`P1-02`, `P1-04`).
+pub fn recover_post_finalization_crash_with_budgets(root: &ConfinedReceiveRoot, staging_key: &str, budgets: &ResourceBudgetManager) -> Result<RecoveryOutcome, TransferError> {
     recover_post_finalization_crash_with_budgets_and_hooks(root, staging_key, budgets, RecoveryFaultHooks::default())
 }
 
 #[doc(hidden)]
-pub fn recover_post_finalization_crash_with_hooks(
-    root: &ConfinedReceiveRoot,
-    staging_key: &str,
-    hooks: RecoveryFaultHooks,
-) -> Result<RecoveryOutcome, TransferError> {
-    let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
-    recover_post_finalization_crash_with_budgets_and_hooks(root, staging_key, &budgets, hooks)
+pub fn recover_post_finalization_crash_with_hooks(root: &ConfinedReceiveRoot, staging_key: &str, hooks: RecoveryFaultHooks) -> Result<RecoveryOutcome, TransferError> {
+    recover_post_finalization_crash_with_budgets_and_hooks(root, staging_key, &ResourceBudgetManager::new(TransferBudgetConfig::default()), hooks)
 }
 
 #[doc(hidden)]
 pub fn recover_post_finalization_crash_with_budgets_and_hooks(
-    root: &ConfinedReceiveRoot,
-    staging_key: &str,
-    budgets: &ResourceBudgetManager,
-    hooks: RecoveryFaultHooks,
+    root: &ConfinedReceiveRoot, staging_key: &str, budgets: &ResourceBudgetManager, hooks: RecoveryFaultHooks,
 ) -> Result<RecoveryOutcome, TransferError> {
+    let coord_permit = budgets.try_acquire_open_file()?;
     let coord_lock = root.acquire_coord_lock()?;
-    let transfer_dir = match open_child_dir_nofollow_classified(
-        root.staging_dir(), staging_key, Some(root.staging_identity()),
-    )? {
+    let transfer_dir_permit = budgets.try_acquire_open_file()?;
+    let transfer_dir = match open_child_dir_nofollow_classified(root.staging_dir(), staging_key, Some(root.staging_identity()))? {
         OpenChildDirOutcome::Opened(d, _) => d,
         OpenChildDirOutcome::NotFound => return Ok(RecoveryOutcome::NoRecord),
         OpenChildDirOutcome::NotDirectoryOrLink(detail) => {
             return Err(TransferError::Io(format!("hostile staging entry `{staging_key}` rejected: {detail}")));
         }
     };
+    let lock_permit = budgets.try_acquire_open_file()?;
     let lock_file = open_or_create_staging_lock_file(&transfer_dir, root.staging_identity())?;
     match lock_file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => return Ok(RecoveryOutcome::SkippedLiveTransfer),
-        Err(TryLockError::Error(e)) => {
-            return Err(TransferError::Io(format!("check staging lock `{staging_key}` failed: {e}")));
-        }
+        Err(TryLockError::Error(e)) => return Err(TransferError::Io(format!("check staging lock `{staging_key}` failed: {e}"))),
     }
-    drop(coord_lock);
+    drop((coord_lock, coord_permit));
 
     match transfer_dir.symlink_metadata(FINALIZE_RECORD_NAME) {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            root.cleanup_owned_folder_staging_with_hooks(staging_key, transfer_dir, lock_file, hooks.cleanup_hooks)?;
+            let res = root.cleanup_owned_folder_staging_with_hooks(staging_key, transfer_dir, lock_file, hooks.cleanup_hooks);
+            drop((transfer_dir_permit, lock_permit));
+            res?;
             return Ok(RecoveryOutcome::CleanedAbandonedStaging);
         }
         Err(e) => return Err(TransferError::Io(format!("inspect finalize.cbor for `{staging_key}` failed: {e}"))),
     }
 
-    let record = match load_stored_record_bounded(&transfer_dir)? {
+    let stored = {
+        let _journal_permit = budgets.try_acquire_open_file()?;
+        load_stored_record_bounded(&transfer_dir)?
+    };
+    let record = match stored {
         StoredFinalizationRecord::Folder(folder_rec) => {
-            return recover_folder_record(root, staging_key, transfer_dir, lock_file, folder_rec, budgets, hooks);
+            return recover_folder_record(
+                root, staging_key, transfer_dir, lock_file, transfer_dir_permit, lock_permit, folder_rec, budgets, hooks,
+            );
         }
         StoredFinalizationRecord::SingleFile(single_rec) => single_rec,
     };
 
-    if record.staging_key != staging_key {
-        return Err(TransferError::Io(format!(
-            "single-file finalize.cbor staging_key `{}` mismatches directory `{staging_key}`",
-            record.staging_key
-        )));
-    }
+    validate_single_file_journal_basic(staging_key, &record)?;
+    let cleanup = |td, lf| {
+        let res = root.cleanup_owned_staging_with_hooks(staging_key, td, lf, hooks.cleanup_hooks);
+        drop((transfer_dir_permit, lock_permit));
+        res
+    };
 
     match &record.phase {
-        FinalizationPhase::AbortingPreCommit => {
-            root.cleanup_owned_staging_with_hooks(staging_key, transfer_dir, lock_file, hooks.cleanup_hooks)?;
-            return Ok(RecoveryOutcome::CleanedAbandonedStaging);
-        }
-        FinalizationPhase::Completed { final_name } => {
-            let name = final_name.clone();
-            root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
-            return Ok(RecoveryOutcome::RecoveredCompleted { final_name: name });
-        }
-        FinalizationPhase::CompletedIdentityUncertain { final_name, reason } => {
-            let (n, r) = (final_name.clone(), reason.clone());
-            root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
-            return Ok(RecoveryOutcome::RecoveredIdentityUncertain { final_name: n, reason: r });
-        }
-        FinalizationPhase::PublishedContentUncertain { final_name, reason } => {
-            let (n, r) = (final_name.clone(), reason.clone());
-            root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
-            return Ok(RecoveryOutcome::RecoveredContentUncertain { final_name: n, reason: r });
-        }
+        FinalizationPhase::AbortingPreCommit => { cleanup(transfer_dir, lock_file)?; return Ok(RecoveryOutcome::CleanedAbandonedStaging); }
+        FinalizationPhase::Completed { final_name } => { let n = final_name.clone(); cleanup(transfer_dir, lock_file)?; return Ok(RecoveryOutcome::RecoveredCompleted { final_name: n }); }
+        FinalizationPhase::CompletedIdentityUncertain { final_name, reason } => { let (n, r) = (final_name.clone(), reason.clone()); cleanup(transfer_dir, lock_file)?; return Ok(RecoveryOutcome::RecoveredIdentityUncertain { final_name: n, reason: r }); }
+        FinalizationPhase::PublishedContentUncertain { final_name, reason } => { let (n, r) = (final_name.clone(), reason.clone()); cleanup(transfer_dir, lock_file)?; return Ok(RecoveryOutcome::RecoveredContentUncertain { final_name: n, reason: r }); }
         FinalizationPhase::Finalizing => {}
     }
 
@@ -176,27 +178,30 @@ pub fn recover_post_finalization_crash_with_budgets_and_hooks(
         Ok(_) => {
             let mut aborting = record.clone();
             aborting.phase = FinalizationPhase::AbortingPreCommit;
-            persist_record_durable(&transfer_dir, &aborting)?;
+            { let _p = budgets.try_acquire_open_file()?; let _ = persist_record_durable(&transfer_dir, &aborting)?; }
             if hooks.simulate_crash_after_phase_persist {
                 return Err(TransferError::Io("simulated crash after persisting AbortingPreCommit".into()));
             }
-            root.cleanup_owned_staging_with_hooks(staging_key, transfer_dir, lock_file, hooks.cleanup_hooks)?;
+            cleanup(transfer_dir, lock_file)?;
             return Ok(RecoveryOutcome::CleanedAbandonedStaging);
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(TransferError::Io(format!("inspect payload.part for `{staging_key}` failed: {e}"))),
     }
 
+    let cand_permit = budgets.try_acquire_open_file()?;
     let mut candidate = root.open_finalized_file_readonly(&record.attempted_name)?;
     let actual_evidence = file_evidence_from_handle(&candidate)?;
     let quality = verify_recovery_evidence(&record.staged_evidence, &actual_evidence)?;
-    let (actual_len, actual_hash) = stream_blake3_file(&mut candidate)?;
+    let _hash_buf_permit = budgets.try_reserve_manifest_memory(STREAM_HASH_BUF_BYTES)?;
+    let mut hash_buf = vec![0u8; STREAM_HASH_BUF_BYTES];
+    let (actual_len, actual_hash) = stream_blake3_file_with_buf(&mut candidate, &mut hash_buf)?;
+    drop((candidate, cand_permit, hash_buf, _hash_buf_permit));
     if actual_len != record.total_bytes || actual_hash != record.expected_bao_root {
         return Err(TransferError::Io("finalized candidate length or BLAKE3 root mismatch during crash recovery".into()));
     }
-    drop(candidate);
 
-    let _ = root.sync_root_dir()?;
+    { let _sync_p = budgets.try_acquire_open_file()?; let _ = root.sync_root_dir()?; }
     let mut completed = record.clone();
     let outcome = match quality {
         IdentityMatchQuality::Strong => {
@@ -205,52 +210,45 @@ pub fn recover_post_finalization_crash_with_budgets_and_hooks(
         }
         IdentityMatchQuality::UncertainNoBirthTime => {
             let reason = "filesystem lacks birth-time metadata to rule out inode recycling; file preserved".to_owned();
-            completed.phase = FinalizationPhase::CompletedIdentityUncertain {
-                final_name: record.attempted_name.clone(), reason: reason.clone(),
-            };
+            completed.phase = FinalizationPhase::CompletedIdentityUncertain { final_name: record.attempted_name.clone(), reason: reason.clone() };
             RecoveryOutcome::RecoveredIdentityUncertain { final_name: record.attempted_name, reason }
         }
     };
-    persist_record_durable(&transfer_dir, &completed)?;
+    { let _rec_p = budgets.try_acquire_open_file()?; let _ = persist_record_durable(&transfer_dir, &completed)?; }
     if hooks.simulate_crash_after_phase_persist {
         return Err(TransferError::Io("simulated second crash after persisting recovery phase".into()));
     }
-    root.cleanup_owned_staging(staging_key, transfer_dir, lock_file)?;
+    cleanup(transfer_dir, lock_file)?;
     Ok(outcome)
 }
 
 /// Scan `.dropsite-staging/` on startup using default budgets (M1.2-compatible signature).
 pub fn recover_all_finalizing(root: &ConfinedReceiveRoot) -> Result<RecoveryReport, TransferError> {
-    let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
-    recover_all_finalizing_with_budgets(root, &budgets)
+    recover_all_finalizing_with_budgets(root, &ResourceBudgetManager::new(TransferBudgetConfig::default()))
 }
 
-/// Budget-owned startup recovery scan (`P1-02`, `P1-06`).
-pub fn recover_all_finalizing_with_budgets(
-    root: &ConfinedReceiveRoot,
-    budgets: &ResourceBudgetManager,
-) -> Result<RecoveryReport, TransferError> {
+/// Budget-owned startup recovery scan (`P1-02`, `P1-04`).
+pub fn recover_all_finalizing_with_budgets(root: &ConfinedReceiveRoot, budgets: &ResourceBudgetManager) -> Result<RecoveryReport, TransferError> {
     let mut report = RecoveryReport::default();
-    let entries = root
-        .staging_dir()
-        .entries()
-        .map_err(|e| TransferError::Io(format!("read staging entries failed: {e}")))?;
-    for entry_res in entries {
-        let entry = match entry_res {
-            Ok(e) => e,
-            Err(e) => {
-                report.errors.push(("<entry>".into(), format!("read staging entry failed: {e}")));
-                continue;
-            }
-        };
-        let name = entry.file_name();
-        let Some(key) = name.to_str() else { continue };
-        if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
-            match recover_post_finalization_crash_with_budgets(root, key, budgets) {
-                Ok(RecoveryOutcome::NoRecord) => {}
-                Ok(outcome) => report.outcomes.push((key.to_owned(), outcome)),
-                Err(err) => report.errors.push((key.to_owned(), err.to_string())),
-            }
+    let mut keys = Vec::new();
+    {
+        let _enum_permit = budgets.try_acquire_open_file()?;
+        let entries = root.staging_dir().entries().map_err(|e| TransferError::Io(format!("read staging entries failed: {e}")))?;
+        for entry_res in entries {
+            let entry = match entry_res {
+                Ok(e) => e,
+                Err(e) => { report.errors.push(("<entry>".into(), format!("read staging entry failed: {e}"))); continue; }
+            };
+            let name = entry.file_name();
+            let Some(key) = name.to_str() else { continue };
+            if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) { keys.push(key.to_owned()); }
+        }
+    }
+    for key in keys {
+        match recover_post_finalization_crash_with_budgets(root, &key, budgets) {
+            Ok(RecoveryOutcome::NoRecord) => {}
+            Ok(outcome) => report.outcomes.push((key, outcome)),
+            Err(err) => report.errors.push((key, err.to_string())),
         }
     }
     Ok(report)

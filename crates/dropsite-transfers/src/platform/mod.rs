@@ -177,7 +177,6 @@ mod dir_imp {
 pub(crate) fn verify_staging_dir_security(dir: &Dir) -> Result<(), TransferError> { imp::verify_staging_dir_security(dir) }
 pub(crate) fn sync_dir_handle(dir: &Dir) -> Result<DurabilityLevel, TransferError> { imp::sync_dir_handle(dir) }
 pub(crate) fn sync_file_durable_level(file: &File) -> Result<DurabilityLevel, TransferError> { imp::sync_file_durable_level(file) }
-pub(crate) fn sync_file_durable(file: &File) -> Result<(), TransferError> { imp::sync_file_durable_level(file).map(|_| ()) }
 pub fn file_evidence_from_handle(file: &File) -> Result<StagedFileEvidence, TransferError> { imp::file_evidence_from_handle(file) }
 pub(crate) fn atomic_rename_noreplace(
     transfer_dir: &Dir, root_dir: &Dir, src_name: &str, dst_name: &str, expected_id: FileIdentity,

@@ -149,6 +149,14 @@ impl ReceiverTransferFsm {
         &mut self,
         durability: CompletionDurability,
     ) -> Result<TransferComplete, ProtocolError> {
+        self.on_durably_finalized_for_version(durability, crate::PROTOCOL_VERSION_V2)
+    }
+
+    pub fn on_durably_finalized_for_version(
+        &mut self,
+        durability: CompletionDurability,
+        negotiated_version: u16,
+    ) -> Result<TransferComplete, ProtocolError> {
         self.expect_phase(TransferWirePhase::Finalizing, "durable finalization")?;
         let (transfer_id, final_bytes) = {
             let offer = self.require_offer()?;
@@ -166,7 +174,7 @@ impl ReceiverTransferFsm {
             offer_commitment,
             final_bytes,
             bao_root,
-            durability,
+            durability: durability.for_wire_protocol_version(negotiated_version),
         })
     }
 

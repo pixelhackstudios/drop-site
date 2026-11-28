@@ -196,6 +196,7 @@ pub(crate) async fn handle_inbound_transfer_control(
                 Ok(true) => {
                     run_post_consent_receiver(
                         &shared,
+                        verified.negotiated_version,
                         wire_key,
                         &mut fsm,
                         &mut view,

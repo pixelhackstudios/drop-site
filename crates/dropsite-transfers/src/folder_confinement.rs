@@ -120,16 +120,21 @@ impl ConfinedReceiveRoot {
                 _tree_dir_permit: tree_dir_permit,
                 _lock_permit: lock_permit,
             }),
-            Err(e) => match crate::staging_lock::cleanup_transfer_staging_locked(
-                self.staging_dir(),
-                self.staging_identity(),
-                staging_key,
-            ) {
-                Ok(()) => Err(e),
-                Err(cleanup_err) => Err(TransferError::Io(format!(
-                    "{e}; staging rollback failed: {cleanup_err}"
-                ))),
-            },
+            Err(e) => {
+                let op = self.cleanup_allowance().enter_op();
+                let _coord_p = op.acquire_handle();
+                match crate::staging_lock::cleanup_transfer_staging_locked(
+                    self.staging_dir(),
+                    self.staging_identity(),
+                    staging_key,
+                    &op,
+                ) {
+                    Ok(()) => Err(e),
+                    Err(cleanup_err) => Err(TransferError::Io(format!(
+                        "{e}; staging rollback failed: {cleanup_err}"
+                    ))),
+                }
+            }
         }
     }
 

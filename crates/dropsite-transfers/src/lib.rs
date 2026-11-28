@@ -50,13 +50,14 @@ pub use bao_stream::{
 };
 pub use budget::{
     ActiveTransferPermit, BudgetSnapshot, BufferPoolPermit, ConnectionPermit,
-    DEFAULT_MAX_FOLDER_DEPTH, DEFAULT_MAX_FOLDER_ENTRIES, DEFAULT_MAX_MANIFEST_BYTES,
-    DEFAULT_MAX_MANIFEST_MEMORY_BYTES, DEFAULT_MIN_FREE_INODES, FOLDER_STAGING_OVERHEAD_INODES,
-    HashWorkerPermit, METADATA_OVERHEAD_BYTES_PER_ENTRY, ManifestMemoryPermit,
-    OUTBOARD_TEMP_INODES, OpenFilePermit, OutboardSpacePermit, PendingOfferPermit,
-    ResourceBudgetManager, SINGLE_FILE_STAGING_OVERHEAD_INODES, StagingSpacePermit,
-    StreamAdmissionPermit, TransferBudgetConfig, folder_estimated_staging_bytes,
-    folder_required_inodes,
+    DEFAULT_EMERGENCY_CLEANUP_HANDLE_ALLOWANCE, DEFAULT_MAX_FOLDER_DEPTH,
+    DEFAULT_MAX_FOLDER_ENTRIES, DEFAULT_MAX_MANIFEST_BYTES, DEFAULT_MAX_MANIFEST_MEMORY_BYTES,
+    DEFAULT_MIN_FREE_INODES, FOLDER_STAGING_OVERHEAD_INODES, HashWorkerPermit,
+    MAX_CLEANUP_HANDLES_PER_OP, METADATA_OVERHEAD_BYTES_PER_ENTRY, ManifestMemoryPermit,
+    OUTBOARD_TEMP_INODES, OpenFilePermit, OutboardSpacePermit, PERSISTENT_RECEIVE_ROOT_HANDLES,
+    PendingOfferPermit, ResourceBudgetManager, SINGLE_FILE_STAGING_OVERHEAD_INODES,
+    StagingSpacePermit, StreamAdmissionPermit, TransferBudgetConfig,
+    folder_estimated_staging_bytes, folder_required_inodes,
 };
 pub use confinement::{
     ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES, STAGED_PAYLOAD_NAME, STAGING_COORD_LOCK_NAME,
