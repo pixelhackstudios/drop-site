@@ -96,11 +96,7 @@ fn test_source_folder_scan_rejects_hardlinks_symlinks_fifos_and_case_collisions(
         let fifo_root = tmp_fifo.path().join("FifoSrc");
         fs::create_dir_all(&fifo_root).unwrap();
         let fifo_path = fifo_root.join("pipe");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo_path)
-            .status()
-            .unwrap();
-        assert!(status.success());
+        super::create_fifo(&fifo_path);
         let res_fifo = ScannedFolderPlan::scan(&fifo_root, budgets.clone(), &cancel);
         assert!(matches!(
             res_fifo,

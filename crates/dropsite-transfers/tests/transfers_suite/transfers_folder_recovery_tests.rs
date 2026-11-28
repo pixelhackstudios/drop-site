@@ -341,9 +341,26 @@ fn test_p1_10_persistent_uncertainty_survives_second_crash_and_isolates_corrupt_
             ..Default::default()
         },
     );
-    assert!(err_second_crash.is_err());
+    let persisted: FolderFinalizationRecord =
+        ciborium::from_reader(fs::File::open(&fin_path).unwrap()).unwrap();
+
     // Second recovery after crash MUST still report RecoveredIdentityUncertain (never Completed!).
     let outcome_after_2nd = recover_post_finalization_crash(&root, key_nb).unwrap();
+    assert!(
+        matches!(&err_second_crash, Err(dropsite_transfers::TransferError::Io(message))
+            if message == "simulated second crash after persisting recovery phase"),
+        "first recovery: {err_second_crash:?}, persisted phase: {:?}, second recovery: {outcome_after_2nd:?}",
+        persisted.phase
+    );
+    assert!(
+        matches!(
+            &persisted.phase,
+            dropsite_transfers::FinalizationPhase::CompletedIdentityUncertain { final_name, .. }
+                if final_name == "NoBtimeDir"
+        ),
+        "persisted phase: {:?}",
+        persisted.phase
+    );
     assert!(matches!(
         outcome_after_2nd,
         RecoveryOutcome::RecoveredIdentityUncertain { ref final_name, .. } if final_name == "NoBtimeDir"

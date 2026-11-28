@@ -250,11 +250,7 @@ fn test_unix_fifo_and_symlink_rejected_immediately_without_blocking() {
 
     // 2. Named pipe (FIFO) with NO writer MUST reject immediately (never hang!) and release permit.
     let fifo_path = dir.path().join("hang.fifo");
-    let status = std::process::Command::new("mkfifo")
-        .arg(&fifo_path)
-        .status()
-        .expect("mkfifo should exist on Unix");
-    assert!(status.success());
+    super::create_fifo(&fifo_path);
 
     let t0 = Instant::now();
     let res = PinnedSourceFile::open(&fifo_path, mgr.try_acquire_open_file().unwrap());
