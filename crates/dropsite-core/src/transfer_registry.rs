@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use dropsite_identity::DeviceId;
+use dropsite_identity::{DeviceId, TrustGeneration};
 use dropsite_protocol::TransferCancelReason;
 use dropsite_transport::IrohRecvStream;
 use tokio::sync::{oneshot, watch};
@@ -28,6 +28,7 @@ struct ActiveTransferControl {
     peer_device_id: Option<DeviceId>,
     wire_key: Option<WireTransferKey>,
     consent_tx: Option<oneshot::Sender<bool>>,
+    resume_generation: Option<TrustGeneration>,
     cancel_tx: watch::Sender<Option<TransferCancelReason>>,
 }
 
@@ -50,7 +51,7 @@ impl TransferRegistry {
         wire_key: WireTransferKey,
         kind: TransferKind,
         local_id: u64,
-        consent_tx: oneshot::Sender<bool>,
+        consent_tx: impl Into<Option<oneshot::Sender<bool>>>,
         is_trusted: impl FnOnce() -> bool,
     ) -> Result<watch::Receiver<Option<TransferCancelReason>>, RegisterError> {
         if !is_trusted() {
@@ -67,7 +68,8 @@ impl TransferRegistry {
                 kind,
                 peer_device_id: Some(wire_key.peer_device_id),
                 wire_key: Some(wire_key),
-                consent_tx: Some(consent_tx),
+                consent_tx: consent_tx.into(),
+                resume_generation: None,
                 cancel_tx,
             },
         );
@@ -89,6 +91,7 @@ impl TransferRegistry {
                 peer_device_id: None,
                 wire_key: None,
                 consent_tx: None,
+                resume_generation: None,
                 cancel_tx,
             },
         );
@@ -163,6 +166,40 @@ impl TransferRegistry {
             let _ = tx.send(false);
         }
         true
+    }
+
+    pub(crate) fn bind_resume_generation(&mut self, id: u64, generation: TrustGeneration) {
+        if let Some(control) = self.controls.get_mut(&id) {
+            control.resume_generation = Some(generation);
+        }
+    }
+
+    pub(crate) fn single_file_trust_targets(
+        &self,
+    ) -> Vec<(u64, DeviceId, Option<TrustGeneration>)> {
+        self.controls
+            .iter()
+            .filter_map(|(&id, control)| {
+                match (
+                    control.kind,
+                    control.peer_device_id,
+                    *control.cancel_tx.borrow(),
+                ) {
+                    (TransferKind::SingleFile, Some(peer), None) => {
+                        Some((id, peer, control.resume_generation))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn revoke_observed_file(&mut self, id: u64, peer: DeviceId) {
+        if self.controls.get(&id).is_some_and(|control| {
+            control.peer_device_id == Some(peer) && control.cancel_tx.borrow().is_none()
+        }) {
+            self.cancel_local(id, TransferCancelReason::TrustRevoked);
+        }
     }
 
     /// Signal `TrustRevoked` to every pending and active transfer belonging to `peer_id`.

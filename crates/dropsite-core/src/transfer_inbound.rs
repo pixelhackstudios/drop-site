@@ -100,6 +100,23 @@ pub(crate) async fn handle_inbound_transfer_control(
 
     let offer = match msg {
         TransferMessage::Offer(o) => o,
+        TransferMessage::Resume(frame)
+            if verified.supports_file_resume()
+                && matches!(
+                    frame.message,
+                    dropsite_protocol::file_resume_wire::FileResumeMessage::Retry { .. }
+                ) =>
+        {
+            return crate::resume_retry_receive::receive_retry(
+                shared,
+                verified,
+                frame,
+                send,
+                recv,
+                admission_permit,
+            )
+            .await;
+        }
         _ => {
             send_protocol_error(
                 &mut send,
@@ -154,12 +171,13 @@ pub(crate) async fn handle_inbound_transfer_control(
         return Ok(());
     };
     let bsnap = shared.budgets.snapshot();
+    let active_staging = bsnap
+        .reserved_staging_bytes
+        .saturating_sub(bsnap.retained_staging_bytes);
     let reserved = if share_fs {
-        bsnap
-            .reserved_staging_bytes
-            .saturating_add(bsnap.reserved_outboard_bytes)
+        active_staging.saturating_add(bsnap.reserved_outboard_bytes)
     } else {
-        bsnap.reserved_staging_bytes
+        active_staging
     };
     let floor = shared.budgets.config().min_free_space_bytes;
     if check_space_budget(avail, validated.total_bytes, reserved, floor).is_err() {
@@ -262,6 +280,7 @@ pub(crate) async fn handle_inbound_transfer_control(
         prep_entry_index: None,
         bytes_prepared: 0,
         bytes_transferred: 0,
+        resume_payload_bytes: None,
         entries_audited: 0,
         dirs_synced: 0,
         state: TransferState::PendingConsent,
@@ -305,6 +324,7 @@ pub(crate) async fn handle_inbound_transfer_control(
                     run_post_consent_receiver(
                         &shared,
                         verified.negotiated_version,
+                        verified.supports_file_resume(),
                         wire_key,
                         &mut fsm,
                         &mut view,

@@ -7,7 +7,7 @@ use dropsite_core::wire::{
 use dropsite_core::{CoreCommand, CoreEvent, PairingRateLimiter, start_core};
 use dropsite_identity::{
     DeviceId, EncryptedFileSecretStore, FileTrustStore, LocalIdentity, SecretBytes, SecretStore,
-    TrustStore,
+    TrustPersistenceFaults, TrustStore,
 };
 use dropsite_protocol::{
     HandshakeRole, MAX_HANDSHAKE_FRAME_BYTES, PairChallenge, PairCommit, PairReveal,
@@ -171,6 +171,88 @@ async fn test_mutual_pairing_grants_durable_trust_and_survives_restart() {
     let reloaded_trust_b = FileTrustStore::open(dir_b.path().join("trust.cbor")).unwrap();
     assert!(reloaded_trust_a.is_trusted(&id_b.device_id()).unwrap());
     assert!(reloaded_trust_b.is_trusted(&id_a.device_id()).unwrap());
+}
+
+#[tokio::test]
+async fn failed_trust_file_sync_keeps_core_pairing_and_authorization_denied() {
+    let profile_a = tempfile::tempdir().unwrap();
+    let profile_b = tempfile::tempdir().unwrap();
+    let id_a = LocalIdentity::generate("alice").unwrap();
+    let device_a = id_a.device_id();
+    let id_b = LocalIdentity::generate("bob").unwrap();
+    let path_b = profile_b.path().join("trust.cbor");
+    let faults = TrustPersistenceFaults::default();
+    let trust_a = Arc::new(FileTrustStore::open(profile_a.path().join("trust.cbor")).unwrap());
+    let trust_b = Arc::new(FileTrustStore::open_with_faults(&path_b, faults.clone()).unwrap());
+    let core_a = start_core(id_a, trust_a, test_transport_cfg())
+        .await
+        .unwrap();
+    let core_b = start_core(id_b, trust_b.clone(), test_transport_cfg())
+        .await
+        .unwrap();
+    let mut events_a = core_a.subscribe();
+    let mut events_b = core_b.subscribe();
+    faults.fail_after_next_trust_replace();
+    assert!(
+        core_a
+            .send(
+                1,
+                CoreCommand::PairWithTicket {
+                    ticket: core_b.snapshot().connection_ticket.clone(),
+                },
+            )
+            .await
+            .accepted
+    );
+    let ((session_a, sas_a), (session_b, sas_b)) = tokio::join!(
+        next_pairing_prompt(&mut events_a),
+        next_pairing_prompt(&mut events_b)
+    );
+    assert_eq!(session_a, session_b);
+    assert_eq!(sas_a, sas_b);
+    let (response_a, response_b) = tokio::join!(
+        core_a.send(
+            2,
+            CoreCommand::RespondToPairing {
+                session_id_hex: session_a,
+                accept: true,
+            }
+        ),
+        core_b.send(
+            3,
+            CoreCommand::RespondToPairing {
+                session_id_hex: session_b,
+                accept: true,
+            }
+        )
+    );
+    assert!(response_a.accepted && response_b.accepted);
+    let (_, completed_b) = tokio::join!(
+        wait_for_pairing_done(&mut events_a),
+        wait_for_pairing_done(&mut events_b)
+    );
+    assert!(
+        !completed_b,
+        "a storage-uncertain grant must not report pairing success"
+    );
+    assert!(!trust_b.is_trusted(&device_a).unwrap());
+    assert!(trust_b.trust_generation(&device_a).unwrap().is_none());
+    assert!(core_b.snapshot().trusted_devices.is_empty());
+    let ping = core_b
+        .send(
+            4,
+            CoreCommand::PingTrustedPeer {
+                ticket: core_a.snapshot().connection_ticket.clone(),
+                seq: 1,
+            },
+        )
+        .await;
+    assert!(!ping.accepted);
+    core_a.shutdown().await;
+    core_b.shutdown().await;
+    let reopened = FileTrustStore::open(&path_b).unwrap();
+    assert!(!reopened.is_trusted(&device_a).unwrap());
+    assert!(reopened.trust_generation(&device_a).unwrap().is_none());
 }
 
 #[tokio::test]

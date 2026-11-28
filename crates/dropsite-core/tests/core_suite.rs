@@ -5,6 +5,8 @@ mod core_suite {
     mod core_folder_isolation_and_hostile_tests;
     mod core_hardening_tests;
     mod core_m1_1_tests;
+    #[cfg(target_os = "linux")]
+    mod core_resume_recovery_tests;
     mod core_slice1_p1_06_07_regressions;
     mod core_slice1_p1_cancel_regressions;
     mod core_slice1_p1_fsm_cancel_regressions;

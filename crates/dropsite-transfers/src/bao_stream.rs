@@ -4,8 +4,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use bao_tree::BaoTree;
 use bao_tree::io::sync::outboard_post_order;
+use bao_tree::{BaoTree, ChunkNum, ChunkRanges};
+use dropsite_protocol::file_resume::{
+    FileResumeCommitment, MissingFileRange, validate_file_resume_ranges,
+};
 
 use crate::bao_slab::{
     BlockingIoTracker, RECEIVER_STREAM_BUFFER_BYTES, SENDER_PREP_BUFFER_BYTES,
@@ -238,9 +241,70 @@ pub async fn stream_send_verified_with_hooks<S: TransferDataSink>(
         io_tracker,
         hooks,
         None,
+        ChunkRanges::all(),
     )
     .await?;
     slab_writer.flush().await?;
+    pinned.verify_unchanged(source_path)?;
+    sink.finish()?;
+    Ok(())
+}
+
+/// Rebuild the sender's Bao outboard for the original source before calling this
+/// function. A changed root or size invalidates the retry; the durable ID is not
+/// an authorization credential.
+#[allow(clippy::too_many_arguments)]
+pub async fn stream_send_resume_verified<S: TransferDataSink>(
+    pinned: &PinnedSourceFile,
+    source_path: &Path,
+    outboard: DiskBackedOutboard,
+    commitment: &FileResumeCommitment,
+    ranges: &[MissingFileRange],
+    sink: &mut S,
+    cancel: Arc<AtomicBool>,
+    bytes_sent: Arc<AtomicU64>,
+    src_clone_permit: OpenFilePermit,
+    buf_permit: BufferPoolPermit,
+    io_tracker: Arc<BlockingIoTracker>,
+) -> Result<(), TransferError> {
+    validate_file_resume_ranges(commitment.total_bytes, ranges)?;
+    if pinned.total_bytes() != commitment.total_bytes || outboard.root() != commitment.bao_root {
+        return Err(TransferError::SourceMutated(
+            "resume source no longer matches original commitment".into(),
+        ));
+    }
+    if buf_permit.bytes() < SENDER_STREAM_BUFFER_BYTES {
+        return Err(TransferError::BudgetExceeded(
+            "sender resume buffer permit too small".into(),
+        ));
+    }
+    pinned.verify_unchanged(source_path)?;
+    let src_file = pinned
+        .file()
+        .try_clone()
+        .map_err(|e| TransferError::Io(format!("clone pinned resume source failed: {e}")))?;
+    let mut requested = ChunkRanges::empty();
+    for range in ranges {
+        requested.union_with(&ChunkRanges::from(
+            ChunkNum::full_chunks(range.start)..ChunkNum::chunks(range.end),
+        ));
+    }
+    let mut writer = SlabStreamWriter::new(sink, DEFAULT_SLAB_BYTES, cancel.clone(), bytes_sent);
+    encode_large_file_bao_into_slab(
+        src_file,
+        commitment.total_bytes,
+        outboard,
+        &mut writer,
+        cancel,
+        src_clone_permit,
+        Arc::new(buf_permit),
+        io_tracker,
+        StreamIoFaultHooks::default(),
+        None,
+        requested,
+    )
+    .await?;
+    writer.flush().await?;
     pinned.verify_unchanged(source_path)?;
     sink.finish()?;
     Ok(())

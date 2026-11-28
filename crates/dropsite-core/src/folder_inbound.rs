@@ -233,6 +233,7 @@ pub(crate) async fn handle_inbound_folder_control(
         prep_entry_index: None,
         bytes_prepared: 0,
         bytes_transferred: 0,
+        resume_payload_bytes: None,
         entries_audited: 0,
         dirs_synced: 0,
         state: TransferState::PendingConsent,
@@ -328,12 +329,16 @@ async fn preflight_folder_storage(
         return Some(TransferRejectReason::InsufficientStorage);
     };
     let bsnap = shared.budgets.snapshot();
+    let active_staging_bytes = bsnap
+        .reserved_staging_bytes
+        .saturating_sub(bsnap.retained_staging_bytes);
+    let active_staging_inodes = bsnap
+        .reserved_staging_inodes
+        .saturating_sub(bsnap.retained_staging_inodes);
     let reserved_bytes = if share_fs {
-        bsnap
-            .reserved_staging_bytes
-            .saturating_add(bsnap.reserved_outboard_bytes)
+        active_staging_bytes.saturating_add(bsnap.reserved_outboard_bytes)
     } else {
-        bsnap.reserved_staging_bytes
+        active_staging_bytes
     };
     if check_space_budget(
         avail,
@@ -347,11 +352,9 @@ async fn preflight_folder_storage(
     }
     if let Some(ai) = avail_inodes {
         let reserved_inodes = if share_fs {
-            bsnap
-                .reserved_staging_inodes
-                .saturating_add(bsnap.reserved_outboard_inodes)
+            active_staging_inodes.saturating_add(bsnap.reserved_outboard_inodes)
         } else {
-            bsnap.reserved_staging_inodes
+            active_staging_inodes
         };
         if check_inode_budget(
             ai,

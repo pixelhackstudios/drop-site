@@ -12,6 +12,9 @@ use crate::platform::{
     OpenChildDirOutcome, StagedFileEvidence, file_evidence_from_handle,
     open_child_dir_nofollow_classified,
 };
+use crate::resume_checkpoint::{
+    RESUME_RECORD_NAME, load_single_file_resume_checkpoint, verify_single_file_resume_checkpoint,
+};
 use crate::staging_lock::{CleanupFaultHooks, open_or_create_staging_lock_file};
 use crate::{ResourceBudgetManager, TransferBudgetConfig, TransferError, ValidatedFileName};
 
@@ -41,6 +44,11 @@ pub enum RecoveryOutcome {
     /// Cleaned residual staging directory with no `finalize.cbor` journal present (could be a
     /// pre-journal crash or post-commit cleanup interrupted after journal deletion).
     CleanedUnjournaledStaging,
+    /// A confined resume record and proof survived restart. Core must still
+    /// authorize its trust generation and charge dormant resource ownership.
+    RetainedSingleFileResume,
+    /// Core discarded an expired, revoked, duplicate, or over-budget record.
+    DiscardedIneligibleResume,
     SkippedLiveTransfer,
     NoRecord,
 }
@@ -217,6 +225,25 @@ pub fn recover_post_finalization_crash_with_budgets_and_hooks(
     match transfer_dir.symlink_metadata(FINALIZE_RECORD_NAME) {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {
+            match transfer_dir.symlink_metadata(RESUME_RECORD_NAME) {
+                Ok(_) => {
+                    let record = load_single_file_resume_checkpoint(&transfer_dir, budgets)?;
+                    if record.staging_key != staging_key {
+                        return Err(TransferError::Io(
+                            "resume record staging identity mismatch".into(),
+                        ));
+                    }
+                    let _ = verify_single_file_resume_checkpoint(&transfer_dir, &record, budgets)?;
+                    drop((transfer_dir, lock_file, transfer_dir_permit, lock_permit));
+                    return Ok(RecoveryOutcome::RetainedSingleFileResume);
+                }
+                Err(err) if err.kind() == ErrorKind::NotFound => {}
+                Err(err) => {
+                    return Err(TransferError::Io(format!(
+                        "inspect resume.cbor for `{staging_key}` failed: {err}"
+                    )));
+                }
+            }
             let res = root.cleanup_owned_folder_staging_with_hooks(
                 staging_key,
                 transfer_dir,

@@ -93,6 +93,46 @@ pub struct StagingSpacePermit {
     pub(crate) bytes: u64,
     pub(crate) inodes: u64,
 }
+
+/// Charges a dormant stage against profile quotas while excluding its already
+/// allocated blocks from fresh free-space calculations.
+pub struct RetainedStagingPermit {
+    pub(crate) inner: Option<Arc<BudgetInner>>,
+    pub(crate) bytes: u64,
+    pub(crate) inodes: u64,
+}
+
+impl RetainedStagingPermit {
+    pub fn activate(mut self) -> StagingSpacePermit {
+        let inner = self
+            .inner
+            .take()
+            .expect("retained permit already activated");
+        {
+            let mut c = inner.counters.lock().expect("budget lock poisoned");
+            c.retained_staging_bytes -= self.bytes;
+            c.retained_staging_inodes -= self.inodes;
+        }
+        StagingSpacePermit {
+            inner,
+            bytes: self.bytes,
+            inodes: self.inodes,
+        }
+    }
+}
+
+impl Drop for RetainedStagingPermit {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.as_ref() else {
+            return;
+        };
+        let mut c = inner.counters.lock().expect("budget lock poisoned");
+        c.retained_staging_bytes -= self.bytes;
+        c.retained_staging_inodes -= self.inodes;
+        c.staging_bytes -= self.bytes;
+        c.staging_inodes -= self.inodes;
+    }
+}
 impl StagingSpacePermit {
     pub fn bytes(&self) -> u64 {
         self.bytes

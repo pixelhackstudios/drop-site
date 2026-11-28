@@ -95,9 +95,12 @@ pub struct BudgetSnapshot {
     pub active_transfers: usize,
     pub reserved_buffer_bytes: usize,
     pub reserved_staging_bytes: u64,
+    /// Already allocated dormant staging restored after a process restart.
+    pub retained_staging_bytes: u64,
     pub reserved_outboard_bytes: u64,
     pub reserved_manifest_memory_bytes: usize,
     pub reserved_staging_inodes: u64,
+    pub retained_staging_inodes: u64,
     pub reserved_outboard_inodes: u64,
     pub active_hash_workers: usize,
     pub active_open_files: usize,

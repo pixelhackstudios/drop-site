@@ -40,6 +40,12 @@ Use established, audited cryptographic primitives only:
   revocation to complete it. A write failure before the intent can be persisted
   denies trust for that device within the requesting process. Other processes
   and restarts can observe only an intent or revocation that reached storage.
+- Initial trust grants persist a denial marker before replacing trust records.
+  A failed record replacement or directory sync leaves ordinary and resume
+  authorization denied. A subsequent accepted pairing can finish the grant.
+  The activation marker is cleared after the grant has been synchronized.
+  If the marker clearance rolls back after power loss, the result is another
+  denial until pairing is retried.
 - Linux resume authorization requires file and parent-directory synchronization.
   macOS and Windows retain ordinary trust operations and withhold resume trust
   generations until their durability contracts are established. Hardware

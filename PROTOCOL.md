@@ -1,7 +1,7 @@
 # DropSite — Wire Protocol Specification (v1)
 
 > [!NOTE]
-> **Status:** §1–§4 are approved and verified in M1.1. §4 adopts the established Vaudenay / ZRTP (RFC 6189) commit-then-reveal SAS structure; no third-party external cryptographic audit has been performed yet. §5 (Single-File Transfers) is finalized for M1.2. §3.1 (v2 Extensible Capability Handshake) and §6 (Folder Transfers) are implemented for M1.3 (Slice 1 protocol/validation, Slice 2 filesystem/streaming, and Slice 3 Core/CLI integration). Interrupted transfer resume/checkpoints (M1.4) remain explicitly deferred.
+> **Status:** §1–§4 are approved and verified in M1.1. §4 adopts the established Vaudenay / ZRTP (RFC 6189) commit-then-reveal SAS structure; no third-party external cryptographic audit has been performed yet. §5 (Single-File Transfers) is finalized for M1.2. §3.1 (v2 Extensible Capability Handshake) and §6 (Folder Transfers) are implemented for M1.3 (Slice 1 protocol/validation, Slice 2 filesystem/streaming, and Slice 3 Core/CLI integration). Section 7 specifies the M1.4 single-file retry wire path.
 
 ## 1. Transport Layer Contract
 
@@ -186,3 +186,44 @@ Folder transfers extend M1.2 with metadata-first offers, authenticated post-cons
   - `FolderAuditProgress { entries_audited }`: Sender → Receiver during post-stream full tree audit in `Streaming` (`<= file_count + dir_count`, strictly increasing); overall deadline `clamp(total_entries / 200, 60s, 600s)`.
   - `FolderFinalizeProgress { dirs_synced }`: Receiver → Sender during pre-rename bottom-up directory sync in `Finalizing` (`<= dir_count + 1`, strictly increasing); overall deadline `clamp((dir_count + 1) / 50, 60s, 600s)`.
 - **Source consistency guarantee (honest non-snapshot boundary):** DropSite guarantees cryptographically verified transmitted contents, race-resistant handle-relative source access (`INV-FS-05`), and detection of observable metadata and directory-membership changes at scan, per-file transmit, and post-stream audit boundaries. It does not implement OS point-in-time filesystem snapshots.
+
+## 7. Single-file resume negotiation (M1.4)
+
+The v2 extension identifier `dropsite.file-resume.v1` requires bilateral
+advertisement. A peer without the extension uses the existing single-file
+exchange. Release builds keep advertisement disabled pending Slice 1 acceptance.
+
+Resume control frames use deterministic CBOR with a version field set to 1.
+A frame is bounded to 4096 encoded bytes, eight levels of nesting, and 103
+cumulative collection items. The largest schema is a missing-range frame with
+seven enclosing items and three items per range. The maximum is 32 intervals.
+Intervals are half-open and canonical with 16 KiB alignment except at exact EOF.
+
+Resume frames are carried in the `Resume` variant of `TransferMessage`
+on the single-file control stream. The wrapper adds one collection item.
+The existing data stream header identifies the fresh attempt ID and is admitted
+only for the corresponding authenticated session and device.
+
+After the initial offer and consent, the sender prepares the original Bao
+root, persists the sender record, and sends `TransferReady` followed by
+`Commit`. The receiver checks the peer identities, file name, size, and root
+against the authenticated transcript and creates the locked receiver record
+before returning `Committed`. The existing `TransferStart` starts the initial
+stream. Both records bind local authorization to the peer's trust generation.
+
+On a fresh authenticated session the original sender opens a control stream
+with `Retry` as its first message. The receiver looks up the durable ID and
+checks the original participants, trust generation, expiry, and ownership
+before returning `Missing`. It derives the ranges from local Bao proof
+verification. The session-bound commitment covers the original record, the
+fresh attempt ID, and exact ranges. The sender reconstructs its outboard and
+requires the original size and root. It validates `Missing` and echoes the
+same binding in `Start`. The data stream carries Bao proofs and payload for
+only those ranges. An empty range set requires independently verified
+receiver contents.
+
+The retry uses the existing cancellation, error, and completion frame shapes.
+For a retry, the `TransferComplete.offer_commitment` field contains the retry
+binding. Completion still requires verified contents and durable publication.
+A sender that transmitted FIN without receiving verified completion reports
+completion uncertainty.

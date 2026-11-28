@@ -33,6 +33,9 @@ pub mod metadata;
 pub mod path_guard;
 mod platform;
 pub mod recovery;
+mod resume_checkpoint;
+mod resume_sender;
+mod resume_stream;
 mod source_dir_audit;
 pub mod source_dir_pin;
 pub mod source_pin;
@@ -46,7 +49,7 @@ pub use bao_slab::{
 };
 pub use bao_stream::{
     DiskBackedOutboard, stream_recv_verified, stream_recv_verified_with_hooks,
-    stream_send_verified, stream_send_verified_with_hooks,
+    stream_send_resume_verified, stream_send_verified, stream_send_verified_with_hooks,
 };
 pub use budget::{
     ActiveTransferPermit, BudgetSnapshot, BufferPoolPermit, ConnectionPermit,
@@ -56,8 +59,9 @@ pub use budget::{
     MAX_CLEANUP_HANDLES_PER_OP, METADATA_OVERHEAD_BYTES_PER_ENTRY, ManifestMemoryPermit,
     OUTBOARD_TEMP_INODES, OpenFilePermit, OutboardSpacePermit, OutboundPrepPermit,
     PERSISTENT_RECEIVE_ROOT_HANDLES, PendingOfferPermit, ResourceBudgetManager,
-    SINGLE_FILE_STAGING_OVERHEAD_INODES, StagingSpacePermit, StreamAdmissionPermit,
-    TransferBudgetConfig, folder_estimated_staging_bytes, folder_required_inodes,
+    RetainedStagingPermit, SINGLE_FILE_STAGING_OVERHEAD_INODES, StagingSpacePermit,
+    StreamAdmissionPermit, TransferBudgetConfig, folder_estimated_staging_bytes,
+    folder_required_inodes,
 };
 pub use confinement::{
     ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES, STAGED_PAYLOAD_NAME, STAGING_COORD_LOCK_NAME,
@@ -100,6 +104,14 @@ pub use recovery::{
     recover_post_finalization_crash_with_budgets_and_hooks,
     recover_post_finalization_crash_with_hooks, verify_recovery_evidence,
 };
+pub use resume_checkpoint::{
+    ActiveResumeClaim, RESUME_STAGING_OVERHEAD_INODES, ResumeProofFile, RetainedResumeClaim,
+    SingleFileResumeCheckpoint, claim_retained_single_file_resume, initialize_single_file_resume,
+    load_single_file_resume_checkpoint, persist_single_file_resume_checkpoint,
+    resume_staging_charge, verify_single_file_resume_checkpoint,
+};
+pub use resume_sender::{SenderResumeRecord, SenderResumeStore};
+pub use resume_stream::{RESUME_RECEIVE_BUFFER_BYTES, stream_recv_resume_verified};
 pub use source_dir_pin::{DirHandleCache, ScannedDirMeta, ScannedFolderPlan};
 pub use source_pin::PinnedSourceFile;
 #[doc(hidden)]
@@ -108,6 +120,8 @@ pub use staging_lock::StagedCleanupHandle;
 
 #[derive(Debug, Error)]
 pub enum TransferError {
+    #[error("duplicate single-file resume ID")]
+    DuplicateResumeId,
     #[error("invalid file name: {0}")]
     InvalidFileName(String),
     #[error("protocol error: {0}")]
@@ -128,6 +142,8 @@ pub enum TransferError {
     UnsupportedPlatform(String),
     #[error("payload integrity mismatch: {0}")]
     IntegrityMismatch(String),
+    #[error("resume data stream interrupted")]
+    ResumeInterrupted,
     #[error("transfer cancelled")]
     Cancelled,
     #[error("pre-commit finalization failure: {0}")]

@@ -28,6 +28,18 @@ impl SenderTransferFsm {
         })
     }
 
+    pub fn from_resume_start(
+        negotiation: &crate::file_resume_wire::FileResumeNegotiation<'_>,
+    ) -> Result<Self, ProtocolError> {
+        let (offer, binding, root) = negotiation.streaming_parts()?;
+        Ok(Self {
+            phase: TransferWirePhase::Streaming,
+            offer,
+            offer_commitment: binding,
+            bao_root: Some(root),
+        })
+    }
+
     pub fn phase(&self) -> TransferWirePhase {
         self.phase
     }

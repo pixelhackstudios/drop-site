@@ -279,6 +279,7 @@ pub(crate) async fn run_outbound_transfer(
                                         run_post_accept_sender(
                                             &shared,
                                             &conn,
+                                            verified.supports_file_resume(),
                                             &source_path,
                                             pinned_arc,
                                             prep_permit,

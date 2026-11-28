@@ -2,17 +2,18 @@ use std::time::Duration;
 
 use dropsite_identity::{DeviceCertificate, LocalIdentity, SecretBytes};
 use dropsite_protocol::{
-    Capability, EXT_CAP_FOLDER_TRANSFER_V1, ExtCapabilitiesV2, HandshakeRole, IdentityHello,
-    IdentityProof, MAX_HANDSHAKE_FRAME_BYTES, PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2,
-    ProtocolError, STREAM_KIND_HANDSHAKE, identity_transcript_hash, negotiate_protocol_version,
-    sign_identity_proof, v2_session_transcript_hash, verify_identity_proof,
+    Capability, EXT_CAP_FILE_RESUME_V1, EXT_CAP_FOLDER_TRANSFER_V1, ExtCapabilitiesV2,
+    HandshakeRole, IdentityHello, IdentityProof, MAX_HANDSHAKE_FRAME_BYTES, PROTOCOL_VERSION_V1,
+    PROTOCOL_VERSION_V2, ProtocolError, STREAM_KIND_HANDSHAKE, identity_transcript_hash,
+    negotiate_protocol_version, sign_identity_proof, v2_session_transcript_hash,
+    verify_identity_proof,
 };
 use dropsite_transport::{IrohConnection, TransportPrincipal};
 use rand::RngCore;
 use rand::rngs::OsRng;
 
 use crate::CoreError;
-use crate::config::FOLDER_TRANSFER_SUPPORTED;
+use crate::config::{FILE_RESUME_SUPPORTED, FOLDER_TRANSFER_SUPPORTED};
 
 pub use crate::wire_io::{
     connect_ticket_with_timeout, open_bi_with_timeout, read_canonical_cbor_frame,
@@ -27,6 +28,7 @@ pub use crate::wire_io::{
 pub struct HandshakePolicy {
     pub advertise_single_file_transfer: bool,
     pub(crate) advertise_folder_transfer: bool,
+    pub(crate) advertise_file_resume: bool,
     pub enable_protocol_v2: bool,
 }
 
@@ -40,6 +42,7 @@ impl HandshakePolicy {
         Self {
             advertise_single_file_transfer: single_file,
             advertise_folder_transfer: folder && FOLDER_TRANSFER_SUPPORTED,
+            advertise_file_resume: false,
             enable_protocol_v2: true,
         }
     }
@@ -48,6 +51,7 @@ impl HandshakePolicy {
         Self {
             advertise_single_file_transfer,
             advertise_folder_transfer: false,
+            advertise_file_resume: false,
             enable_protocol_v2: false,
         }
     }
@@ -75,6 +79,12 @@ impl VerifiedPeerSession {
         self.negotiated_version >= PROTOCOL_VERSION_V2
             && self.local_ext_caps.contains(EXT_CAP_FOLDER_TRANSFER_V1)
             && self.remote_ext_caps.contains(EXT_CAP_FOLDER_TRANSFER_V1)
+    }
+
+    pub fn supports_file_resume(&self) -> bool {
+        self.negotiated_version >= PROTOCOL_VERSION_V2
+            && self.local_ext_caps.contains(EXT_CAP_FILE_RESUME_V1)
+            && self.remote_ext_caps.contains(EXT_CAP_FILE_RESUME_V1)
     }
 }
 
@@ -249,6 +259,9 @@ pub async fn run_identity_handshake_with_policy(
     let (h_session, local_ext_caps, remote_ext_caps) = if negotiated_version >= PROTOCOL_VERSION_V2
     {
         let mut my_caps = Vec::new();
+        if policy.advertise_file_resume && FILE_RESUME_SUPPORTED {
+            my_caps.push(EXT_CAP_FILE_RESUME_V1.to_owned());
+        }
         if policy.advertise_folder_transfer && FOLDER_TRANSFER_SUPPORTED {
             my_caps.push(EXT_CAP_FOLDER_TRANSFER_V1.to_owned());
         }

@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
 use crate::file_resume::{
-    FileResumeCommitment, FileResumeId, MissingFileRange, file_resume_attempt_commitment,
-    validate_file_resume_ranges,
+    FileResumeCommitment, FileResumeId, MAX_FILE_RESUME_RANGES, MissingFileRange,
+    file_resume_attempt_commitment, validate_file_resume_ranges,
 };
 use crate::{
     BAO_CHUNK_GROUP_LOG, PROTOCOL_VERSION_V1, ProtocolError, TransferId, TransferOffer,
@@ -15,6 +15,9 @@ use crate::{
 pub const EXT_CAP_FILE_RESUME_V1: &str = "dropsite.file-resume.v1";
 pub const FILE_RESUME_VERSION: u16 = 1;
 pub const MAX_FILE_RESUME_FRAME_BYTES: usize = 4096;
+// Missing has two envelope fields, one enum entry, and four message fields.
+// Each interval adds its array element and two fields.
+pub const MAX_FILE_RESUME_COLLECTION_ITEMS: usize = 2 + 1 + 4 + 3 * MAX_FILE_RESUME_RANGES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileResumeFrame {
@@ -57,14 +60,17 @@ impl FileResumeFrame {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ProtocolError> {
-        // A missing-range array is the largest permitted collection.
-        let frame: Self =
-            decode_canonical_bounded_with_limits(bytes, MAX_FILE_RESUME_FRAME_BYTES, 8, 32)?;
+        let frame: Self = decode_canonical_bounded_with_limits(
+            bytes,
+            MAX_FILE_RESUME_FRAME_BYTES,
+            8,
+            MAX_FILE_RESUME_COLLECTION_ITEMS,
+        )?;
         frame.validate()?;
         Ok(frame)
     }
 
-    fn validate(&self) -> Result<(), ProtocolError> {
+    pub fn validate(&self) -> Result<(), ProtocolError> {
         if self.version != FILE_RESUME_VERSION {
             return Err(ProtocolError::Violation(
                 "unsupported single-file resume frame version".into(),
@@ -150,6 +156,26 @@ impl<'a> FileResumeNegotiation<'a> {
 
     pub fn phase(&self) -> ResumeWirePhase {
         self.phase
+    }
+
+    pub(crate) fn streaming_parts(
+        &self,
+    ) -> Result<(TransferOffer, [u8; 32], [u8; 32]), ProtocolError> {
+        let binding = self
+            .binding
+            .filter(|_| self.phase == ResumeWirePhase::Streaming)
+            .ok_or_else(|| ProtocolError::Violation("resume attempt has not started".into()))?;
+        Ok((
+            TransferOffer {
+                version: PROTOCOL_VERSION_V1,
+                transfer_id: self.attempt,
+                file_name: self.accepted.file_name.clone(),
+                total_bytes: self.accepted.total_bytes,
+                chunk_group_log: BAO_CHUNK_GROUP_LOG,
+            },
+            binding,
+            self.accepted.bao_root,
+        ))
     }
 
     pub fn observe(
@@ -245,6 +271,41 @@ mod tests {
         FileResumeFrame {
             version: FILE_RESUME_VERSION,
             message,
+        }
+    }
+
+    #[test]
+    fn all_supported_range_counts_round_trip() {
+        for count in (0..=32).rev() {
+            let ranges = (0..count)
+                .map(|index| MissingFileRange {
+                    start: index * 32768,
+                    end: index * 32768 + 16384,
+                })
+                .collect();
+            let request = frame(FileResumeMessage::Missing {
+                id: accepted().id,
+                attempt: TransferId([6; 16]),
+                ranges,
+                binding: [7; 32],
+            });
+            let bytes = request.encode().unwrap();
+            assert_eq!(
+                FileResumeFrame::decode(&bytes)
+                    .unwrap_or_else(|err| panic!("{count} ranges: {err}")),
+                request
+            );
+            let wrapped = crate::TransferMessage::Resume(request.clone());
+            let wrapped_bytes =
+                encode_cde_bounded(&wrapped, crate::MAX_CONTROL_FRAME_BYTES).unwrap();
+            let decoded: crate::TransferMessage = decode_canonical_bounded_with_limits(
+                &wrapped_bytes,
+                crate::MAX_CONTROL_FRAME_BYTES,
+                8,
+                MAX_FILE_RESUME_COLLECTION_ITEMS + 1,
+            )
+            .unwrap_or_else(|err| panic!("wrapped {count} ranges: {err}"));
+            assert_eq!(decoded, wrapped);
         }
     }
 
@@ -349,6 +410,7 @@ mod tests {
             )
             .is_err()
         );
+        assert!(matches!(value.encode(), Err(ProtocolError::Violation(_))));
         let mut bytes = frame(FileResumeMessage::Committed { id }).encode().unwrap();
         bytes.push(0);
         assert!(FileResumeFrame::decode(&bytes).is_err());

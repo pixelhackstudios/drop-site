@@ -2,6 +2,8 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -12,10 +14,32 @@ pub(super) struct DiskTrust {
     path: PathBuf,
     lock: PathBuf,
     pending: PathBuf,
+    faults: TrustPersistenceFaults,
+}
+
+/// Deterministic storage fault injection for trust lifecycle regression tests.
+#[derive(Clone, Default)]
+pub struct TrustPersistenceFaults {
+    fail_after_trust_replace: Arc<AtomicBool>,
+}
+
+impl TrustPersistenceFaults {
+    #[doc(hidden)]
+    pub fn fail_after_next_trust_replace(&self) {
+        self.fail_after_trust_replace.store(true, Ordering::SeqCst);
+    }
 }
 
 impl DiskTrust {
+    #[cfg(test)]
     pub(super) fn new(path: &Path) -> Result<Self, IdentityError> {
+        Self::with_faults(path, TrustPersistenceFaults::default())
+    }
+
+    pub(super) fn with_faults(
+        path: &Path,
+        faults: TrustPersistenceFaults,
+    ) -> Result<Self, IdentityError> {
         let path = std::path::absolute(path).map_err(|err| storage("resolve trust file", err))?;
         let parent = path
             .parent()
@@ -31,6 +55,7 @@ impl DiskTrust {
             lock: path.with_extension("trust.lock"),
             pending: path.with_extension("trust.revocations"),
             path,
+            faults,
         })
     }
 
@@ -86,7 +111,42 @@ impl DiskTrust {
             devices: entries.devices.values().cloned().collect(),
             generations: entries.generations.clone(),
         };
-        replace_record(&self.path, &self.path.with_extension("trust.tmp"), &record)
+        replace_record_contents(&self.path, &self.path.with_extension("trust.tmp"), &record)?;
+        if self
+            .faults
+            .fail_after_trust_replace
+            .swap(false, Ordering::SeqCst)
+        {
+            return Err(trust_error(
+                "sync trust directory after replacement: injected failure",
+            ));
+        }
+        sync_parent(&self.path)
+    }
+
+    pub(super) fn read_pending_grants(&self) -> Result<BTreeSet<DeviceId>, IdentityError> {
+        Ok(read_record(&self.path.with_extension("trust.grants"))?.unwrap_or_default())
+    }
+
+    pub(super) fn write_pending_grants(
+        &self,
+        ids: &BTreeSet<DeviceId>,
+    ) -> Result<(), IdentityError> {
+        replace_record(
+            &self.path.with_extension("trust.grants"),
+            &self.path.with_extension("trust.grants.tmp"),
+            ids,
+        )
+    }
+
+    /// The grant itself is already durable. A rollback of this replacement
+    /// can only reinstate a denial and require another explicit pairing.
+    pub(super) fn activate_grant(&self, ids: &BTreeSet<DeviceId>) -> Result<(), IdentityError> {
+        replace_record_contents(
+            &self.path.with_extension("trust.grants"),
+            &self.path.with_extension("trust.grants.tmp"),
+            ids,
+        )
     }
 
     pub(super) fn read_pending(&self) -> Result<BTreeSet<DeviceId>, IdentityError> {
@@ -114,6 +174,15 @@ fn read_record<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, IdentityEr
 }
 
 fn replace_record(path: &Path, temp: &Path, record: &impl Serialize) -> Result<(), IdentityError> {
+    replace_record_contents(path, temp, record)?;
+    sync_parent(path)
+}
+
+fn replace_record_contents(
+    path: &Path,
+    temp: &Path,
+    record: &impl Serialize,
+) -> Result<(), IdentityError> {
     let mut encoded = Vec::new();
     ciborium::into_writer(record, &mut encoded)
         .map_err(|err| storage("encode trust record", err))?;
@@ -124,8 +193,7 @@ fn replace_record(path: &Path, temp: &Path, record: &impl Serialize) -> Result<(
     file.sync_all()
         .map_err(|err| storage("sync temporary trust record", err))?;
     drop(file);
-    fs::rename(temp, path).map_err(|err| storage("replace trust record", err))?;
-    sync_parent(path)
+    fs::rename(temp, path).map_err(|err| storage("replace trust record", err))
 }
 
 fn sync_parent(path: &Path) -> Result<(), IdentityError> {
@@ -197,7 +265,7 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn ambiguous_grant_reports_failure_and_requires_sync_for_resume() {
+    fn ambiguous_grant_remains_denied_until_explicit_pairing_retry() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("trust.cbor");
         let store = FileTrustStore::open(&path).unwrap();
@@ -217,12 +285,11 @@ mod tests {
                 .to_string()
                 .contains("sync trust directory")
         );
-        assert!(
-            store.is_trusted(&id).unwrap(),
-            "ordinary trust sees the renamed file"
-        );
-        FAIL_TRUST_SYNC.set(true);
-        assert!(store.trust_generation(&id).is_err());
+        assert!(!store.is_trusted(&id).unwrap());
+        assert!(store.trust_generation(&id).unwrap().is_none());
+        let reopened = FileTrustStore::open(&path).unwrap();
+        assert!(!reopened.is_trusted(&id).unwrap());
+        assert!(reopened.trust_generation(&id).unwrap().is_none());
         store.trust_device(record).unwrap();
         let generation = store.trust_generation(&id).unwrap().unwrap();
         assert_eq!(

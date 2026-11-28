@@ -3,6 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use dropsite_protocol::file_resume_wire::{
+    FILE_RESUME_VERSION, FileResumeFrame, FileResumeMessage,
+};
 use dropsite_protocol::{
     ErrorCode, MAX_TRANSFER_DATA_HEADER_BYTES, MIN_PREPARE_PROGRESS_STEP_BYTES,
     PROTOCOL_VERSION_V1, STREAM_KIND_TRANSFER_DATA, SenderTransferFsm, TransferCancelReason,
@@ -34,6 +37,7 @@ use crate::wire::{write_cbor_frame_with_timeout, write_stream_kind_with_timeout}
 pub(crate) async fn run_sender_streaming(
     shared: &Arc<RuntimeShared>,
     conn: &IrohConnection,
+    resume_enabled: bool,
     source_path: &Path,
     pinned: Arc<PinnedSourceFile>,
     outboard_space_permit: Option<OutboardSpacePermit>,
@@ -152,6 +156,24 @@ pub(crate) async fn run_sender_streaming(
         }
     };
 
+    let resume_commitment = if resume_enabled {
+        match crate::resume_initial_send::persist_commitment(
+            shared,
+            source_path,
+            view,
+            outboard.root(),
+            tid,
+            send,
+        )
+        .await
+        {
+            Ok(commitment) => Some(commitment),
+            Err(state) => return state,
+        }
+    } else {
+        None
+    };
+
     let Ok(ready) = fsm.on_local_ready(outboard.root()) else {
         return TransferState::Failed {
             reason: "invalid sender ready transition".into(),
@@ -180,6 +202,51 @@ pub(crate) async fn run_sender_streaming(
                 reason: format!("send TransferReady failed: {e}"),
             },
         };
+    }
+
+    if let Some(commitment) = &resume_commitment {
+        let commit = TransferMessage::Resume(FileResumeFrame {
+            version: FILE_RESUME_VERSION,
+            message: FileResumeMessage::Commit(commitment.clone()),
+        });
+        if let Err(abort) = write_control_cancellable(send, &commit, setup_timeout, cancel_rx).await
+        {
+            return match abort {
+                ControlWriteAbort::Cancelled(reason) => TransferState::Cancelled {
+                    reason: format!("{reason:?}"),
+                },
+                ControlWriteAbort::Error(error) => TransferState::Failed {
+                    reason: format!("send resume commitment failed: {error}"),
+                },
+            };
+        }
+        match ctrl_rx.next_frame_with_timeout(idle_timeout).await {
+            Ok(TransferMessage::Resume(FileResumeFrame {
+                version: FILE_RESUME_VERSION,
+                message: FileResumeMessage::Committed { id },
+            })) if id == commitment.id => {}
+            Ok(other) => {
+                return handle_unexpected_or_terminal_sender_msg(
+                    fsm,
+                    &other,
+                    send,
+                    tid,
+                    setup_timeout,
+                    "AwaitingResumeCommitted",
+                )
+                .await;
+            }
+            Err(error) => {
+                return classify_control_read_error(
+                    error,
+                    send,
+                    tid,
+                    setup_timeout,
+                    "AwaitingResumeCommitted",
+                )
+                .await;
+            }
+        }
     }
 
     // Phase 2: Await TransferStart from receiver using preserved ControlFrameReader.
@@ -363,5 +430,12 @@ pub(crate) async fn run_sender_streaming(
         return term_state;
     }
 
-    await_sender_complete(shared, fsm, view, tid, send, ctrl_rx, cancel_rx).await
+    let state = await_sender_complete(shared, fsm, view, tid, send, ctrl_rx, cancel_rx).await;
+    crate::resume_attempt::remove_terminal_sender_record(
+        shared,
+        resume_commitment.as_ref(),
+        &state,
+    )
+    .await;
+    state
 }

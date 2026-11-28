@@ -52,7 +52,14 @@ fn blake3_bytes(data: &[u8]) -> [u8; 32] {
 
 async fn run_p1_12_case(hooks: FinalizeFaultHooks, action: &str, expect_completed: bool) {
     let (src_dir, recv_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-    let payload: Vec<u8> = (0..128 * 1024)
+    let external = matches!(action, "external_revoke" | "external_revoke_streaming");
+    let streaming = action == "external_revoke_streaming";
+    let payload_bytes = if streaming {
+        2 * 1024 * 1024
+    } else {
+        128 * 1024
+    };
+    let payload: Vec<u8> = (0..payload_bytes)
         .map(|i| ((i * 31 + 5) & 0xFF) as u8)
         .collect();
     let src_file = src_dir.path().join("fin_case.bin");
@@ -62,10 +69,14 @@ async fn run_p1_12_case(hooks: FinalizeFaultHooks, action: &str, expect_complete
         LocalIdentity::generate("alice").unwrap(),
         LocalIdentity::generate("bob").unwrap(),
     );
-    let (trust_a, trust_b) = (
-        Arc::new(FileTrustStore::ephemeral()),
-        Arc::new(FileTrustStore::ephemeral()),
-    );
+    let profile = tempfile::tempdir().unwrap();
+    let trust_path = profile.path().join("trust.cbor");
+    let trust_a = Arc::new(FileTrustStore::ephemeral());
+    let trust_b = Arc::new(if external {
+        FileTrustStore::open(&trust_path).unwrap()
+    } else {
+        FileTrustStore::ephemeral()
+    });
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
     let peer_a_id = id_a.device_id();
 
@@ -80,6 +91,10 @@ async fn run_p1_12_case(hooks: FinalizeFaultHooks, action: &str, expect_complete
     let cfg_b = CoreConfig {
         receive_dir: Some(recv_dir.path().to_path_buf()),
         finalize_fault_hooks: hooks,
+        stream_io_fault_hooks: dropsite_transfers::StreamIoFaultHooks {
+            write_delay_ms: if streaming { 300 } else { 0 },
+            ..Default::default()
+        },
         ..cfg_a.clone()
     };
     let core_a = start_core_with_config(id_a, trust_a, cfg_a).await.unwrap();
@@ -117,9 +132,16 @@ async fn run_p1_12_case(hooks: FinalizeFaultHooks, action: &str, expect_complete
             .await
             .accepted
     );
-    wait_state(&mut ev_b, |s| matches!(s, TransferState::Finalizing)).await;
+    wait_state(&mut ev_b, |state| {
+        if streaming {
+            matches!(state, TransferState::Streaming)
+        } else {
+            matches!(state, TransferState::Finalizing)
+        }
+    })
+    .await;
 
-    // Verify Core command dispatcher stays responsive while blocking finalization runs off-thread.
+    // Verify the command dispatcher stays responsive during transfer I/O.
     let dummy_id = LocalIdentity::generate("unrelated").unwrap().device_id();
     let t_cmd = Instant::now();
     let _ = core_b
@@ -135,7 +157,13 @@ async fn run_p1_12_case(hooks: FinalizeFaultHooks, action: &str, expect_complete
         "Core dispatcher stalled during finalization"
     );
 
+    let mut external_revoked_at = None;
     match action {
+        "external_revoke" | "external_revoke_streaming" => {
+            let other_store = FileTrustStore::open(&trust_path).unwrap();
+            assert!(other_store.revoke_device(&peer_a_id).unwrap());
+            external_revoked_at = Some(Instant::now());
+        }
         "remote_cancel" => {
             assert!(
                 core_a
@@ -185,6 +213,9 @@ async fn run_p1_12_case(hooks: FinalizeFaultHooks, action: &str, expect_complete
     }
 
     let term_b = wait_terminal(&mut ev_b).await;
+    if let Some(revoked_at) = external_revoked_at {
+        eprintln!("{action} to receiver terminal: {:?}", revoked_at.elapsed());
+    }
     let term_a = wait_terminal(&mut ev_a).await;
     if expect_completed {
         let expected_dur = if cfg!(windows) {
@@ -216,7 +247,7 @@ async fn run_p1_12_case(hooks: FinalizeFaultHooks, action: &str, expect_complete
             matches!(term_b, TransferState::Cancelled { .. }),
             "{action}: expected Cancelled, got {term_b:?}"
         );
-        if action == "revoke_trust" {
+        if external || action == "revoke_trust" {
             assert_eq!(
                 term_b,
                 TransferState::Cancelled {
@@ -241,6 +272,135 @@ async fn run_p1_12_case(hooks: FinalizeFaultHooks, action: &str, expect_complete
     assert_eq!(core_b.budget_snapshot(), BudgetSnapshot::default());
     core_a.shutdown().await;
     core_b.shutdown().await;
+}
+
+#[tokio::test]
+async fn external_revocation_interrupts_single_file_streaming() {
+    run_p1_12_case(
+        FinalizeFaultHooks::default(),
+        "external_revoke_streaming",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn external_revocation_interrupts_single_file_before_publication() {
+    run_p1_12_case(
+        FinalizeFaultHooks {
+            pre_rename_delay_ms: 1000,
+            ..Default::default()
+        },
+        "external_revoke",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn external_revocation_interrupts_accepted_file_preparation() {
+    let profile = tempfile::tempdir().unwrap();
+    let receive_dir = tempfile::tempdir().unwrap();
+    let sender = LocalIdentity::generate("sender").unwrap();
+    let receiver = LocalIdentity::generate("receiver").unwrap();
+    let trust_path = profile.path().join("trust.cbor");
+    let trust = Arc::new(FileTrustStore::open(&trust_path).unwrap());
+    trust
+        .trust_device(TrustedDeviceRecord {
+            device_id: sender.device_id(),
+            user_id: sender.user_id(),
+            device_label: "sender".into(),
+            trusted_at_unix: 1,
+        })
+        .unwrap();
+    let core = start_core_with_config(
+        receiver,
+        trust,
+        CoreConfig {
+            transport: loopback_cfg(),
+            receive_dir: Some(receive_dir.path().to_path_buf()),
+            transfer_budgets: TransferBudgetConfig {
+                min_free_space_bytes: 1024,
+                ..Default::default()
+            },
+            ..CoreConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let mut events = core.subscribe();
+    let endpoint = IrohEndpoint::bind(loopback_cfg()).await.unwrap();
+    let ticket = ConnectionTicket::decode_string(&core.snapshot().connection_ticket).unwrap();
+    let connection = endpoint.connect_ticket(&ticket).await.unwrap();
+    let verified = run_identity_handshake_with_caps(
+        &connection,
+        endpoint.local_principal(),
+        &sender,
+        HandshakeRole::Initiator,
+        true,
+    )
+    .await
+    .unwrap();
+    let (mut send, mut recv) = connection.open_bi().await.unwrap();
+    write_stream_kind(&mut send, STREAM_KIND_TRANSFER_CONTROL)
+        .await
+        .unwrap();
+    let transfer_id = TransferId([0xA5; 16]);
+    let offer = TransferOffer {
+        version: PROTOCOL_VERSION_V1,
+        transfer_id,
+        file_name: "preparing.bin".into(),
+        total_bytes: 1024,
+        chunk_group_log: BAO_CHUNK_GROUP_LOG,
+    };
+    let _commitment = transfer_offer_commitment(&verified.h_id, &offer).unwrap();
+    write_cbor_frame(
+        &mut send,
+        &TransferMessage::Offer(offer),
+        MAX_CONTROL_FRAME_BYTES,
+    )
+    .await
+    .unwrap();
+    let local_id = wait_offer_id(&mut events).await;
+    assert!(
+        core.send(
+            1,
+            CoreCommand::RespondToTransferOffer {
+                local_id,
+                accept: true,
+            },
+        )
+        .await
+        .accepted
+    );
+    assert!(matches!(
+        read_cbor_frame::<TransferMessage>(&mut recv, MAX_CONTROL_FRAME_BYTES)
+            .await
+            .unwrap(),
+        TransferMessage::Accept(_)
+    ));
+    wait_state(&mut events, |state| {
+        matches!(state, TransferState::Preparing)
+    })
+    .await;
+    let independent = FileTrustStore::open(&trust_path).unwrap();
+    let start = Instant::now();
+    assert!(independent.revoke_device(&sender.device_id()).unwrap());
+    let terminal = wait_terminal(&mut events).await;
+    let elapsed = start.elapsed();
+    assert_eq!(
+        terminal,
+        TransferState::Cancelled {
+            reason: "TrustRevoked".into()
+        }
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "observation took {elapsed:?}"
+    );
+    assert!(!receive_dir.path().join("preparing.bin").exists());
+    endpoint.close().await;
+    core.shutdown().await;
 }
 
 #[tokio::test]

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 #[path = "trust_persistence.rs"]
 mod persistence;
+pub use persistence::TrustPersistenceFaults;
 use persistence::{DiskTrust, trust_error};
 
 use rand::{RngCore, rngs::OsRng};
@@ -65,7 +66,15 @@ pub struct FileTrustStore {
 
 impl FileTrustStore {
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, IdentityError> {
-        let disk = DiskTrust::new(&path.into())?;
+        Self::open_with_faults(path, TrustPersistenceFaults::default())
+    }
+
+    #[doc(hidden)]
+    pub fn open_with_faults(
+        path: impl Into<PathBuf>,
+        faults: TrustPersistenceFaults,
+    ) -> Result<Self, IdentityError> {
+        let disk = DiskTrust::with_faults(&path.into(), faults)?;
         let _lock = disk.lock()?;
         let mut entries = disk.read_entries()?;
         let pending = disk.read_pending()?;
@@ -112,7 +121,8 @@ impl FileTrustStore {
             .failed_revocations
             .read()
             .map_err(|_| trust_error("trust lock poisoned"))?;
-        for id in pending.iter().chain(failed.iter()) {
+        let grants = disk.read_pending_grants()?;
+        for id in pending.iter().chain(failed.iter()).chain(grants.iter()) {
             entries.remove(id);
         }
         Ok(project(&entries))
@@ -186,8 +196,20 @@ impl TrustStore for FileTrustStore {
             ));
         }
         let mut entries = disk.read_entries()?;
+        let mut grants = disk.read_pending_grants()?;
+        let id = record.device_id;
+        let needs_activation = !entries.devices.contains_key(&id) || grants.contains(&id);
+        if needs_activation {
+            grants.insert(id);
+            disk.write_pending_grants(&grants)?;
+        }
         entries.insert(record)?;
-        disk.write_entries(&entries)
+        disk.write_entries(&entries)?;
+        if needs_activation {
+            grants.remove(&id);
+            disk.activate_grant(&grants)?;
+        }
+        Ok(())
     }
 
     fn revoke_device(&self, device_id: &DeviceId) -> Result<bool, IdentityError> {

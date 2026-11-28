@@ -117,6 +117,7 @@ pub(crate) async fn encode_large_file_bao_into_slab<S: TransferDataSink>(
     io_tracker: Arc<BlockingIoTracker>,
     hooks: StreamIoFaultHooks,
     payload_progress: Option<(Arc<AtomicU64>, u64)>,
+    ranges: ChunkRanges,
 ) -> Result<(), TransferError> {
     let (ob_root, ob_tree, ob_file, ob_bytes, ob_space, ob_file_permit) = outboard.into_parts();
     let permits = Arc::new(SendWorkerPermits {
@@ -153,7 +154,7 @@ pub(crate) async fn encode_large_file_bao_into_slab<S: TransferDataSink>(
         data: ob_reader,
     };
     map_encode_res(
-        encode_ranges_validated(src_reader, &mut post_ob, &ChunkRanges::all(), slab_writer).await,
+        encode_ranges_validated(src_reader, &mut post_ob, &ranges, slab_writer).await,
         &cancel,
     )
 }

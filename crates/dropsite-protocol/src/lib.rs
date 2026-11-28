@@ -29,6 +29,7 @@ pub use crypto::{
     pair_confirm_mac, pair_transcript_hash, sign_identity_proof, v2_session_transcript_hash,
     verify_identity_proof, verify_pair_commit, verify_pair_confirm_mac,
 };
+pub use file_resume_wire::EXT_CAP_FILE_RESUME_V1;
 pub use folder_fsm::{FolderWirePhase, ReceiverFolderFsm, SenderFolderFsm};
 pub use folder_transfer::{
     FileStreamHeader, FolderAccept, FolderAuditProgress, FolderCancel, FolderComplete,

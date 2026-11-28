@@ -41,20 +41,26 @@ pub(crate) fn pin_source_for_send(
             .as_deref()
             .is_some_and(|r| same_filesystem(&temp_dir, r));
         let bsnap = shared.budgets.snapshot();
+        let active_staging_bytes = bsnap
+            .reserved_staging_bytes
+            .saturating_sub(bsnap.retained_staging_bytes);
         let reserved = if share_fs {
             bsnap
                 .reserved_outboard_bytes
-                .saturating_add(bsnap.reserved_staging_bytes)
+                .saturating_add(active_staging_bytes)
         } else {
             bsnap.reserved_outboard_bytes
         };
         let floor = shared.budgets.config().min_free_space_bytes;
         check_space_budget(avail, outboard_bytes, reserved, floor)?;
         if let Some(avail_inodes) = avail_inodes {
+            let active_staging_inodes = bsnap
+                .reserved_staging_inodes
+                .saturating_sub(bsnap.retained_staging_inodes);
             let reserved_inodes = if share_fs {
                 bsnap
                     .reserved_outboard_inodes
-                    .saturating_add(bsnap.reserved_staging_inodes)
+                    .saturating_add(active_staging_inodes)
             } else {
                 bsnap.reserved_outboard_inodes
             };
@@ -80,6 +86,7 @@ pub(crate) fn allocate_local_transfer_id(shared: &Arc<RuntimeShared>) -> u64 {
 pub(crate) async fn run_post_accept_sender(
     shared: &Arc<RuntimeShared>,
     conn: &IrohConnection,
+    resume_enabled: bool,
     source_path: &Path,
     pinned: Arc<PinnedSourceFile>,
     prep_permit: OutboundPrepPermit,
@@ -211,6 +218,7 @@ pub(crate) async fn run_post_accept_sender(
     run_sender_streaming(
         shared,
         conn,
+        resume_enabled,
         source_path,
         pinned,
         outboard_permit,

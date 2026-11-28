@@ -1,0 +1,219 @@
+use crate::engine::RuntimeShared;
+use crate::transfer_inbound_active::{send_protocol_error, send_transfer_cancel};
+use crate::transfer_io::{ControlFrameReader, classify_control_read_error};
+use crate::transfer_io::{ControlWriteAbort, write_control_cancellable};
+use crate::transfer_state::{TransferState, TransferView, WireTransferKey};
+use crate::transfer_stream_recv_fin::cleanup_staged_async;
+use crate::transfer_stream_recv_fin::handle_terminal_or_bad_recv_msg;
+use dropsite_protocol::file_resume::FileResumeCommitment;
+use dropsite_protocol::file_resume_wire::{
+    FILE_RESUME_VERSION, FileResumeFrame, FileResumeMessage, FileResumeNegotiation, ResumeWireActor,
+};
+use dropsite_protocol::{
+    ErrorCode, ReceiverTransferFsm, TransferCancelReason, TransferId, TransferMessage,
+};
+use dropsite_transfers::{
+    ResumeProofFile, SingleFileResumeCheckpoint, initialize_single_file_resume,
+};
+use dropsite_transport::IrohSendStream;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::watch;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn read_commitment(
+    shared: &Arc<RuntimeShared>,
+    view: &TransferView,
+    bao_root: [u8; 32],
+    wire_key: WireTransferKey,
+    fsm: &mut ReceiverTransferFsm,
+    send: &mut IrohSendStream,
+    ctrl_rx: &mut ControlFrameReader,
+    cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
+) -> Result<FileResumeCommitment, TransferState> {
+    let tid: TransferId = wire_key.transfer_id;
+    let setup_timeout = shared.config.stream_setup_timeout;
+    let idle_timeout = shared.config.transfer_idle_timeout;
+    let next = tokio::select! {
+        biased;
+        Ok(()) = cancel_rx.changed() => {
+            let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
+            send_transfer_cancel(send, tid, reason, setup_timeout).await;
+            return Err(TransferState::Cancelled { reason: format!("{reason:?}") });
+        }
+        result = ctrl_rx.next_frame_with_timeout(idle_timeout) => result,
+    };
+    let commitment = match next {
+        Ok(TransferMessage::Resume(FileResumeFrame {
+            version: FILE_RESUME_VERSION,
+            message: FileResumeMessage::Commit(commitment),
+        })) => commitment,
+        Ok(other) => {
+            return Err(handle_terminal_or_bad_recv_msg(
+                fsm,
+                &other,
+                send,
+                tid,
+                setup_timeout,
+                "AwaitingResumeCommit",
+            )
+            .await);
+        }
+        Err(error) => {
+            return Err(classify_control_read_error(
+                error,
+                send,
+                tid,
+                setup_timeout,
+                "AwaitingResumeCommit",
+            )
+            .await);
+        }
+    };
+    if commitment.sender != view.peer_device_id
+        || commitment.receiver != shared.identity.device_id()
+        || commitment.file_name != view.file_name
+        || commitment.total_bytes != view.total_bytes
+        || commitment.bao_root != bao_root
+    {
+        send_protocol_error(
+            send,
+            Some(tid),
+            ErrorCode::ProtocolViolation,
+            "resume commitment contradicts accepted transfer",
+            setup_timeout,
+        )
+        .await;
+        return Err(TransferState::Failed {
+            reason: "resume commitment contradicts accepted transfer".into(),
+        });
+    }
+    let mut negotiation = FileResumeNegotiation::initial(&commitment, &wire_key.session_h_id, tid);
+    let frame = FileResumeFrame {
+        version: FILE_RESUME_VERSION,
+        message: FileResumeMessage::Commit(commitment.clone()),
+    };
+    if negotiation
+        .observe(ResumeWireActor::Sender, &frame)
+        .is_err()
+    {
+        send_protocol_error(
+            send,
+            Some(tid),
+            ErrorCode::ProtocolViolation,
+            "invalid resume commitment",
+            setup_timeout,
+        )
+        .await;
+        return Err(TransferState::Failed {
+            reason: "invalid resume commitment".into(),
+        });
+    }
+    Ok(commitment)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn persist_commitment(
+    shared: &Arc<RuntimeShared>,
+    recv_root: Arc<dropsite_transfers::ConfinedReceiveRoot>,
+    staged: dropsite_transfers::StagedTransfer,
+    commitment: FileResumeCommitment,
+    tid: TransferId,
+    send: &mut IrohSendStream,
+    cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
+) -> Result<
+    (
+        dropsite_transfers::StagedTransfer,
+        (SingleFileResumeCheckpoint, ResumeProofFile),
+    ),
+    TransferState,
+> {
+    let setup_timeout = shared.config.stream_setup_timeout;
+    let peer = commitment.sender;
+    let generation = match shared.trust.trust_generation(&peer) {
+        Ok(Some(generation)) => generation,
+        _ => {
+            cleanup_staged_async(shared, recv_root, staged).await;
+            send_transfer_cancel(send, tid, TransferCancelReason::TrustRevoked, setup_timeout)
+                .await;
+            return Err(TransferState::Cancelled {
+                reason: "resume trust generation unavailable".into(),
+            });
+        }
+    };
+    let accepted_at_unix = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(time) => time.as_secs(),
+        Err(_) => {
+            cleanup_staged_async(shared, recv_root, staged).await;
+            return Err(TransferState::Failed {
+                reason: "resume clock unavailable".into(),
+            });
+        }
+    };
+    let record = SingleFileResumeCheckpoint {
+        staging_key: staged.staging_key.clone(),
+        commitment,
+        peer_trust_generation: generation,
+        checkpointed_prefix: 0,
+        accepted_at_unix,
+    };
+    let proof_permit = match shared.budgets.try_acquire_open_file() {
+        Ok(permit) => permit,
+        Err(_) => {
+            cleanup_staged_async(shared, recv_root, staged).await;
+            send_transfer_cancel(
+                send,
+                tid,
+                TransferCancelReason::ResourceLimit,
+                setup_timeout,
+            )
+            .await;
+            return Err(TransferState::Cancelled {
+                reason: "OpenFileLimit".into(),
+            });
+        }
+    };
+    let budgets = shared.budgets.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let proof = initialize_single_file_resume(&staged, &record, proof_permit, &budgets);
+        (staged, record, proof)
+    })
+    .await;
+    let Ok((staged, record, proof)) = result else {
+        send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+        return Err(TransferState::Failed {
+            reason: "resume checkpoint worker failed".into(),
+        });
+    };
+    let proof = match proof {
+        Ok(proof) => proof,
+        Err(error) => {
+            cleanup_staged_async(shared, recv_root, staged).await;
+            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout)
+                .await;
+            return Err(TransferState::Failed {
+                reason: format!("resume checkpoint setup failed: {error}"),
+            });
+        }
+    };
+    let committed = TransferMessage::Resume(FileResumeFrame {
+        version: FILE_RESUME_VERSION,
+        message: FileResumeMessage::Committed {
+            id: record.commitment.id,
+        },
+    });
+    if let Err(error) = write_control_cancellable(send, &committed, setup_timeout, cancel_rx).await
+    {
+        drop(proof);
+        cleanup_staged_async(shared, recv_root, staged).await;
+        return Err(match error {
+            ControlWriteAbort::Cancelled(reason) => TransferState::Cancelled {
+                reason: format!("{reason:?}"),
+            },
+            ControlWriteAbort::Error(error) => TransferState::Failed {
+                reason: format!("send resume acknowledgement failed: {error}"),
+            },
+        });
+    }
+    Ok((staged, (record, proof)))
+}

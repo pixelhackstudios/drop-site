@@ -130,6 +130,7 @@ pub(crate) async fn handle_send_folder_command(
         prep_entry_index: None,
         bytes_prepared: 0,
         bytes_transferred: 0,
+        resume_payload_bytes: None,
         entries_audited: 0,
         dirs_synced: 0,
         state: TransferState::Preparing,

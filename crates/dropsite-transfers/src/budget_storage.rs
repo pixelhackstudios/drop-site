@@ -1,9 +1,39 @@
 use crate::TransferError;
 use crate::budget::ResourceBudgetManager;
 use crate::budget_config::{OUTBOARD_TEMP_INODES, SINGLE_FILE_STAGING_OVERHEAD_INODES};
-use crate::budget_permits::{OutboardSpacePermit, StagingSpacePermit};
+use crate::budget_permits::{OutboardSpacePermit, RetainedStagingPermit, StagingSpacePermit};
 
 impl ResourceBudgetManager {
+    /// Reconstruct quota ownership for blocks and inodes already present on disk.
+    /// The caller must hold the stage's exclusive liveness lock and verify its record.
+    pub fn try_restore_staging_reservation(
+        &self,
+        bytes: u64,
+        inodes: u64,
+    ) -> Result<RetainedStagingPermit, TransferError> {
+        let mut c = self.inner.counters.lock().expect("budget lock poisoned");
+        let next_bytes = c.staging_bytes.checked_add(bytes).ok_or_else(|| {
+            TransferError::BudgetExceeded("restored staging byte overflow".into())
+        })?;
+        let next_inodes = c.staging_inodes.checked_add(inodes).ok_or_else(|| {
+            TransferError::BudgetExceeded("restored staging inode overflow".into())
+        })?;
+        if self.inner.cfg.max_staging_bytes > 0 && next_bytes > self.inner.cfg.max_staging_bytes {
+            return Err(TransferError::BudgetExceeded(
+                "retained staging exceeds max_staging_bytes".into(),
+            ));
+        }
+        c.staging_bytes = next_bytes;
+        c.staging_inodes = next_inodes;
+        c.retained_staging_bytes += bytes;
+        c.retained_staging_inodes += inodes;
+        Ok(RetainedStagingPermit {
+            inner: Some(self.inner.clone()),
+            bytes,
+            inodes,
+        })
+    }
+
     pub fn try_reserve_staging_bytes(
         &self,
         bytes: u64,
@@ -60,9 +90,11 @@ impl ResourceBudgetManager {
     ) -> Result<StagingSpacePermit, TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
         let existing_bytes = if share_fs_with_outboard {
-            c.staging_bytes.saturating_add(c.outboard_bytes)
-        } else {
             c.staging_bytes
+                .saturating_sub(c.retained_staging_bytes)
+                .saturating_add(c.outboard_bytes)
+        } else {
+            c.staging_bytes.saturating_sub(c.retained_staging_bytes)
         };
         crate::check_space_budget(
             available_bytes,
@@ -72,9 +104,11 @@ impl ResourceBudgetManager {
         )?;
         if let Some(avail_inodes) = available_inodes {
             let existing_inodes = if share_fs_with_outboard {
-                c.staging_inodes.saturating_add(c.outboard_inodes)
-            } else {
                 c.staging_inodes
+                    .saturating_sub(c.retained_staging_inodes)
+                    .saturating_add(c.outboard_inodes)
+            } else {
+                c.staging_inodes.saturating_sub(c.retained_staging_inodes)
             };
             crate::check_inode_budget(
                 avail_inodes,
@@ -146,7 +180,8 @@ impl ResourceBudgetManager {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
         if let Some(avail) = available_bytes {
             let existing = if share_fs_with_staging {
-                c.outboard_bytes.saturating_add(c.staging_bytes)
+                c.outboard_bytes
+                    .saturating_add(c.staging_bytes.saturating_sub(c.retained_staging_bytes))
             } else {
                 c.outboard_bytes
             };
@@ -154,7 +189,8 @@ impl ResourceBudgetManager {
         }
         if let Some(avail_inodes) = available_inodes {
             let existing_inodes = if share_fs_with_staging {
-                c.outboard_inodes.saturating_add(c.staging_inodes)
+                c.outboard_inodes
+                    .saturating_add(c.staging_inodes.saturating_sub(c.retained_staging_inodes))
             } else {
                 c.outboard_inodes
             };

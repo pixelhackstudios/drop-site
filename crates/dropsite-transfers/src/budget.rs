@@ -16,7 +16,7 @@ pub use crate::budget_config::{
 pub use crate::budget_permits::{
     ActiveTransferPermit, BufferPoolPermit, ConnectionPermit, HashWorkerPermit,
     ManifestMemoryPermit, OpenFilePermit, OutboardSpacePermit, OutboundPrepPermit,
-    PendingOfferPermit, StagingSpacePermit, StreamAdmissionPermit,
+    PendingOfferPermit, RetainedStagingPermit, StagingSpacePermit, StreamAdmissionPermit,
 };
 
 #[derive(Default)]
@@ -30,10 +30,12 @@ pub(crate) struct BudgetCounters {
     pub active_transfers: usize,
     pub buffer_bytes: usize,
     pub staging_bytes: u64,
+    pub retained_staging_bytes: u64,
     pub outboard_bytes: u64,
     pub manifest_memory_bytes: usize,
     pub peak_manifest_memory_bytes: usize,
     pub staging_inodes: u64,
+    pub retained_staging_inodes: u64,
     pub outboard_inodes: u64,
     pub hash_workers: usize,
     pub open_files: usize,
@@ -75,9 +77,11 @@ impl ResourceBudgetManager {
             active_transfers: c.active_transfers,
             reserved_buffer_bytes: c.buffer_bytes,
             reserved_staging_bytes: c.staging_bytes,
+            retained_staging_bytes: c.retained_staging_bytes,
             reserved_outboard_bytes: c.outboard_bytes,
             reserved_manifest_memory_bytes: c.manifest_memory_bytes,
             reserved_staging_inodes: c.staging_inodes,
+            retained_staging_inodes: c.retained_staging_inodes,
             reserved_outboard_inodes: c.outboard_inodes,
             active_hash_workers: c.hash_workers,
             active_open_files: c.open_files,

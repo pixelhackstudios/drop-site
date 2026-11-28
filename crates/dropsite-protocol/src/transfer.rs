@@ -207,6 +207,8 @@ pub enum TransferMessage {
     Cancel(TransferCancel),
     Complete(TransferComplete),
     Error(TransferErrorFrame),
+    /// M1.4 extension. Appended to preserve v1 discriminants and historical frames.
+    Resume(crate::file_resume_wire::FileResumeFrame),
 }
 
 impl TransferMessage {
@@ -221,6 +223,14 @@ impl TransferMessage {
             Self::Cancel(m) => Some(m.transfer_id),
             Self::Complete(m) => Some(m.transfer_id),
             Self::Error(m) => m.transfer_id,
+            Self::Resume(frame) => match &frame.message {
+                crate::file_resume_wire::FileResumeMessage::Retry { attempt, .. }
+                | crate::file_resume_wire::FileResumeMessage::Missing { attempt, .. }
+                | crate::file_resume_wire::FileResumeMessage::Start { attempt, .. } => {
+                    Some(*attempt)
+                }
+                _ => None,
+            },
         }
     }
 
@@ -234,6 +244,11 @@ impl TransferMessage {
                         limit: MAX_TRANSFER_ERROR_DETAIL_BYTES,
                     });
                 }
+                Ok(())
+            }
+            Self::Resume(frame) => {
+                frame.validate()?;
+                let _ = frame.encode()?;
                 Ok(())
             }
             _ => Ok(()),

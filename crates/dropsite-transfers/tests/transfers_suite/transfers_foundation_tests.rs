@@ -187,6 +187,33 @@ fn test_free_space_budget_and_os_query() {
 }
 
 #[test]
+fn restored_staging_counts_quota_without_double_counting_allocated_free_space() {
+    let budgets = ResourceBudgetManager::new(TransferBudgetConfig {
+        max_staging_bytes: 100,
+        min_free_space_bytes: 0,
+        min_free_inodes: 0,
+        ..Default::default()
+    });
+    let retained = budgets.try_restore_staging_reservation(80, 8).unwrap();
+    assert_eq!(budgets.snapshot().reserved_staging_bytes, 80);
+    assert_eq!(budgets.snapshot().retained_staging_bytes, 80);
+    let fresh = budgets
+        .try_reserve_staging_and_inodes(20, 1, 20, Some(1), false)
+        .unwrap();
+    assert!(
+        budgets
+            .try_reserve_staging_and_inodes(1, 1, 20, Some(1), false)
+            .is_err()
+    );
+    drop(fresh);
+    let active = retained.activate();
+    assert_eq!(budgets.snapshot().retained_staging_bytes, 0);
+    assert_eq!(budgets.snapshot().reserved_staging_bytes, 80);
+    drop(active);
+    assert_eq!(budgets.snapshot(), BudgetSnapshot::default());
+}
+
+#[test]
 fn test_pre_offer_source_pinning_detects_replacement_mutation_and_rejects_dir() {
     let dir = tempfile::tempdir().unwrap();
     let mgr = ResourceBudgetManager::new(TransferBudgetConfig::default());

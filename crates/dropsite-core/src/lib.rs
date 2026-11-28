@@ -23,6 +23,12 @@ pub mod folder_wire;
 pub mod pairing;
 mod pairing_session;
 mod rate_limit;
+mod resume_attempt;
+mod resume_initial_receive;
+mod resume_initial_send;
+mod resume_recovery;
+mod resume_retry_receive;
+mod resume_retry_send;
 mod session;
 pub mod state;
 mod transfer_inbound;
@@ -35,6 +41,7 @@ pub mod transfer_state;
 mod transfer_stream_recv;
 mod transfer_stream_recv_fin;
 mod transfer_stream_send;
+mod transfer_trust;
 pub mod wire;
 mod wire_io;
 
@@ -85,3 +92,6 @@ pub enum CoreError {
     #[error("remote peer {0} does not trust this device (re-pair required)")]
     NotTrusted(DeviceId),
 }
+
+#[cfg(all(test, target_os = "linux"))]
+mod resume_integration_test;

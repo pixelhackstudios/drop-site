@@ -67,6 +67,14 @@ pub(crate) async fn recover_after_finalize_failure_async(
                 "{err_desc}; staging record absent during post-failure recovery (commit boundary unknown)"
             ),
         },
+        Ok(Ok(
+            RecoveryOutcome::RetainedSingleFileResume | RecoveryOutcome::DiscardedIneligibleResume,
+        )) => FinalizeFailureRecovery::PreserveAsUncertain {
+            final_name: desired_name,
+            reason: format!(
+                "{err_desc}; a resume record exists but the publication boundary is unknown"
+            ),
+        },
         Ok(Ok(RecoveryOutcome::RecoveredCompleted { final_name })) => {
             FinalizeFailureRecovery::PreserveAsUncertain {
                 final_name,

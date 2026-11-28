@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use dropsite_protocol::{
     ErrorCode, MAX_CONTROL_FRAME_BYTES, ProtocolError, TransferCancelReason, TransferId,
-    TransferMessage, decode_bounded,
+    TransferMessage, decode_bounded, decode_canonical_bounded_with_limits,
 };
 use dropsite_transfers::{
     ConfinedReceiveRoot, RecoveryReport, ResourceBudgetManager, STAGING_DIR_NAME, TransferDataSink,
@@ -81,6 +81,14 @@ impl ControlFrameReader {
             }
         }
         let decoded: TransferMessage = decode_bounded(&self.body_buf, self.max_bytes)?;
+        if matches!(decoded, TransferMessage::Resume(_)) {
+            let _: TransferMessage = decode_canonical_bounded_with_limits(
+                &self.body_buf,
+                self.max_bytes,
+                8,
+                dropsite_protocol::file_resume_wire::MAX_FILE_RESUME_COLLECTION_ITEMS + 1,
+            )?;
+        }
         self.len_read = 0;
         self.body_read = 0;
         self.body_buf.clear();

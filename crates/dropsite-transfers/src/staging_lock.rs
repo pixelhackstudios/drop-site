@@ -205,6 +205,9 @@ pub(crate) fn cleanup_transfer_staging_locked_with_hooks(
     }
     for name in [
         STAGED_PAYLOAD_NAME,
+        crate::resume_checkpoint::RESUME_PROOF_NAME,
+        crate::resume_checkpoint::RESUME_RECORD_NAME,
+        crate::resume_checkpoint::RESUME_TEMP_NAME,
         crate::folder_confinement::STAGED_MANIFEST_NAME,
         crate::folder_confinement::STAGED_MANIFEST_TMP_NAME,
     ] {

@@ -8,7 +8,8 @@ use dropsite_protocol::{
     TransferMessage, TransferReject, TransferRejectReason,
 };
 use dropsite_transfers::{
-    PendingOfferPermit, SINGLE_FILE_STAGING_OVERHEAD_INODES, StreamAdmissionPermit, same_filesystem,
+    PendingOfferPermit, RESUME_STAGING_OVERHEAD_INODES, SINGLE_FILE_STAGING_OVERHEAD_INODES,
+    StreamAdmissionPermit, resume_staging_charge, same_filesystem,
 };
 use dropsite_transport::{IrohRecvStream, IrohSendStream};
 
@@ -26,6 +27,7 @@ use crate::wire::{read_cbor_frame_with_timeout, write_cbor_frame_with_timeout};
 pub(crate) async fn run_post_consent_receiver(
     shared: &Arc<RuntimeShared>,
     negotiated_version: u16,
+    resume_enabled: bool,
     wire_key: WireTransferKey,
     fsm: &mut ReceiverTransferFsm,
     view: &mut TransferView,
@@ -89,9 +91,33 @@ pub(crate) async fn run_post_consent_receiver(
             reason: "ResourceLimit".into(),
         };
     };
-    let Ok(_staging_permit) = shared.budgets.try_reserve_staging_and_inodes(
-        view.total_bytes,
-        SINGLE_FILE_STAGING_OVERHEAD_INODES,
+    let staging_bytes = if resume_enabled {
+        match resume_staging_charge(view.total_bytes) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                send_reject(
+                    send,
+                    tid,
+                    TransferRejectReason::InsufficientStorage,
+                    setup_timeout,
+                )
+                .await;
+                return TransferState::Rejected {
+                    reason: "InsufficientStorage".into(),
+                };
+            }
+        }
+    } else {
+        view.total_bytes
+    };
+    let staging_inodes = if resume_enabled {
+        RESUME_STAGING_OVERHEAD_INODES
+    } else {
+        SINGLE_FILE_STAGING_OVERHEAD_INODES
+    };
+    let Ok(staging_permit) = shared.budgets.try_reserve_staging_and_inodes(
+        staging_bytes,
+        staging_inodes,
         avail,
         avail_inodes,
         share_fs,
@@ -172,7 +198,8 @@ pub(crate) async fn run_post_consent_receiver(
     run_receiver_streaming(
         shared,
         negotiated_version,
-        receive_dir,
+        resume_enabled,
+        staging_permit,
         wire_key,
         fsm,
         view,

@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicU64;
 use dropsite_identity::{LocalIdentity, TrustStore};
 use dropsite_transfers::{
     BudgetSnapshot, ConfinedReceiveRoot, FreeSpaceProvider, OsFreeSpaceProvider, RecoveryOutcome,
-    RecoveryReport, ResourceBudgetManager, STAGING_DIR_NAME,
+    RecoveryReport, ResourceBudgetManager, RetainedResumeClaim, STAGING_DIR_NAME,
 };
 use dropsite_transport::{DiscoveryEvent, IrohEndpoint, LanTransportConfig};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
@@ -36,6 +36,7 @@ pub(crate) struct RuntimeShared {
     pub pending_decisions: Mutex<BTreeMap<String, oneshot::Sender<bool>>>,
     pub transfer_registry: Mutex<TransferRegistry>,
     pub receive_root: Mutex<Option<Arc<ConfinedReceiveRoot>>>,
+    pub retained_resumes: Mutex<BTreeMap<String, RetainedResumeClaim>>,
     pub next_transfer_local_id: AtomicU64,
     pub state_lock: Mutex<CoreSnapshot>,
 }
@@ -86,6 +87,19 @@ impl CoreHandle {
     }
     pub fn budget_snapshot(&self) -> BudgetSnapshot {
         self.shared.budgets.snapshot()
+    }
+    /// Retry a locally persisted sender commitment on a fresh authenticated session.
+    pub async fn retry_file(
+        &self,
+        ticket: &str,
+        id: dropsite_protocol::file_resume::FileResumeId,
+    ) -> Result<crate::TransferState, CoreError> {
+        let ticket = dropsite_transport::ConnectionTicket::decode_string(ticket)?;
+        crate::resume_retry_send::send_retry(self.shared.clone(), ticket, id).await
+    }
+
+    pub async fn retained_resume_count(&self) -> usize {
+        self.shared.retained_resumes.lock().await.len()
     }
     pub fn peak_manifest_memory_bytes(&self) -> usize {
         self.shared.budgets.peak_manifest_memory_bytes()
@@ -178,6 +192,7 @@ pub async fn start_core_with_config(
     let mut startup_recovery_outcomes = Vec::new();
     let mut startup_recovery_errors = Vec::new();
     let mut initial_receive_root = None;
+    let mut retained_resumes = BTreeMap::new();
     match crate::transfer_io::run_startup_recovery(
         config.receive_dir.clone(),
         budgets.clone(),
@@ -187,7 +202,25 @@ pub async fn start_core_with_config(
     {
         Ok((report, opened_root)) => {
             initial_receive_root = opened_root;
-            for (staging_key, outcome) in report.outcomes {
+            for (staging_key, mut outcome) in report.outcomes {
+                if outcome == RecoveryOutcome::RetainedSingleFileResume {
+                    let root = initial_receive_root
+                        .as_ref()
+                        .expect("retained stage requires opened receive root")
+                        .clone();
+                    let claimed = crate::resume_recovery::claim_on_startup(
+                        root,
+                        staging_key.clone(),
+                        budgets.clone(),
+                        trust.clone(),
+                        identity.device_id(),
+                        &mut retained_resumes,
+                    )
+                    .await?;
+                    if !claimed {
+                        outcome = RecoveryOutcome::DiscardedIneligibleResume;
+                    }
+                }
                 match &outcome {
                     RecoveryOutcome::RecoveredIdentityUncertain { final_name, reason } => {
                         tracing::warn!(staging_key = %staging_key, item = %final_name, reason = %reason, "startup recovery identity uncertain");
@@ -253,6 +286,7 @@ pub async fn start_core_with_config(
         pending_decisions: Mutex::new(BTreeMap::new()),
         transfer_registry: Mutex::new(TransferRegistry::default()),
         receive_root: Mutex::new(initial_receive_root),
+        retained_resumes: Mutex::new(retained_resumes),
         next_transfer_local_id: AtomicU64::new(1),
         state_lock: Mutex::new(initial),
     });
@@ -313,6 +347,11 @@ pub async fn start_core_with_config(
 
     let (cmd_tx, mut cmd_rx) =
         mpsc::channel::<(u64, CoreCommand, oneshot::Sender<CommandResult>)>(64);
+    let (stop_trust_observer, trust_observer_shutdown) = oneshot::channel();
+    tokio::spawn(crate::transfer_trust::observe(
+        shared.clone(),
+        trust_observer_shutdown,
+    ));
     let cmd_shared = shared.clone();
     tokio::spawn(async move {
         while let Some((id, cmd, reply)) = cmd_rx.recv().await {
@@ -334,6 +373,7 @@ pub async fn start_core_with_config(
                 break;
             }
         }
+        let _ = stop_trust_observer.send(());
     });
 
     Ok(CoreHandle { shared, cmd_tx })

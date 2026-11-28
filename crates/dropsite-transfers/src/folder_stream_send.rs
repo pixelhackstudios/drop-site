@@ -262,6 +262,7 @@ pub async fn stream_send_folder_verified<S: TransferDataSink>(
                 io_tracker.clone(),
                 hooks,
                 Some((progress.payload_bytes_sent.clone(), logical_sent)),
+                bao_tree::ChunkRanges::all(),
             )
             .await?;
 
