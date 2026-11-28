@@ -7,8 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::confinement::{ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES};
 use crate::durability::{
-    FINALIZE_RECORD_NAME, FINALIZE_TMP_NAME, FinalizationPhase, FinalizeFaultHooks,
-    FinalizeOutcome, persist_record_durable,
+    FINALIZE_RECORD_NAME, FINALIZE_TMP_NAME, FinalizationPhase, FinalizeFaultHooks, FinalizeOutcome,
 };
 use crate::folder_confinement::{
     STAGED_FOLDER_TREE_NAME, StagedFolderTransfer, open_staged_subdir,
@@ -163,11 +162,16 @@ where
             manifest_bytes: manifest.manifest_bytes(),
             manifest_hash: manifest.manifest_hash(),
             tree_root,
-            pre_rename_durability: durability,
+            pre_rename_durability: DurabilityLevel::FileFlushedDirectorySyncUnavailable,
             final_durability: None,
             phase: FinalizationPhase::Finalizing,
         };
-        let rec_dur = persist_record_budgeted(&transfer_dir, &record, budgets)?;
+        let rec_dur = persist_folder_record(
+            &transfer_dir,
+            &mut record,
+            budgets,
+            FinalizeFaultHooks::default(),
+        )?;
         durability = combine_durability(durability, rec_dur);
         if hooks.simulate_crash_before_rename {
             return Err(TransferError::Io(
@@ -192,7 +196,12 @@ where
         // `payload-tree/` so a crash mid-cleanup never misroutes recovery post-commit (`P1-04`).
         if cancel_flag.load(Ordering::SeqCst) {
             record.phase = FinalizationPhase::AbortingPreCommit;
-            let _ = persist_record_budgeted(&transfer_dir, &record, budgets)?;
+            persist_folder_record(
+                &transfer_dir,
+                &mut record,
+                budgets,
+                FinalizeFaultHooks::default(),
+            )?;
             root.cleanup_owned_folder_staging_with_hooks(
                 &staging_key,
                 transfer_dir,
@@ -269,21 +278,16 @@ where
                 record.phase = FinalizationPhase::Completed {
                     final_name: cand.clone(),
                 };
-                final_dur = match persist_completed_folder_record(
-                    &transfer_dir,
-                    &mut record,
-                    final_dur,
-                    budgets,
-                    hooks.simulate_journal_sync_durability,
-                ) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
-                            final_name: cand,
-                            reason: e.to_string(),
-                        });
-                    }
-                };
+                let journal_dur =
+                    match persist_folder_record(&transfer_dir, &mut record, budgets, hooks) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
+                                final_name: cand,
+                                reason: e.to_string(),
+                            });
+                        }
+                    };
                 let cleanup_error = root
                     .cleanup_owned_folder_staging(&staging_key, transfer_dir, lock_file)
                     .err()
@@ -292,7 +296,7 @@ where
                 drop(_lock_permit);
                 return Ok(FinalizeOutcome::DurablyCompleted {
                     final_name: cand,
-                    durability: final_dur,
+                    durability: combine_durability(final_dur, journal_dur),
                     cleanup_error,
                 });
             }
@@ -300,68 +304,56 @@ where
     }
 }
 
-fn persist_record_budgeted<T: Serialize>(
-    dir: &Dir,
-    record: &T,
-    budgets: &ResourceBudgetManager,
-) -> Result<DurabilityLevel, TransferError> {
-    let _tmp_or_sync_permit = budgets.try_acquire_open_file()?;
-    persist_record_durable(dir, record)
-}
-
-/// Persist a terminal completed `FolderFinalizationRecord` so `record.final_durability` on disk
-/// can NEVER overstate the durability actually achieved during its own journal file/dir sync.
-pub(crate) fn persist_completed_folder_record(
+/// Publish claims that hold as soon as the flushed journal replaces the previous record.
+/// The caller can incorporate the returned sync level into a live completion after directory sync.
+pub(crate) fn persist_folder_record(
     dir: &Dir,
     record: &mut FolderFinalizationRecord,
-    mut claimed: DurabilityLevel,
     budgets: &ResourceBudgetManager,
-    journal_sync_override: Option<DurabilityLevel>,
+    hooks: FinalizeFaultHooks,
 ) -> Result<DurabilityLevel, TransferError> {
-    loop {
-        record.final_durability = Some(claimed);
-        let mut encoded = Vec::new();
-        ciborium::into_writer(&*record, &mut encoded)
-            .map_err(|e| TransferError::Io(format!("encode finalization record failed: {e}")))?;
-
-        let d_file = {
-            let _permit = budgets.try_acquire_open_file()?;
-            let _ = dir.remove_file(FINALIZE_TMP_NAME);
-            let (mut tmp, _) = open_child_file_create_new_nofollow(dir, FINALIZE_TMP_NAME, None)
-                .map_err(|e| TransferError::Io(format!("create finalize.tmp failed: {e}")))?;
-            tmp.write_all(&encoded)
-                .map_err(|e| TransferError::Io(format!("write finalize.tmp failed: {e}")))?;
-            let raw_file_dur = sync_file_durable_level(&tmp)?;
-            match journal_sync_override {
-                Some(ov) => combine_durability(raw_file_dur, ov),
-                None => raw_file_dur,
-            }
-        };
-
-        // Downgrade BEFORE atomic rename if journal file sync was weaker than `claimed`, so
-        // `finalize.cbor` never even transiently records a stronger durability level.
-        let achieved_file = combine_durability(claimed, d_file);
-        if achieved_file != claimed {
-            claimed = achieved_file;
-            continue;
-        }
-
-        dir.rename(FINALIZE_TMP_NAME, dir, FINALIZE_RECORD_NAME)
-            .map_err(|e| TransferError::Io(format!("atomic replace finalize.cbor failed: {e}")))?;
-        let d_dir = {
-            let _permit = budgets.try_acquire_open_file()?;
-            let raw_dir_dur = sync_dir_handle(dir)?;
-            match journal_sync_override {
-                Some(ov) => combine_durability(raw_dir_dur, ov),
-                None => raw_dir_dur,
-            }
-        };
-        let achieved = combine_durability(claimed, d_dir);
-        if achieved == claimed {
-            return Ok(achieved);
-        }
-        claimed = achieved;
+    let conservative_pre_dir_sync = DurabilityLevel::FileFlushedDirectorySyncUnavailable;
+    record.pre_rename_durability = conservative_pre_dir_sync;
+    if matches!(
+        record.phase,
+        FinalizationPhase::Completed { .. } | FinalizationPhase::CompletedIdentityUncertain { .. }
+    ) {
+        record.final_durability = Some(conservative_pre_dir_sync);
     }
+    let mut encoded = Vec::new();
+    ciborium::into_writer(&*record, &mut encoded)
+        .map_err(|e| TransferError::Io(format!("encode finalization record failed: {e}")))?;
+
+    let _permit = budgets.try_acquire_open_file()?;
+    let d_file = {
+        let _ = dir.remove_file(FINALIZE_TMP_NAME);
+        let (mut tmp, _) = open_child_file_create_new_nofollow(dir, FINALIZE_TMP_NAME, None)
+            .map_err(|e| TransferError::Io(format!("create finalize.tmp failed: {e}")))?;
+        tmp.write_all(&encoded)
+            .map_err(|e| TransferError::Io(format!("write finalize.tmp failed: {e}")))?;
+        let raw_file_dur = sync_file_durable_level(&tmp)?;
+        match hooks.simulate_journal_file_sync_durability {
+            Some(ov) => combine_durability(raw_file_dur, ov),
+            None => raw_file_dur,
+        }
+    };
+
+    dir.rename(FINALIZE_TMP_NAME, dir, FINALIZE_RECORD_NAME)
+        .map_err(|e| TransferError::Io(format!("atomic replace finalize.cbor failed: {e}")))?;
+    if hooks.simulate_crash_after_completed_journal_replace {
+        return Err(TransferError::Io(
+            "simulated crash immediately after journal replacement before directory sync".into(),
+        ));
+    }
+
+    let d_dir = {
+        let raw_dir_dur = sync_dir_handle(dir)?;
+        match hooks.simulate_journal_dir_sync_durability {
+            Some(ov) => combine_durability(raw_dir_dur, ov),
+            None => raw_dir_dur,
+        }
+    };
+    Ok(combine_durability(d_file, d_dir))
 }
 
 pub(crate) fn sync_folder_post_rename(
@@ -413,30 +405,28 @@ mod tests {
                 final_name: "demo".into(),
             },
         };
-        let achieved = persist_completed_folder_record(
-            &dir,
-            &mut record,
-            DurabilityLevel::FullDirectoryAndFileSync,
-            &budgets,
-            Some(DurabilityLevel::FileFlushedDirectorySyncUnavailable),
-        )
-        .unwrap();
-        assert_eq!(
-            achieved,
-            DurabilityLevel::FileFlushedDirectorySyncUnavailable
-        );
-        assert_eq!(
-            record.final_durability,
-            Some(DurabilityLevel::FileFlushedDirectorySyncUnavailable)
-        );
-        let StoredFinalizationRecord::Folder(loaded) = load_stored_record_bounded(&dir).unwrap()
-        else {
-            panic!("expected folder finalization record");
-        };
-        assert_eq!(
-            loaded.final_durability,
-            Some(DurabilityLevel::FileFlushedDirectorySyncUnavailable)
-        );
-        assert_eq!(budgets.snapshot().active_open_files, 0);
+        let weak = DurabilityLevel::FileFlushedDirectorySyncUnavailable;
+        for hooks in [
+            FinalizeFaultHooks {
+                simulate_journal_file_sync_durability: Some(weak),
+                ..Default::default()
+            },
+            FinalizeFaultHooks {
+                simulate_journal_dir_sync_durability: Some(weak),
+                ..Default::default()
+            },
+        ] {
+            record.final_durability = Some(DurabilityLevel::FullDirectoryAndFileSync);
+            let achieved = persist_folder_record(&dir, &mut record, &budgets, hooks).unwrap();
+            assert_eq!(achieved, weak, "{hooks:?}");
+            assert_eq!(record.final_durability, Some(weak));
+            let StoredFinalizationRecord::Folder(loaded) =
+                load_stored_record_bounded(&dir).unwrap()
+            else {
+                panic!("expected folder finalization record");
+            };
+            assert_eq!(loaded.final_durability, Some(weak));
+            assert_eq!(budgets.snapshot().active_open_files, 0);
+        }
     }
 }

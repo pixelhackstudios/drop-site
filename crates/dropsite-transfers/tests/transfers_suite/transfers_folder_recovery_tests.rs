@@ -105,7 +105,7 @@ fn test_folder_crash_recovery_pre_rename_post_rename_and_live_lock() {
     let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
     let cancel = AtomicBool::new(false);
 
-    // 1. Pre-rename abandoned folder staging -> CleanedAbandonedStaging.
+    // 1. Staging without a journal has no evidence of which side of commit it came from.
     let key_pre = "11111111111111111111111111111111";
     let (staged_pre, _man_pre, _, _) = stage_verified_folder(
         &root,
@@ -117,7 +117,7 @@ fn test_folder_crash_recovery_pre_rename_post_rename_and_live_lock() {
     drop(staged_pre); // Drop without cleanup to simulate pre-rename crash.
     assert_eq!(
         recover_post_finalization_crash(&root, key_pre).unwrap(),
-        RecoveryOutcome::CleanedAbandonedStaging
+        RecoveryOutcome::CleanedUnjournaledStaging
     );
     assert!(!recv_dir.join(STAGING_DIR_NAME).join(key_pre).exists());
 
@@ -177,6 +177,114 @@ fn test_folder_crash_recovery_pre_rename_post_rename_and_live_lock() {
         RecoveryOutcome::SkippedLiveTransfer
     );
     live.cleanup(&root).unwrap();
+}
+
+#[test]
+fn folder_pre_rename_journal_records_conservative_durability() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = ConfinedReceiveRoot::open(tmp.path()).unwrap();
+    let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
+    let key = "99999999999999999999999999999999";
+    let (staged, manifest, tree_root, file_roots) =
+        stage_verified_folder(&root, &budgets, key, "Staged", &[("sub/a.txt", b"data")]);
+    let err = finalize_folder_durable_with_hooks(
+        &root,
+        staged,
+        &manifest,
+        tree_root,
+        &file_roots,
+        DurabilityLevel::FullDirectoryAndFileSync,
+        &budgets,
+        &AtomicBool::new(false),
+        FinalizeFaultHooks {
+            simulate_crash_before_rename: true,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("before atomic rename"));
+    let journal = tmp
+        .path()
+        .join(STAGING_DIR_NAME)
+        .join(key)
+        .join("finalize.cbor");
+    let record: FolderFinalizationRecord =
+        ciborium::from_reader(fs::File::open(journal).unwrap()).unwrap();
+    assert_eq!(
+        record.pre_rename_durability,
+        DurabilityLevel::FileFlushedDirectorySyncUnavailable
+    );
+    assert_eq!(record.final_durability, None);
+    assert_eq!(
+        recover_post_finalization_crash(&root, key).unwrap(),
+        RecoveryOutcome::CleanedAbandonedStaging
+    );
+    assert!(!tmp.path().join("Staged").exists());
+}
+
+#[test]
+fn folder_terminal_journal_crash_and_later_journal_deletion_preserve_publication() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = ConfinedReceiveRoot::open(tmp.path()).unwrap();
+    let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
+    let key = "edededededededededededededededed";
+    let (staged, manifest, tree_root, file_roots) =
+        stage_verified_folder(&root, &budgets, key, "Published", &[("sub/a.txt", b"data")]);
+    let weak = DurabilityLevel::FileFlushedDirectorySyncUnavailable;
+    let outcome = finalize_folder_durable_with_hooks(
+        &root,
+        staged,
+        &manifest,
+        tree_root,
+        &file_roots,
+        DurabilityLevel::FullDirectoryAndFileSync,
+        &budgets,
+        &AtomicBool::new(false),
+        FinalizeFaultHooks {
+            simulate_journal_dir_sync_durability: Some(weak),
+            simulate_crash_after_completed_journal_replace: true,
+            ..Default::default()
+        },
+        |_| {},
+    )
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        FinalizeOutcome::FinalizedDurabilityUncertain { ref final_name, ref reason }
+            if final_name == "Published" && reason.contains("after journal replacement")
+    ));
+    let staging = tmp.path().join(STAGING_DIR_NAME).join(key);
+    let journal = staging.join("finalize.cbor");
+    let record: FolderFinalizationRecord =
+        ciborium::from_reader(fs::File::open(&journal).unwrap()).unwrap();
+    assert_eq!(record.final_durability, Some(weak));
+    assert_eq!(record.pre_rename_durability, weak);
+
+    let err = recover_post_finalization_crash_with_hooks(
+        &root,
+        key,
+        RecoveryFaultHooks {
+            cleanup_hooks: dropsite_transfers::CleanupFaultHooks {
+                crash_after_journal_delete: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("after finalize.cbor delete"));
+    assert!(staging.is_dir());
+    assert!(!journal.exists());
+    assert_eq!(
+        recover_post_finalization_crash(&root, key).unwrap(),
+        RecoveryOutcome::CleanedUnjournaledStaging
+    );
+    assert!(!staging.exists());
+    assert_eq!(
+        fs::read(tmp.path().join("Published/sub/a.txt")).unwrap(),
+        b"data"
+    );
 }
 
 #[test]

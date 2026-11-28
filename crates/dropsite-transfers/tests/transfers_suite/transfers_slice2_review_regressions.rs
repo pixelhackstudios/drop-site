@@ -319,9 +319,14 @@ fn test_p1_04_pre_commit_abandonment_crash_at_every_cleanup_boundary() {
             res.is_err(),
             "expected simulated cleanup crash for boundary {idx}"
         );
+        let expected = if cleanup_hooks.crash_after_journal_delete {
+            RecoveryOutcome::CleanedUnjournaledStaging
+        } else {
+            RecoveryOutcome::CleanedAbandonedStaging
+        };
         assert_eq!(
             recover_post_finalization_crash(&root, key).unwrap(),
-            RecoveryOutcome::CleanedAbandonedStaging
+            expected
         );
         assert!(!recv_dir.join(STAGING_DIR_NAME).join(key).exists());
         assert!(!recv_dir.join(&folder_name).exists());

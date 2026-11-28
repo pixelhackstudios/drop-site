@@ -1,5 +1,115 @@
 # DropSite — M1.2 Closure Record & M1.3 Session Handoff
 
+## M1.3 acceptance evidence
+
+**Status** — Awaiting independent acceptance of the recovery corrections in
+`6d818e36b7efad3243a10f89f28f81471b3b5669`.
+
+The finalization journal now records the file-flushed level before replacement.
+Live completion incorporates the directory sync result after that sync returns.
+Recovery distinguishes journal-less staging cleanup from journal-backed abandonment
+and preserves commit uncertainty if cleanup was interrupted after journal deletion.
+
+### Local verification
+
+The November 28, 2026 verification ran on Ubuntu 26.04.1 x86-64, ext4, and
+Rust 1.98.0. The workspace checks `make check`, `make test`, and `make lint`
+each exited 0. The full workspace passed **147 tests** with zero failures or
+ignored tests.
+
+| Crate | Passed |
+| --- | ---: |
+| `dropsite-cli` | 5 |
+| `dropsite-core` | 63 |
+| `dropsite-identity` | 4 |
+| `dropsite-protocol` | 15 |
+| `dropsite-transfers` | 56 |
+| `dropsite-transport` | 4 |
+
+The regressions reproduced the Core misclassification and both journal
+overstatements against `55369504128213e3d6740ee8b5a565dbfecb258f`, with a
+fault hook added to stop after terminal journal replacement for the baseline.
+The corrected code passed the interrupted-cleanup and independent file-sync
+and directory-sync downgrade checks.
+
+`python3 scripts/verify_m1_2_compat.py` exited 0 against the historical M1.2
+binary built from `23cab5077c2925e40f0b2b711e9009084dad8b01`. Pairing, ping,
+and a 143,360-byte single-file transfer with matching SHA-256 passed in both
+directions.
+
+Local command results are in `.harness/evidence.jsonl`. The full workspace test
+log is in `target/m1_3_final_workspace_test.log`. The baseline regression patch
+is in `target/m1_3_baseline_regressions.patch`.
+
+### Native CI
+
+All four required jobs passed on `6d818e36b7efad3243a10f89f28f81471b3b5669`,
+including governance and Clippy with warnings denied on each native runner.
+[DropSite CI run 46129908666](https://github.com/pixelhackstudios/drop-site/actions/runs/46129908666).
+
+| Runner | Workspace tests passed | Failed | Ignored |
+| --- | ---: | ---: | ---: |
+| Ubuntu | 147 | 0 | 0 |
+| Windows | 145 | 0 | 0 |
+| macOS headless, excluding the multicast test | 146 | 0 | 0 |
+
+The separate macOS mDNS diagnostic failed with `No route to host (os error 65)`
+while sending multicast. The diagnostic is non-blocking under the existing
+workflow. Ubuntu and Windows passed the mDNS test in their workspace runs.
+
+### Release benchmarks
+
+`python3 scripts/bench_m1_3.py` exited 0 using the release CLI at `6d818e3`.
+These are same-host loopback measurements. Elapsed time runs from sender
+startup through receiver completion and sender exit. Peak RSS is sampled
+per process. Every completed case verified the folder tree SHA-256 and left
+zero staging entries. The prior `slice3-fixes-bench` ledger result is retained.
+
+| Workload | Elapsed (s) | MiB/s | Files/s | Sender peak RSS (MiB) | Receiver peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Empty folder, 4 directories | 0.038 | — | — | 25.84 | 25.93 |
+| Media, 512 MiB | 1.571 | 325.9 | 1.3 | 28.93 | 25.89 |
+| 10,000 files of 1 KiB | 6.112 | 1.6 | 1636.1 | 25.92 | 26.49 |
+| Mixed project, 131.91 MiB | 1.015 | 130.0 | 987.3 | 26.64 | 25.95 |
+| Deep tree, 48 directory levels | 0.059 | 0.1 | 152.4 | 25.92 | 25.87 |
+| 100,000 entries, 99,000 files | 61.458 | 0.1 | 1610.8 | 60.90 | 39.86 |
+| 4 files, 64 MiB | 0.379 | 168.7 | 10.5 | 26.13 | 25.70 |
+| 4 files, 512 MiB | 1.537 | 333.1 | 2.6 | 28.05 | 25.86 |
+| 4 files, 2 GiB | 5.851 | 350.0 | 0.7 | 29.30 | 27.21 |
+
+- Midstream cancellation at 13,893,632 bytes reached sender exit in 3.2 ms
+  and the receiver's cancellation event in 2.2 ms. No final folder or staging
+  entries remained.
+- Two concurrent mixed folders reached 172.0 MiB/s aggregate with 29.50 MiB
+  receiver peak RSS. A concurrent 256 MiB file and mixed folder reached
+  317.5 MiB/s with 28.84 MiB receiver peak RSS. Both cases left zero staging
+  entries.
+
+Full measurements are in `target/m1_3_final_benchmark.log`.
+
+### Remaining verification boundaries
+
+- Two-machine LAN discovery and throughput, physical interface selection,
+  VPN/overlay exclusion, and QUIC migration remain unverified.
+- Fault injection verifies the recovery branches. Sudden power-loss tests on
+  physical ext4, btrfs, APFS, and NTFS volumes remain unverified.
+- Interactive macOS mDNS remains unverified. The headless CI multicast probe
+  runs separately as a diagnostic.
+- Native OS keyring integration and independent cryptographic and security
+  review remain pre-release requirements.
+
+### M1.4 prerequisites
+
+Independent acceptance of M1.3 and explicit M1.4 scope approval are required
+before implementation. Agree on batched durable chunk checkpoints and partial
+`ChunkRanges` negotiation. Resume must revalidate uncheckpointed or suspect
+ranges, detect source changes against the accepted manifest, and operate within
+the shared resource budgets. See [PROTOCOL.md](../PROTOCOL.md) and
+[INVARIANTS.md](../INVARIANTS.md).
+
+The numbered sections below preserve the original M1.2 closure and M1.3
+planning record.
+
 ## 1. M1.2 Closure Record & Current Repository State
 
 - **Workspace:** `/home/scott/Development/drop-site`

@@ -284,7 +284,7 @@ fn test_p1_11_and_p1_17_recovery_liveness_lock_cleanup_errors_and_isolation() {
         .write_all(b"live-in-progress-bytes")
         .unwrap();
 
-    // B. Abandoned pre-commit staging (dropped -> lock released, no finalize.cbor) -> CleanedAbandonedStaging!
+    // B. Unjournaled staging (dropped -> lock released, no finalize.cbor).
     let k_abandoned = "a1111111111111111111111111111111";
     let mut st_a = root
         .create_staged_transfer(
@@ -389,7 +389,7 @@ fn test_p1_11_and_p1_17_recovery_liveness_lock_cleanup_errors_and_isolation() {
         report
             .outcomes
             .iter()
-            .any(|(k, o)| k == k_abandoned && *o == RecoveryOutcome::CleanedAbandonedStaging)
+            .any(|(k, o)| k == k_abandoned && *o == RecoveryOutcome::CleanedUnjournaledStaging)
     );
     assert!(report.outcomes.iter().any(|(k, o)| k == k_valid && matches!(
         o,

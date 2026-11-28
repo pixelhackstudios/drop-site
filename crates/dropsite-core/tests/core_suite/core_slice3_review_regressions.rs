@@ -158,7 +158,7 @@ async fn test_p1_02_runtime_recovery_uses_core_budgets_and_shared_receive_root()
             .snapshot()
             .startup_recovery_outcomes
             .iter()
-            .any(|it| matches!(it.outcome, RecoveryOutcome::CleanedAbandonedStaging))
+            .any(|it| matches!(it.outcome, RecoveryOutcome::CleanedUnjournaledStaging))
     );
 
     let (mut ev_a, mut ev_b) = (core_a.subscribe(), core_b.subscribe());
