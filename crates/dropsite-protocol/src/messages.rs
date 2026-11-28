@@ -1,6 +1,14 @@
 use dropsite_identity::DeviceCertificate;
 use serde::{Deserialize, Serialize};
 
+use crate::{PROTOCOL_VERSION_V1, PROTOCOL_VERSION_V2, ProtocolError};
+
+/// Bounded v2+ string capability identifier for folder transfers (advertised only via `ExtCapabilitiesV2`).
+pub const EXT_CAP_FOLDER_TRANSFER_V1: &str = "dropsite.folder-transfer.v1";
+pub const MAX_EXT_CAPABILITIES: usize = 64;
+pub const MAX_EXT_CAP_LEN: usize = 64;
+pub const MAX_SUPPORTED_VERSIONS: usize = 16;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HandshakeRole {
     Initiator = 1,
@@ -20,11 +28,81 @@ impl HandshakeRole {
     }
 }
 
+/// Frozen M1.1/M1.2 `IdentityHello` capability enum.
+/// NEVER add new variants here: M1.2 executables reject unknown enum variants during handshake
+/// deserialization. Advertise v2+ capabilities exclusively via `ExtCapabilitiesV2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Capability {
     PairingV1,
     StatusPingV1,
     SingleFileTransferV1,
+}
+
+/// Forward-extensible authenticated capability list exchanged post-PoP on `PROTOCOL_VERSION_V2+`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtCapabilitiesV2 {
+    pub caps: Vec<String>,
+}
+
+impl ExtCapabilitiesV2 {
+    pub fn validate_bounds(&self) -> Result<(), ProtocolError> {
+        if self.caps.len() > MAX_EXT_CAPABILITIES {
+            return Err(ProtocolError::Violation(format!(
+                "ExtCapabilitiesV2 exceeds max entries ({} > {MAX_EXT_CAPABILITIES})",
+                self.caps.len()
+            )));
+        }
+        let mut prev: Option<&str> = None;
+        for cap in &self.caps {
+            if cap.is_empty() || cap.len() > MAX_EXT_CAP_LEN {
+                return Err(ProtocolError::Violation(format!(
+                    "ExtCapabilitiesV2 entry length out of bounds ({})",
+                    cap.len()
+                )));
+            }
+            if !cap
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_' | b'/'))
+            {
+                return Err(ProtocolError::Violation(
+                    "ExtCapabilitiesV2 contains disallowed character".into(),
+                ));
+            }
+            if let Some(p) = prev
+                && p >= cap.as_str()
+            {
+                return Err(ProtocolError::Violation(
+                    "ExtCapabilitiesV2 must be strictly sorted and unique".into(),
+                ));
+            }
+            prev = Some(cap.as_str());
+        }
+        Ok(())
+    }
+
+    pub fn contains(&self, cap: &str) -> bool {
+        self.caps.iter().any(|c| c == cap)
+    }
+}
+
+/// Select the highest mutually supported protocol version from `{V1, V2}`.
+pub fn negotiate_protocol_version(
+    local_supported: &[u16],
+    remote_supported: &[u16],
+) -> Result<u16, ProtocolError> {
+    if remote_supported.is_empty() || remote_supported.len() > MAX_SUPPORTED_VERSIONS {
+        return Err(ProtocolError::Violation(
+            "remote supported_versions length out of bounds".into(),
+        ));
+    }
+    for v in [PROTOCOL_VERSION_V2, PROTOCOL_VERSION_V1] {
+        if local_supported.contains(&v) && remote_supported.contains(&v) {
+            return Ok(v);
+        }
+    }
+    Err(ProtocolError::Violation(
+        "incompatible protocol version".into(),
+    ))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -28,6 +28,8 @@ cap-std = "4"
 ciborium = "0.2"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 hex = "0.4"
+icu_casemap = "=2.4.0"
+icu_normalizer = "=2.4.0"
 iroh = "1.5"
 iroh-io = "0.6"
 iroh-mdns-address-lookup = "0.6"
@@ -43,7 +45,6 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util", "fs", "net"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
-unicode-normalization = "0.1"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 zeroize = { version = "1.9", features = ["derive"] }
 

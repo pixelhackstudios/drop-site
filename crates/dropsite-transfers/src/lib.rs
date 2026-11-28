@@ -9,9 +9,12 @@
 mod bao_slab;
 pub mod bao_stream;
 pub mod budget;
+mod budget_config;
 mod budget_permits;
 pub mod confinement;
 pub mod durability;
+pub mod folder_manifest;
+mod folder_manifest_decode;
 pub mod fs;
 pub mod metadata;
 pub mod path_guard;
@@ -31,9 +34,14 @@ pub use bao_stream::{
     stream_send_verified_with_hooks,
 };
 pub use budget::{
-    ActiveTransferPermit, BudgetSnapshot, BufferPoolPermit, ConnectionPermit, HashWorkerPermit,
-    OpenFilePermit, OutboardSpacePermit, PendingOfferPermit, ResourceBudgetManager,
+    ActiveTransferPermit, BudgetSnapshot, BufferPoolPermit, ConnectionPermit,
+    DEFAULT_MAX_FOLDER_DEPTH, DEFAULT_MAX_FOLDER_ENTRIES, DEFAULT_MAX_MANIFEST_BYTES,
+    DEFAULT_MAX_MANIFEST_MEMORY_BYTES, DEFAULT_MIN_FREE_INODES, FOLDER_STAGING_OVERHEAD_INODES,
+    HashWorkerPermit, InodeReservationPermit, METADATA_OVERHEAD_BYTES_PER_ENTRY,
+    ManifestMemoryPermit, OUTBOARD_TEMP_INODES, OpenFilePermit, OutboardSpacePermit,
+    PendingOfferPermit, ResourceBudgetManager, SINGLE_FILE_STAGING_OVERHEAD_INODES,
     StagingSpacePermit, StreamAdmissionPermit, TransferBudgetConfig,
+    folder_estimated_staging_bytes, folder_required_inodes,
 };
 pub use confinement::{
     ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES, STAGED_PAYLOAD_NAME, STAGING_COORD_LOCK_NAME,
@@ -45,12 +53,20 @@ pub use durability::{
     MAX_FINALIZE_RECORD_BYTES, finalize_transfer_durable, finalize_transfer_durable_with_hooks,
     stream_blake3_file,
 };
+pub use folder_manifest::{
+    CanonicalFolderManifest, ManifestFileEntry, StreamingManifestDecoder,
+    UNICODE_CASEFOLD_POLICY_VERSION, ValidatedFolderOffer, canonical_caseless_key,
+    encode_canonical_manifest, normalized_collision_path,
+};
 pub use fs::{
     FileIdentity, FreeSpaceProvider, MockFreeSpaceProvider, OsFreeSpaceProvider, TransferDataSink,
-    TransferDataSource, check_space_budget, same_filesystem,
+    TransferDataSource, check_inode_budget, check_space_budget, same_filesystem,
 };
 pub use metadata::{BAO_BLOCK_SIZE, ValidatedSingleFileOffer, expected_outboard_bytes};
-pub use path_guard::{ValidatedFileName, sanitize_terminal_text};
+pub use path_guard::{
+    MAX_FILENAME_BYTES, MAX_REL_PATH_BYTES, ValidatedFileName, ValidatedRelPath,
+    candidate_dir_name, sanitize_terminal_text,
+};
 pub use platform::{DurabilityLevel, RenameOutcome, StagedFileEvidence, file_evidence_from_handle};
 pub use recovery::{
     IdentityMatchQuality, RecoveryOutcome, RecoveryReport, recover_all_finalizing,

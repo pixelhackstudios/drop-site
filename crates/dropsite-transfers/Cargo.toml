@@ -13,6 +13,8 @@ cap-std.workspace = true
 ciborium.workspace = true
 dropsite-identity = { path = "../dropsite-identity" }
 dropsite-protocol = { path = "../dropsite-protocol" }
+icu_casemap.workspace = true
+icu_normalizer.workspace = true
 iroh-io.workspace = true
 serde.workspace = true
 serde_bytes.workspace = true

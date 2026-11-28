@@ -1,86 +1,27 @@
 use std::collections::{BTreeMap, VecDeque};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
-use std::time::Duration;
 
 use dropsite_identity::{LocalIdentity, TrustStore};
 use dropsite_transfers::{
-    BudgetSnapshot, FinalizeFaultHooks, FreeSpaceProvider, OsFreeSpaceProvider, RecoveryOutcome,
-    RecoveryReport, ResourceBudgetManager, StreamIoFaultHooks, TransferBudgetConfig,
+    BudgetSnapshot, FreeSpaceProvider, OsFreeSpaceProvider, RecoveryOutcome, RecoveryReport,
+    ResourceBudgetManager,
 };
 use dropsite_transport::{DiscoveryEvent, IrohEndpoint, LanTransportConfig};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 
 use crate::CoreError;
 use crate::commands::handle_command;
-use crate::pairing::{PAIRING_TIMEOUT, PairingRateLimiter};
+use crate::pairing::PairingRateLimiter;
 use crate::session::handle_incoming_connection;
 use crate::state::{CommandResult, CoreCommand, CoreEvent, CoreSnapshot, StartupRecoveryItem};
 use crate::transfer_registry::TransferRegistry;
 
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-pub const DEFAULT_STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
-pub const DEFAULT_TRANSFER_OFFER_TIMEOUT: Duration = Duration::from_secs(10);
-pub const DEFAULT_TRANSFER_CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
-pub const DEFAULT_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
-pub const DEFAULT_FINALIZE_ACK_TIMEOUT: Duration = Duration::from_secs(60);
-
-#[derive(Clone)]
-pub struct CoreConfig {
-    pub transport: LanTransportConfig,
-    pub pairing_timeout: Duration,
-    pub connect_timeout: Duration,
-    pub handshake_timeout: Duration,
-    pub stream_setup_timeout: Duration,
-    pub transfer_offer_timeout: Duration,
-    pub transfer_consent_timeout: Duration,
-    pub transfer_idle_timeout: Duration,
-    pub finalize_ack_timeout: Duration,
-    pub receive_dir: Option<PathBuf>,
-    pub transfer_budgets: TransferBudgetConfig,
-    pub free_space: Option<Arc<dyn FreeSpaceProvider>>,
-    pub advertise_single_file_transfer: bool,
-    #[doc(hidden)]
-    pub finalize_fault_hooks: FinalizeFaultHooks,
-    #[doc(hidden)]
-    pub stream_io_fault_hooks: StreamIoFaultHooks,
-}
-
-impl std::fmt::Debug for CoreConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CoreConfig")
-            .field("transport", &self.transport)
-            .field("pairing_timeout", &self.pairing_timeout)
-            .field("receive_dir_configured", &self.receive_dir.is_some())
-            .field("transfer_budgets", &self.transfer_budgets)
-            .field("advertise_single_file_transfer", &self.advertise_single_file_transfer)
-            .finish()
-    }
-}
-
-impl Default for CoreConfig {
-    fn default() -> Self {
-        Self {
-            transport: LanTransportConfig::default(),
-            pairing_timeout: PAIRING_TIMEOUT,
-            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
-            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
-            stream_setup_timeout: DEFAULT_STREAM_SETUP_TIMEOUT,
-            transfer_offer_timeout: DEFAULT_TRANSFER_OFFER_TIMEOUT,
-            transfer_consent_timeout: DEFAULT_TRANSFER_CONSENT_TIMEOUT,
-            transfer_idle_timeout: DEFAULT_TRANSFER_IDLE_TIMEOUT,
-            finalize_ack_timeout: DEFAULT_FINALIZE_ACK_TIMEOUT,
-            receive_dir: None,
-            transfer_budgets: TransferBudgetConfig::default(),
-            free_space: None,
-            advertise_single_file_transfer: true,
-            finalize_fault_hooks: FinalizeFaultHooks::default(),
-            stream_io_fault_hooks: StreamIoFaultHooks::default(),
-        }
-    }
-}
+pub use crate::config::{
+    CoreConfig, DEFAULT_CONNECT_TIMEOUT, DEFAULT_FINALIZE_ACK_TIMEOUT, DEFAULT_HANDSHAKE_TIMEOUT,
+    DEFAULT_STREAM_SETUP_TIMEOUT, DEFAULT_TRANSFER_CONSENT_TIMEOUT, DEFAULT_TRANSFER_IDLE_TIMEOUT,
+    DEFAULT_TRANSFER_OFFER_TIMEOUT,
+};
 
 pub(crate) struct RuntimeShared {
     pub identity: LocalIdentity,

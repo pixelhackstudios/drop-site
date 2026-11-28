@@ -260,15 +260,7 @@ impl ConfinedReceiveRoot {
     }
 }
 
-pub fn candidate_name(desired: &str, idx: u32) -> String {
-    if idx == 0 {
-        return desired.to_owned();
-    }
-    match desired.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({idx}).{ext}"),
-        _ => format!("{desired} ({idx})"),
-    }
-}
+pub use crate::path_guard::candidate_name;
 
 fn create_dir_restricted_raw(parent: &Dir, name: &str) -> std::io::Result<()> {
     #[cfg(unix)]

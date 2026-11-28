@@ -5,60 +5,18 @@ use dropsite_identity::DeviceId;
 
 use crate::TransferError;
 
-pub use crate::budget_permits::{
-    ActiveTransferPermit, BufferPoolPermit, ConnectionPermit, HashWorkerPermit, OpenFilePermit,
-    OutboardSpacePermit, PendingOfferPermit, StagingSpacePermit, StreamAdmissionPermit,
+pub use crate::budget_config::{
+    BudgetSnapshot, DEFAULT_MAX_FOLDER_DEPTH, DEFAULT_MAX_FOLDER_ENTRIES,
+    DEFAULT_MAX_MANIFEST_BYTES, DEFAULT_MAX_MANIFEST_MEMORY_BYTES, DEFAULT_MIN_FREE_INODES,
+    FOLDER_STAGING_OVERHEAD_INODES, METADATA_OVERHEAD_BYTES_PER_ENTRY, OUTBOARD_TEMP_INODES,
+    SINGLE_FILE_STAGING_OVERHEAD_INODES, TransferBudgetConfig, folder_estimated_staging_bytes,
+    folder_required_inodes,
 };
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TransferBudgetConfig {
-    pub max_connections: usize,
-    pub max_pre_offer_streams: usize,
-    pub max_pre_offer_streams_per_peer: usize,
-    pub max_pending_offers: usize,
-    pub max_pending_offers_per_peer: usize,
-    pub max_concurrent_transfers: usize,
-    pub max_stream_buffer_bytes: usize,
-    /// Hard aggregate cap for staging disk reservations (0 = bounded only by `min_free_space_bytes`).
-    pub max_staging_bytes: u64,
-    /// Hard aggregate cap for sender temp outboard reservations (0 = bounded by `min_free_space_bytes`).
-    pub max_outboard_bytes: u64,
-    pub min_free_space_bytes: u64,
-    pub max_hash_workers: usize,
-    pub max_open_files: usize,
-}
-
-impl Default for TransferBudgetConfig {
-    fn default() -> Self {
-        Self {
-            max_connections: 32,
-            max_pre_offer_streams: 32,
-            max_pre_offer_streams_per_peer: 8,
-            max_pending_offers: 16,
-            max_pending_offers_per_peer: 4,
-            max_concurrent_transfers: 4,
-            max_stream_buffer_bytes: 16 * 1024 * 1024,
-            max_staging_bytes: 0,
-            max_outboard_bytes: 0,
-            min_free_space_bytes: 256 * 1024 * 1024,
-            max_hash_workers: 2,
-            max_open_files: 32,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BudgetSnapshot {
-    pub active_connections: usize,
-    pub active_pre_offer_streams: usize,
-    pub active_pending_offers: usize,
-    pub active_transfers: usize,
-    pub reserved_buffer_bytes: usize,
-    pub reserved_staging_bytes: u64,
-    pub reserved_outboard_bytes: u64,
-    pub active_hash_workers: usize,
-    pub active_open_files: usize,
-}
+pub use crate::budget_permits::{
+    ActiveTransferPermit, BufferPoolPermit, ConnectionPermit, HashWorkerPermit,
+    InodeReservationPermit, ManifestMemoryPermit, OpenFilePermit, OutboardSpacePermit,
+    PendingOfferPermit, StagingSpacePermit, StreamAdmissionPermit,
+};
 
 #[derive(Default)]
 pub(crate) struct BudgetCounters {
@@ -71,6 +29,9 @@ pub(crate) struct BudgetCounters {
     pub buffer_bytes: usize,
     pub staging_bytes: u64,
     pub outboard_bytes: u64,
+    pub manifest_memory_bytes: usize,
+    pub staging_inodes: u64,
+    pub outboard_inodes: u64,
     pub hash_workers: usize,
     pub open_files: usize,
 }
@@ -81,8 +42,6 @@ pub(crate) struct BudgetInner {
 }
 
 /// Global aggregate resource budget manager (`INV-PERF-03`) issuing worker-owned RAII permits.
-/// Every permit releases its reservation strictly in `Drop`, preventing leaks across early returns,
-/// timeouts, cancellations, `spawn_blocking` workers, and panics.
 #[derive(Clone)]
 pub struct ResourceBudgetManager {
     inner: Arc<BudgetInner>,
@@ -112,6 +71,9 @@ impl ResourceBudgetManager {
             reserved_buffer_bytes: c.buffer_bytes,
             reserved_staging_bytes: c.staging_bytes,
             reserved_outboard_bytes: c.outboard_bytes,
+            reserved_manifest_memory_bytes: c.manifest_memory_bytes,
+            reserved_staging_inodes: c.staging_inodes,
+            reserved_outboard_inodes: c.outboard_inodes,
             active_hash_workers: c.hash_workers,
             active_open_files: c.open_files,
         }
@@ -126,38 +88,26 @@ impl ResourceBudgetManager {
         Ok(ConnectionPermit { inner: self.inner.clone() })
     }
 
-    pub fn try_acquire_pre_offer_stream(
-        &self,
-        peer: DeviceId,
-    ) -> Result<StreamAdmissionPermit, TransferError> {
+    pub fn try_acquire_pre_offer_stream(&self, peer: DeviceId) -> Result<StreamAdmissionPermit, TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
         if c.pre_offer_streams >= self.inner.cfg.max_pre_offer_streams {
             return Err(TransferError::BudgetExceeded("max_pre_offer_streams limit reached".into()));
         }
-        let peer_cnt = c.pre_offer_streams_by_peer.get(&peer).copied().unwrap_or(0);
-        if peer_cnt >= self.inner.cfg.max_pre_offer_streams_per_peer {
-            return Err(TransferError::BudgetExceeded(
-                "max_pre_offer_streams_per_peer limit reached".into(),
-            ));
+        if c.pre_offer_streams_by_peer.get(&peer).copied().unwrap_or(0) >= self.inner.cfg.max_pre_offer_streams_per_peer {
+            return Err(TransferError::BudgetExceeded("max_pre_offer_streams_per_peer limit reached".into()));
         }
         c.pre_offer_streams += 1;
         *c.pre_offer_streams_by_peer.entry(peer).or_insert(0) += 1;
         Ok(StreamAdmissionPermit { inner: self.inner.clone(), peer })
     }
 
-    pub fn try_acquire_pending_offer(
-        &self,
-        peer: DeviceId,
-    ) -> Result<PendingOfferPermit, TransferError> {
+    pub fn try_acquire_pending_offer(&self, peer: DeviceId) -> Result<PendingOfferPermit, TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
         if c.pending_offers >= self.inner.cfg.max_pending_offers {
             return Err(TransferError::BudgetExceeded("max_pending_offers limit reached".into()));
         }
-        let peer_cnt = c.pending_offers_by_peer.get(&peer).copied().unwrap_or(0);
-        if peer_cnt >= self.inner.cfg.max_pending_offers_per_peer {
-            return Err(TransferError::BudgetExceeded(
-                "max_pending_offers_per_peer limit reached".into(),
-            ));
+        if c.pending_offers_by_peer.get(&peer).copied().unwrap_or(0) >= self.inner.cfg.max_pending_offers_per_peer {
+            return Err(TransferError::BudgetExceeded("max_pending_offers_per_peer limit reached".into()));
         }
         c.pending_offers += 1;
         *c.pending_offers_by_peer.entry(peer).or_insert(0) += 1;
@@ -185,16 +135,34 @@ impl ResourceBudgetManager {
         Ok(StagingSpacePermit { inner: self.inner.clone(), bytes })
     }
 
-    /// Atomically enforce the free-space floor against existing aggregate reservations (including
-    /// sender outboards when sharing the same filesystem) and optional `max_staging_bytes`.
     pub fn try_reserve_staging_with_space(
         &self,
         bytes: u64,
         available_bytes: u64,
         share_fs_with_outboard: bool,
     ) -> Result<StagingSpacePermit, TransferError> {
+        let (sp, _ip) = self.try_reserve_staging_and_inodes(
+            bytes,
+            SINGLE_FILE_STAGING_OVERHEAD_INODES,
+            available_bytes,
+            None,
+            share_fs_with_outboard,
+        )?;
+        Ok(sp)
+    }
+
+    /// Atomically enforce BOTH free-space floor AND free-inode floor across concurrent transfers
+    /// (including shared-FS sender outboards) under one lock (`INV-PERF-03`).
+    pub fn try_reserve_staging_and_inodes(
+        &self,
+        bytes: u64,
+        inodes: u64,
+        available_bytes: u64,
+        available_inodes: Option<u64>,
+        share_fs_with_outboard: bool,
+    ) -> Result<(StagingSpacePermit, InodeReservationPermit), TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
-        let existing = if share_fs_with_outboard {
+        let existing_bytes = if share_fs_with_outboard {
             c.staging_bytes.saturating_add(c.outboard_bytes)
         } else {
             c.staging_bytes
@@ -202,59 +170,96 @@ impl ResourceBudgetManager {
         crate::check_space_budget(
             available_bytes,
             bytes,
-            existing,
+            existing_bytes,
             self.inner.cfg.min_free_space_bytes,
         )?;
-        let next = c.staging_bytes.checked_add(bytes).ok_or_else(|| {
+        if let Some(avail_inodes) = available_inodes {
+            let existing_inodes = if share_fs_with_outboard {
+                c.staging_inodes.saturating_add(c.outboard_inodes)
+            } else {
+                c.staging_inodes
+            };
+            crate::check_inode_budget(
+                avail_inodes,
+                inodes,
+                existing_inodes,
+                self.inner.cfg.min_free_inodes,
+            )?;
+        }
+        let next_bytes = c.staging_bytes.checked_add(bytes).ok_or_else(|| {
             TransferError::BudgetExceeded("staging byte reservation overflow".into())
         })?;
-        if self.inner.cfg.max_staging_bytes > 0 && next > self.inner.cfg.max_staging_bytes {
+        if self.inner.cfg.max_staging_bytes > 0 && next_bytes > self.inner.cfg.max_staging_bytes {
             return Err(TransferError::BudgetExceeded("max_staging_bytes limit reached".into()));
         }
-        c.staging_bytes = next;
-        Ok(StagingSpacePermit { inner: self.inner.clone(), bytes })
+        let next_inodes = c.staging_inodes.checked_add(inodes).ok_or_else(|| {
+            TransferError::BudgetExceeded("staging inode reservation overflow".into())
+        })?;
+        c.staging_bytes = next_bytes;
+        c.staging_inodes = next_inodes;
+        Ok((
+            StagingSpacePermit { inner: self.inner.clone(), bytes },
+            InodeReservationPermit { inner: self.inner.clone(), inodes, is_outboard: false },
+        ))
     }
 
     pub fn try_reserve_outboard_bytes(&self, bytes: u64) -> Result<OutboardSpacePermit, TransferError> {
-        let mut c = self.inner.counters.lock().expect("budget lock poisoned");
-        let next = c.outboard_bytes.checked_add(bytes).ok_or_else(|| {
-            TransferError::BudgetExceeded("outboard byte reservation overflow".into())
-        })?;
-        if self.inner.cfg.max_outboard_bytes > 0 && next > self.inner.cfg.max_outboard_bytes {
-            return Err(TransferError::BudgetExceeded("max_outboard_bytes limit reached".into()));
-        }
-        c.outboard_bytes = next;
-        Ok(OutboardSpacePermit { inner: self.inner.clone(), bytes })
+        self.reserve_outboard_inner(bytes, None, false)
     }
 
-    /// Atomically enforce the free-space floor for sender disk-backed outboard reservations,
-    /// accounting for receiver staging reservations when sharing the same filesystem.
     pub fn try_reserve_outboard_with_space(
         &self,
         bytes: u64,
         available_bytes: u64,
         share_fs_with_staging: bool,
     ) -> Result<OutboardSpacePermit, TransferError> {
+        self.reserve_outboard_inner(bytes, Some(available_bytes), share_fs_with_staging)
+    }
+
+    fn reserve_outboard_inner(
+        &self,
+        bytes: u64,
+        available_bytes: Option<u64>,
+        share_fs_with_staging: bool,
+    ) -> Result<OutboardSpacePermit, TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
-        let existing = if share_fs_with_staging {
-            c.outboard_bytes.saturating_add(c.staging_bytes)
-        } else {
-            c.outboard_bytes
-        };
-        crate::check_space_budget(
-            available_bytes,
-            bytes,
-            existing,
-            self.inner.cfg.min_free_space_bytes,
-        )?;
+        if let Some(avail) = available_bytes {
+            let existing = if share_fs_with_staging {
+                c.outboard_bytes.saturating_add(c.staging_bytes)
+            } else {
+                c.outboard_bytes
+            };
+            crate::check_space_budget(avail, bytes, existing, self.inner.cfg.min_free_space_bytes)?;
+        }
         let next = c.outboard_bytes.checked_add(bytes).ok_or_else(|| {
             TransferError::BudgetExceeded("outboard byte reservation overflow".into())
         })?;
         if self.inner.cfg.max_outboard_bytes > 0 && next > self.inner.cfg.max_outboard_bytes {
             return Err(TransferError::BudgetExceeded("max_outboard_bytes limit reached".into()));
         }
+        let next_inodes = c.outboard_inodes.checked_add(OUTBOARD_TEMP_INODES).ok_or_else(|| {
+            TransferError::BudgetExceeded("outboard inode reservation overflow".into())
+        })?;
         c.outboard_bytes = next;
-        Ok(OutboardSpacePermit { inner: self.inner.clone(), bytes })
+        c.outboard_inodes = next_inodes;
+        Ok(OutboardSpacePermit { inner: self.inner.clone(), bytes, inodes: OUTBOARD_TEMP_INODES })
+    }
+
+    pub fn try_reserve_manifest_memory(
+        &self,
+        bytes: usize,
+    ) -> Result<ManifestMemoryPermit, TransferError> {
+        let mut c = self.inner.counters.lock().expect("budget lock poisoned");
+        let next = c.manifest_memory_bytes.checked_add(bytes).ok_or_else(|| {
+            TransferError::BudgetExceeded("manifest memory reservation overflow".into())
+        })?;
+        if next > self.inner.cfg.max_manifest_memory_bytes {
+            return Err(TransferError::BudgetExceeded(
+                "max_manifest_memory_bytes limit reached".into(),
+            ));
+        }
+        c.manifest_memory_bytes = next;
+        Ok(ManifestMemoryPermit { inner: self.inner.clone(), bytes })
     }
 
     pub fn try_reserve_buffer_bytes(&self, bytes: usize) -> Result<BufferPoolPermit, TransferError> {

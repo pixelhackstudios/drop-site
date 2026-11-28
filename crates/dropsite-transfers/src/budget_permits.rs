@@ -72,11 +72,52 @@ impl Drop for StagingSpacePermit {
 pub struct OutboardSpacePermit {
     pub(crate) inner: Arc<BudgetInner>,
     pub(crate) bytes: u64,
+    pub(crate) inodes: u64,
 }
 impl Drop for OutboardSpacePermit {
     fn drop(&mut self) {
         let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
         c.outboard_bytes = c.outboard_bytes.saturating_sub(self.bytes);
+        c.outboard_inodes = c.outboard_inodes.saturating_sub(self.inodes);
+    }
+}
+
+/// RAII reservation of filesystem inodes for active staging or outboard objects (`INV-PERF-03`).
+pub struct InodeReservationPermit {
+    pub(crate) inner: Arc<BudgetInner>,
+    pub(crate) inodes: u64,
+    pub(crate) is_outboard: bool,
+}
+impl InodeReservationPermit {
+    pub fn inodes(&self) -> u64 {
+        self.inodes
+    }
+}
+impl Drop for InodeReservationPermit {
+    fn drop(&mut self) {
+        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_outboard {
+            c.outboard_inodes = c.outboard_inodes.saturating_sub(self.inodes);
+        } else {
+            c.staging_inodes = c.staging_inodes.saturating_sub(self.inodes);
+        }
+    }
+}
+
+/// RAII reservation of aggregate manifest/scan working-set RAM (`INV-PERF-02`, `INV-PERF-03`).
+pub struct ManifestMemoryPermit {
+    pub(crate) inner: Arc<BudgetInner>,
+    pub(crate) bytes: usize,
+}
+impl ManifestMemoryPermit {
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+impl Drop for ManifestMemoryPermit {
+    fn drop(&mut self) {
+        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        c.manifest_memory_bytes = c.manifest_memory_bytes.saturating_sub(self.bytes);
     }
 }
 
@@ -85,7 +126,6 @@ pub struct BufferPoolPermit {
     pub(crate) bytes: usize,
 }
 impl BufferPoolPermit {
-    /// Exact application-owned buffer capacity reserved by this permit (`INV-PERF-03`).
     pub fn bytes(&self) -> usize {
         self.bytes
     }
@@ -111,8 +151,6 @@ pub struct OpenFilePermit {
     pub(crate) inner: Arc<BudgetInner>,
 }
 impl OpenFilePermit {
-    /// Acquire a temporary sibling handle permit from the same `ResourceBudgetManager`
-    /// (used for bounded OS probe handles such as Windows `FILE_FLAG_OPEN_REPARSE_POINT` checks).
     #[allow(dead_code)]
     pub(crate) fn try_acquire_sibling(&self) -> Result<Self, crate::TransferError> {
         let mut c = self.inner.counters.lock().expect("budget lock poisoned");
@@ -122,9 +160,7 @@ impl OpenFilePermit {
             ));
         }
         c.open_files += 1;
-        Ok(Self {
-            inner: self.inner.clone(),
-        })
+        Ok(Self { inner: self.inner.clone() })
     }
 }
 impl Drop for OpenFilePermit {

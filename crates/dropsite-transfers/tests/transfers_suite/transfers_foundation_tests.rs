@@ -90,6 +90,7 @@ fn test_resource_budget_caps_and_raii_drop_cleanup() {
         min_free_space_bytes: 1000,
         max_hash_workers: 1,
         max_open_files: 1,
+        ..TransferBudgetConfig::default()
     };
     let mgr = ResourceBudgetManager::new(cfg);
     let p1 = DeviceId::from_ed25519_bytes([1; 32]);

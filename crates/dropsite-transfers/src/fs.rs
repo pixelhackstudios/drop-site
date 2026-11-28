@@ -21,10 +21,16 @@ pub enum FileIdentity {
     },
 }
 
-/// Abstract free-space oracle allowing OS-native checks in production and deterministic
-/// space-exhaustion simulation in automated tests.
+/// Abstract free-space & free-inode oracle allowing OS-native checks in production and
+/// deterministic resource-exhaustion simulation in automated tests.
 pub trait FreeSpaceProvider: Send + Sync {
     fn available_bytes(&self, path: &Path) -> Result<u64, TransferError>;
+
+    /// Available unprivileged filesystem inodes when the underlying OS/filesystem exposes a fixed
+    /// inode pool (`statvfs.f_files > 0` on Unix); `None` on dynamic-inode filesystems or Windows.
+    fn available_inodes(&self, _path: &Path) -> Option<u64> {
+        None
+    }
 }
 
 /// OS-native free-space provider (`statvfs` on Unix, `GetDiskFreeSpaceExW` on Windows).
@@ -35,6 +41,25 @@ impl FreeSpaceProvider for OsFreeSpaceProvider {
     fn available_bytes(&self, path: &Path) -> Result<u64, TransferError> {
         os_available_bytes(path)
     }
+
+    fn available_inodes(&self, path: &Path) -> Option<u64> {
+        os_available_inodes(path)
+    }
+}
+
+#[cfg(unix)]
+fn os_available_inodes(path: &Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    if stat.f_files == 0 {
+        return None;
+    }
+    #[allow(clippy::unnecessary_cast)]
+    Some(stat.f_favail as u64)
+}
+
+#[cfg(not(unix))]
+fn os_available_inodes(_path: &Path) -> Option<u64> {
+    None
 }
 
 #[cfg(unix)]
@@ -87,17 +112,32 @@ fn os_available_bytes(_path: &Path) -> Result<u64, TransferError> {
 /// Deterministic test implementation of `FreeSpaceProvider`.
 pub struct MockFreeSpaceProvider {
     available: AtomicU64,
+    /// `u64::MAX` sentinel represents `None` (no fixed inode pool).
+    available_inodes: AtomicU64,
 }
 
 impl MockFreeSpaceProvider {
     pub fn new(available_bytes: u64) -> Self {
         Self {
             available: AtomicU64::new(available_bytes),
+            available_inodes: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub fn with_inodes(available_bytes: u64, available_inodes: u64) -> Self {
+        Self {
+            available: AtomicU64::new(available_bytes),
+            available_inodes: AtomicU64::new(available_inodes.min(u64::MAX - 1)),
         }
     }
 
     pub fn set_available_bytes(&self, available_bytes: u64) {
         self.available.store(available_bytes, Ordering::SeqCst);
+    }
+
+    pub fn set_available_inodes(&self, available_inodes: Option<u64>) {
+        let v = available_inodes.map_or(u64::MAX, |n| n.min(u64::MAX - 1));
+        self.available_inodes.store(v, Ordering::SeqCst);
     }
 }
 
@@ -105,6 +145,36 @@ impl FreeSpaceProvider for MockFreeSpaceProvider {
     fn available_bytes(&self, _path: &Path) -> Result<u64, TransferError> {
         Ok(self.available.load(Ordering::SeqCst))
     }
+
+    fn available_inodes(&self, _path: &Path) -> Option<u64> {
+        let v = self.available_inodes.load(Ordering::SeqCst);
+        (v != u64::MAX).then_some(v)
+    }
+}
+
+/// Verify `available_inodes >= required_inodes + already_reserved + min_free_inodes` without overflow.
+pub fn check_inode_budget(
+    available_inodes: u64,
+    required_inodes: u64,
+    already_reserved: u64,
+    min_free_inodes: u64,
+) -> Result<(), TransferError> {
+    let total_needed = required_inodes
+        .checked_add(already_reserved)
+        .and_then(|v| v.checked_add(min_free_inodes))
+        .ok_or(TransferError::InsufficientStorage {
+            required: required_inodes,
+            floor: min_free_inodes,
+            available: available_inodes,
+        })?;
+    if available_inodes < total_needed {
+        return Err(TransferError::InsufficientStorage {
+            required: required_inodes.saturating_add(already_reserved),
+            floor: min_free_inodes,
+            available: available_inodes,
+        });
+    }
+    Ok(())
 }
 
 /// Verify `available_bytes >= required_bytes + already_reserved + min_free_space` without overflow.

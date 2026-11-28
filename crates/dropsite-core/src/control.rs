@@ -12,7 +12,7 @@ use crate::engine::RuntimeShared;
 use crate::state::CoreEvent;
 use crate::wire::{
     connect_ticket_with_timeout, open_bi_with_timeout, read_cbor_frame_with_timeout,
-    run_identity_handshake_with_timeout, write_cbor_frame_with_timeout,
+    run_identity_handshake_with_policy_timeout, write_cbor_frame_with_timeout,
     write_stream_kind_with_timeout,
 };
 
@@ -58,12 +58,12 @@ pub(crate) async fn run_trusted_ping(
     let conn =
         connect_ticket_with_timeout(&shared.endpoint, ticket, shared.config.connect_timeout)
             .await?;
-    let verified = run_identity_handshake_with_timeout(
+    let verified = run_identity_handshake_with_policy_timeout(
         &conn,
         shared.endpoint.local_principal(),
         &shared.identity,
         HandshakeRole::Initiator,
-        shared.config.advertise_single_file_transfer,
+        shared.config.handshake_policy(),
         shared.config.handshake_timeout,
     )
     .await?;

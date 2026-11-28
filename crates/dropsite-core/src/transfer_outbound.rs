@@ -17,7 +17,7 @@ use crate::transfer_outbound_active::{run_post_accept_sender, send_cancel};
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{TransferState, TransferView, WireTransferKey};
 use crate::wire::{
-    connect_ticket_with_timeout, open_bi_with_timeout, run_identity_handshake_with_timeout,
+    connect_ticket_with_timeout, open_bi_with_timeout, run_identity_handshake_with_policy_timeout,
     write_cbor_frame_with_timeout, write_stream_kind_with_timeout,
 };
 
@@ -72,12 +72,12 @@ pub(crate) async fn run_outbound_transfer(
             finalize_transfer_record(&shared, view, TransferState::Cancelled { reason: format!("{reason:?}") }).await;
             return;
         }
-        res = run_identity_handshake_with_timeout(
+        res = run_identity_handshake_with_policy_timeout(
             &conn,
             shared.endpoint.local_principal(),
             &shared.identity,
             HandshakeRole::Initiator,
-            shared.config.advertise_single_file_transfer,
+            shared.config.handshake_policy(),
             shared.config.handshake_timeout,
         ) => match res {
             Ok(v) => v,

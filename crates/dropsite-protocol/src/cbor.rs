@@ -1,12 +1,17 @@
+use std::collections::BTreeSet;
+use std::io::Cursor;
+
 use ciborium::Value;
 use serde::{Deserialize, Serialize};
 
-use crate::{MAX_CBOR_NESTING_DEPTH, ProtocolError};
+use crate::{MAX_CBOR_COLLECTION_ITEMS, MAX_CBOR_NESTING_DEPTH, ProtocolError};
 
-/// Encode a value using Core Deterministic Encoding (RFC 8949 §4.2):
-/// canonicalizes map key ordering by encoded key bytes (shortest first, then lexicographical)
-/// and enforces strict output byte bounds.
-pub fn encode_cde_bounded<T: Serialize>(value: &T, max_bytes: usize) -> Result<Vec<u8>, ProtocolError> {
+/// Encode a value using deterministic CBOR (RFC 8949 §4.2.3 length-first map key ordering,
+/// preserved for M1.2 wire compatibility) and enforce strict output byte bounds.
+pub fn encode_cde_bounded<T: Serialize>(
+    value: &T,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ProtocolError> {
     let raw_val = Value::serialized(value).map_err(|e| ProtocolError::Encode(e.to_string()))?;
     let canonical = canonicalize_value(raw_val, 0)?;
     let mut out = Vec::new();
@@ -21,26 +26,77 @@ pub fn encode_cde_bounded<T: Serialize>(value: &T, max_bytes: usize) -> Result<V
     Ok(out)
 }
 
-/// Strictly decode CBOR enforcing pre-parse size limits and maximum nesting depth.
+/// Strictly decode CBOR enforcing pre-parse byte limits, DURING-decode recursion limits
+/// (`from_reader_with_recursion_limit`), complete input consumption, nesting depth, and
+/// bounded collection item counts.
 pub fn decode_bounded<T: for<'de> Deserialize<'de>>(
     bytes: &[u8],
     max_bytes: usize,
 ) -> Result<T, ProtocolError> {
+    let val = decode_value_bounded(bytes, max_bytes)?;
+    val.deserialized()
+        .map_err(|e| ProtocolError::Decode(e.to_string()))
+}
+
+/// Strictly decode canonical deterministic CBOR: enforces pre-decode byte and recursion limits,
+/// complete input consumption, zero duplicate map keys, collection bounds, AND byte-for-byte
+/// round-trip canonicality (`encode_cde_bounded(&decoded) == bytes`).
+pub fn decode_canonical_bounded<T: Serialize + for<'de> Deserialize<'de>>(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<T, ProtocolError> {
+    let val = decode_value_bounded(bytes, max_bytes)?;
+    validate_no_duplicate_keys(&val)?;
+    let decoded: T = val
+        .deserialized()
+        .map_err(|e| ProtocolError::Decode(e.to_string()))?;
+    let canonical = encode_cde_bounded(&decoded, max_bytes)?;
+    if canonical != bytes {
+        return Err(ProtocolError::Decode(
+            "non-canonical CBOR representation rejected".into(),
+        ));
+    }
+    Ok(decoded)
+}
+
+fn decode_value_bounded(bytes: &[u8], max_bytes: usize) -> Result<Value, ProtocolError> {
     if bytes.len() > max_bytes {
         return Err(ProtocolError::FrameTooLarge {
             actual: bytes.len(),
             limit: max_bytes,
         });
     }
+    let mut cursor = Cursor::new(bytes);
     let val: Value =
-        ciborium::from_reader(bytes).map_err(|e| ProtocolError::Decode(e.to_string()))?;
-    validate_cbor_depth(&val, 0)?;
-    val.deserialized()
-        .map_err(|e| ProtocolError::Decode(e.to_string()))
+        ciborium::de::from_reader_with_recursion_limit(&mut cursor, MAX_CBOR_NESTING_DEPTH)
+            .map_err(|e| match e {
+                ciborium::de::Error::RecursionLimitExceeded => ProtocolError::DepthLimitExceeded {
+                    limit: MAX_CBOR_NESTING_DEPTH,
+                },
+                other => ProtocolError::Decode(other.to_string()),
+            })?;
+    if cursor.position() as usize != bytes.len() {
+        return Err(ProtocolError::Decode(format!(
+            "trailing bytes after CBOR value ({} unread)",
+            bytes.len().saturating_sub(cursor.position() as usize)
+        )));
+    }
+    let mut total_items = 0usize;
+    validate_cbor_structure(&val, 0, &mut total_items)?;
+    Ok(val)
 }
 
 /// Recursively validate CBOR nesting depth against `MAX_CBOR_NESTING_DEPTH`.
 pub fn validate_cbor_depth(val: &Value, depth: usize) -> Result<(), ProtocolError> {
+    let mut total_items = 0usize;
+    validate_cbor_structure(val, depth, &mut total_items)
+}
+
+fn validate_cbor_structure(
+    val: &Value,
+    depth: usize,
+    total_items: &mut usize,
+) -> Result<(), ProtocolError> {
     if depth > MAX_CBOR_NESTING_DEPTH {
         return Err(ProtocolError::DepthLimitExceeded {
             limit: MAX_CBOR_NESTING_DEPTH,
@@ -48,17 +104,57 @@ pub fn validate_cbor_depth(val: &Value, depth: usize) -> Result<(), ProtocolErro
     }
     match val {
         Value::Array(items) => {
+            *total_items = total_items.saturating_add(items.len());
+            if *total_items > MAX_CBOR_COLLECTION_ITEMS {
+                return Err(ProtocolError::Decode(format!(
+                    "CBOR collection item count exceeds limit ({MAX_CBOR_COLLECTION_ITEMS})"
+                )));
+            }
             for item in items {
-                validate_cbor_depth(item, depth + 1)?;
+                validate_cbor_structure(item, depth + 1, total_items)?;
             }
         }
         Value::Map(entries) => {
+            *total_items = total_items.saturating_add(entries.len());
+            if *total_items > MAX_CBOR_COLLECTION_ITEMS {
+                return Err(ProtocolError::Decode(format!(
+                    "CBOR collection item count exceeds limit ({MAX_CBOR_COLLECTION_ITEMS})"
+                )));
+            }
             for (k, v) in entries {
-                validate_cbor_depth(k, depth + 1)?;
-                validate_cbor_depth(v, depth + 1)?;
+                validate_cbor_structure(k, depth + 1, total_items)?;
+                validate_cbor_structure(v, depth + 1, total_items)?;
             }
         }
-        Value::Tag(_, inner) => validate_cbor_depth(inner, depth + 1)?,
+        Value::Tag(_, inner) => validate_cbor_structure(inner, depth + 1, total_items)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn validate_no_duplicate_keys(val: &Value) -> Result<(), ProtocolError> {
+    match val {
+        Value::Array(items) => {
+            for item in items {
+                validate_no_duplicate_keys(item)?;
+            }
+        }
+        Value::Map(entries) => {
+            let mut seen = BTreeSet::new();
+            for (k, v) in entries {
+                let mut key_bytes = Vec::new();
+                ciborium::into_writer(k, &mut key_bytes)
+                    .map_err(|e| ProtocolError::Decode(e.to_string()))?;
+                if !seen.insert(key_bytes) {
+                    return Err(ProtocolError::Decode(
+                        "duplicate map key in CBOR frame".into(),
+                    ));
+                }
+                validate_no_duplicate_keys(k)?;
+                validate_no_duplicate_keys(v)?;
+            }
+        }
+        Value::Tag(_, inner) => validate_no_duplicate_keys(inner)?,
         _ => {}
     }
     Ok(())
@@ -88,13 +184,16 @@ fn canonicalize_value(val: Value, depth: usize) -> Result<Value, ProtocolError> 
                     .map_err(|e| ProtocolError::Encode(e.to_string()))?;
                 keyed.push((k_bytes, ck, cv));
             }
-            // RFC 8949 §4.2.1: sort map keys by length-first, then bytewise lexicographical order.
+            // RFC 8949 §4.2.3 length-first deterministic key ordering (preserved for M1.2 wire compat).
             keyed.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
             Ok(Value::Map(
                 keyed.into_iter().map(|(_, k, v)| (k, v)).collect(),
             ))
         }
-        Value::Tag(tag, inner) => Ok(Value::Tag(tag, Box::new(canonicalize_value(*inner, depth + 1)?))),
+        Value::Tag(tag, inner) => Ok(Value::Tag(
+            tag,
+            Box::new(canonicalize_value(*inner, depth + 1)?),
+        )),
         other => Ok(other),
     }
 }

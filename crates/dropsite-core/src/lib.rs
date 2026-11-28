@@ -5,6 +5,7 @@
 //! Zero GUI dependencies. Consumed identically by `apps/cli` and future `apps/desktop`.
 
 mod commands;
+mod config;
 mod control;
 pub mod engine;
 pub mod pairing;
@@ -23,6 +24,7 @@ mod transfer_stream_recv;
 mod transfer_stream_recv_fin;
 mod transfer_stream_send;
 pub mod wire;
+mod wire_io;
 
 use thiserror::Error;
 

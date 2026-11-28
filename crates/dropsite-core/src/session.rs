@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use dropsite_identity::DeviceCertificate;
 use dropsite_protocol::{
-    HandshakeRole, STREAM_KIND_CONTROL, STREAM_KIND_PAIRING, STREAM_KIND_TRANSFER_CONTROL,
-    STREAM_KIND_TRANSFER_DATA,
+    ErrorCode, FolderErrorFrame, FolderMessage, HandshakeRole, MAX_CONTROL_FRAME_BYTES,
+    STREAM_KIND_CONTROL, STREAM_KIND_FOLDER_CONTROL, STREAM_KIND_PAIRING,
+    STREAM_KIND_TRANSFER_CONTROL, STREAM_KIND_TRANSFER_DATA,
 };
 use dropsite_transfers::ConnectionPermit;
 use dropsite_transport::{ConnectionTicket, IrohConnection};
@@ -20,7 +21,8 @@ use crate::transfer_inbound::handle_inbound_transfer_control;
 use crate::transfer_inbound_active::handle_inbound_transfer_data;
 use crate::wire::{
     connect_ticket_with_timeout, open_bi_with_timeout, read_stream_kind_with_timeout,
-    run_identity_handshake_with_timeout, write_stream_kind_with_timeout,
+    run_identity_handshake_with_policy_timeout, write_cbor_frame_with_timeout,
+    write_stream_kind_with_timeout,
 };
 
 pub(crate) async fn initiate_pairing(
@@ -31,12 +33,12 @@ pub(crate) async fn initiate_pairing(
     let conn =
         connect_ticket_with_timeout(&shared.endpoint, &ticket, shared.config.connect_timeout)
             .await?;
-    let verified = run_identity_handshake_with_timeout(
+    let verified = run_identity_handshake_with_policy_timeout(
         &conn,
         shared.endpoint.local_principal(),
         &shared.identity,
         HandshakeRole::Initiator,
-        shared.config.advertise_single_file_transfer,
+        shared.config.handshake_policy(),
         shared.config.handshake_timeout,
     )
     .await?;
@@ -114,12 +116,12 @@ pub(crate) async fn handle_incoming_connection(
     // Share `ConnectionPermit` across every spawned stream task so the connection slot
     // stays accounted for until BOTH the accept loop and all spawned stream handlers exit.
     let conn_permit = Arc::new(conn_permit);
-    let verified = run_identity_handshake_with_timeout(
+    let verified = run_identity_handshake_with_policy_timeout(
         &conn,
         shared.endpoint.local_principal(),
         &shared.identity,
         HandshakeRole::Responder,
-        shared.config.advertise_single_file_transfer,
+        shared.config.handshake_policy(),
         shared.config.handshake_timeout,
     )
     .await?;
@@ -158,6 +160,23 @@ pub(crate) async fn handle_incoming_connection(
                         STREAM_KIND_TRANSFER_CONTROL => {
                             let _ = handle_inbound_transfer_control(s, v, send, recv, admission).await;
                         }
+                        STREAM_KIND_FOLDER_CONTROL => {
+                            // Pre-decode trust gate + mutual capability gate (folder transfer runtime completes in Slice 3).
+                            let _admission = admission;
+                            let trusted = s.trust.is_trusted(&v.remote_cert.device_id).unwrap_or(false);
+                            let (code, detail) = if !trusted {
+                                (ErrorCode::NotTrusted, "peer device is not trusted")
+                            } else {
+                                (ErrorCode::UnsupportedCapability, "folder transfer not supported on this build")
+                            };
+                            let err = FolderMessage::Error(FolderErrorFrame {
+                                transfer_id: None,
+                                code,
+                                detail: detail.into(),
+                            });
+                            let _ = write_cbor_frame_with_timeout(&mut send, &err, MAX_CONTROL_FRAME_BYTES, s.config.stream_setup_timeout).await;
+                            let _ = send.finish();
+                        }
                         _ => {
                             c.close(3, b"unknown-stream-kind");
                         }
@@ -183,6 +202,7 @@ pub(crate) async fn handle_incoming_connection(
                     if kind == STREAM_KIND_TRANSFER_DATA {
                         handle_inbound_transfer_data(s, peer_id, h_id, recv, admission).await;
                     } else {
+                        // Reject unknown uni-streams and STREAM_KIND_FOLDER_DATA until Slice 3.
                         let _ = recv.stop(3);
                     }
                 });

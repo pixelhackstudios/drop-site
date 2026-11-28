@@ -5,7 +5,7 @@ use ed25519_dalek::{Signature, Verifier};
 use subtle::ConstantTimeEq;
 
 use crate::cbor::encode_cde_bounded;
-use crate::messages::{HandshakeRole, IdentityHello, IdentityProof};
+use crate::messages::{ExtCapabilitiesV2, HandshakeRole, IdentityHello, IdentityProof};
 use crate::{DROPSITE_ALPN, MAX_HANDSHAKE_FRAME_BYTES, ProtocolError};
 
 /// 6-digit Short Authentication String (`000000`–`999999`) with redacted `Debug` (`INV-OBS-01`).
@@ -60,6 +60,26 @@ pub fn identity_transcript_hash(
         MAX_HANDSHAKE_FRAME_BYTES * 2,
     )?;
     Ok(blake3::derive_key("dropsite-v1-id-transcript", &bytes))
+}
+
+/// Session transcript binding `H_id` with both peers' negotiated `ExtCapabilitiesV2` on v2+ sessions.
+/// Used for all downstream session bindings (pairing, single-file & folder offers, `WireTransferKey`).
+pub fn v2_session_transcript_hash(
+    h_id_base: &[u8; 32],
+    initiator_ext_caps: &ExtCapabilitiesV2,
+    responder_ext_caps: &ExtCapabilitiesV2,
+) -> Result<[u8; 32], ProtocolError> {
+    initiator_ext_caps.validate_bounds()?;
+    responder_ext_caps.validate_bounds()?;
+    let bytes = encode_cde_bounded(
+        &(
+            serde_bytes::Bytes::new(h_id_base),
+            initiator_ext_caps,
+            responder_ext_caps,
+        ),
+        MAX_HANDSHAKE_FRAME_BYTES * 2,
+    )?;
+    Ok(blake3::derive_key("dropsite-v2-session-transcript", &bytes))
 }
 
 fn device_pop_bytes(role: HandshakeRole, h_id: &[u8; 32]) -> Vec<u8> {

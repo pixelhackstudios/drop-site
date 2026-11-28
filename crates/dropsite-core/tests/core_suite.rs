@@ -14,4 +14,5 @@ mod core_suite {
     mod core_transfer_hardening_tests;
     mod core_transfer_hostile_slice2_tests;
     mod core_transfer_isolation_tests;
+    mod core_v2_handshake_tests;
 }

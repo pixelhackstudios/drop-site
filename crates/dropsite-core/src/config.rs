@@ -1,0 +1,94 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use dropsite_transfers::{
+    FinalizeFaultHooks, FreeSpaceProvider, StreamIoFaultHooks, TransferBudgetConfig,
+};
+use dropsite_transport::LanTransportConfig;
+
+use crate::pairing::PAIRING_TIMEOUT;
+use crate::wire::HandshakePolicy;
+
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub const DEFAULT_STREAM_SETUP_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_TRANSFER_OFFER_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_TRANSFER_CONSENT_TIMEOUT: Duration = Duration::from_secs(120);
+pub const DEFAULT_TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_FINALIZE_ACK_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Clone)]
+pub struct CoreConfig {
+    pub transport: LanTransportConfig,
+    pub pairing_timeout: Duration,
+    pub connect_timeout: Duration,
+    pub handshake_timeout: Duration,
+    pub stream_setup_timeout: Duration,
+    pub transfer_offer_timeout: Duration,
+    pub transfer_consent_timeout: Duration,
+    pub transfer_idle_timeout: Duration,
+    pub finalize_ack_timeout: Duration,
+    pub receive_dir: Option<PathBuf>,
+    pub transfer_budgets: TransferBudgetConfig,
+    pub free_space: Option<Arc<dyn FreeSpaceProvider>>,
+    pub advertise_single_file_transfer: bool,
+    /// Disabled by default in Slice 1 until complete M1.3 folder transfer runtime exists in Slice 3.
+    pub advertise_folder_transfer: bool,
+    pub enable_protocol_v2: bool,
+    #[doc(hidden)]
+    pub finalize_fault_hooks: FinalizeFaultHooks,
+    #[doc(hidden)]
+    pub stream_io_fault_hooks: StreamIoFaultHooks,
+}
+
+impl CoreConfig {
+    pub fn handshake_policy(&self) -> HandshakePolicy {
+        HandshakePolicy {
+            advertise_single_file_transfer: self.advertise_single_file_transfer,
+            advertise_folder_transfer: self.advertise_folder_transfer,
+            enable_protocol_v2: self.enable_protocol_v2,
+        }
+    }
+}
+
+impl std::fmt::Debug for CoreConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CoreConfig")
+            .field("transport", &self.transport)
+            .field("pairing_timeout", &self.pairing_timeout)
+            .field("receive_dir_configured", &self.receive_dir.is_some())
+            .field("transfer_budgets", &self.transfer_budgets)
+            .field(
+                "advertise_single_file_transfer",
+                &self.advertise_single_file_transfer,
+            )
+            .field("advertise_folder_transfer", &self.advertise_folder_transfer)
+            .field("enable_protocol_v2", &self.enable_protocol_v2)
+            .finish()
+    }
+}
+
+impl Default for CoreConfig {
+    fn default() -> Self {
+        Self {
+            transport: LanTransportConfig::default(),
+            pairing_timeout: PAIRING_TIMEOUT,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+            stream_setup_timeout: DEFAULT_STREAM_SETUP_TIMEOUT,
+            transfer_offer_timeout: DEFAULT_TRANSFER_OFFER_TIMEOUT,
+            transfer_consent_timeout: DEFAULT_TRANSFER_CONSENT_TIMEOUT,
+            transfer_idle_timeout: DEFAULT_TRANSFER_IDLE_TIMEOUT,
+            finalize_ack_timeout: DEFAULT_FINALIZE_ACK_TIMEOUT,
+            receive_dir: None,
+            transfer_budgets: TransferBudgetConfig::default(),
+            free_space: None,
+            advertise_single_file_transfer: true,
+            advertise_folder_transfer: false,
+            enable_protocol_v2: true,
+            finalize_fault_hooks: FinalizeFaultHooks::default(),
+            stream_io_fault_hooks: StreamIoFaultHooks::default(),
+        }
+    }
+}

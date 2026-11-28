@@ -1,7 +1,7 @@
 # DropSite — Wire Protocol Specification (v1)
 
 > [!NOTE]
-> **Status:** §1–§4 are approved and verified in M1.1. §4 adopts the established Vaudenay / ZRTP (RFC 6189) commit-then-reveal SAS structure; no third-party external cryptographic audit has been performed yet. §5 (Single-File Transfers) is finalized for M1.2; folder transfers (M1.3) and interrupted transfer resume/checkpoints (M1.4) remain explicitly deferred.
+> **Status:** §1–§4 are approved and verified in M1.1. §4 adopts the established Vaudenay / ZRTP (RFC 6189) commit-then-reveal SAS structure; no third-party external cryptographic audit has been performed yet. §5 (Single-File Transfers) is finalized for M1.2. §3.1 (v2 Extensible Capability Handshake) and §6 (Folder Transfers) are specified for M1.3 (Slice 1 protocol/validation implemented; folder runtime integration completes in Slice 3). Interrupted transfer resume/checkpoints (M1.4) remain explicitly deferred.
 
 ## 1. Transport Layer Contract
 
@@ -16,7 +16,7 @@
 - Hard decode limits enforced **before** allocating payload buffers:
   - Handshake / pairing control frame max size: `16 KiB` (general control frame cap: `64 KiB`).
   - Bounded CBOR nesting depth (≤ 8) and collection item counts.
-- **Serialization:** Explicitly versioned CBOR (RFC 8949). Every structure that is hashed or signed (`DeviceCertificate`, `IdentityHello`, `PairCommit` payload, handshake transcript, transfer manifest) uses **Core Deterministic Encoding (RFC 8949 §4.2)**.
+- **Serialization:** Explicitly versioned CBOR (RFC 8949). Every structure that is hashed or signed (`DeviceCertificate`, `IdentityHello`, `PairCommit` payload, handshake transcript, transfer offer, folder manifest records) uses deterministic CBOR with **RFC 8949 §4.2.3 length-first map key ordering** (preserved for M1.2 wire compatibility). Decoding enforces pre-parse byte limits, during-decode recursion limits (`from_reader_with_recursion_limit`), complete input consumption, collection item caps, duplicate-key rejection, and (for v2+ canonical frames and manifest records) exact canonical round-trip equality.
 
 ## 3. Connection Handshake & Proof of Possession (`IdentityHandshake`)
 
@@ -33,6 +33,19 @@ Every new connection runs `IdentityHandshake` on the initial control stream befo
    - `DeviceCertificate` signature under its embedded `UserId` (`Ed25519`).
    - `IdentityProof.sig` under the certified `DeviceId` over `"dropsite-v1-device-pop" || peer_role_byte || H_id`.
    - Any failure immediately aborts the connection. Discovery metadata never participates in authorization.
+
+### 3.1 Protocol Version 2 Handshake & Extensible Capabilities (M1.3 Backwards-Compatible Extension)
+
+To preserve 100% wire compatibility with M1.2 executables (which reject unknown enum variants in `IdentityHello.supported_caps`):
+- `IdentityHello.version` remains `1` (`PROTOCOL_VERSION_V1`) and `IdentityHello.supported_caps` remains frozen to `{PairingV1, StatusPingV1, SingleFileTransferV1}`.
+- M1.3+ peers advertise `supported_versions: [1, 2]` (`PROTOCOL_VERSION_V1`, `PROTOCOL_VERSION_V2`) in `IdentityHello`.
+- Both peers select `negotiated_version = max(local_supported ∩ remote_supported)` and hash `negotiated_version` + both complete `IdentityHello` payloads into `H_id`. Because `supported_versions` is signed inside `IdentityProof`, an active MITM cannot downgrade a `v2` session to `v1` without breaking Ed25519 PoP.
+- There is **no automatic fallback to `v1`** if `v2` authentication fails.
+- When `negotiated_version == 1` (e.g., M1.3 ↔ M1.2 `23cab507`), the handshake ends immediately after `IdentityProof` with session transcript `H_session = H_id`.
+- When `negotiated_version == 2`, both peers immediately exchange canonical `ExtCapabilitiesV2 { caps: Vec<String> }` (`<= 64` strictly sorted unique ASCII identifiers, e.g. `"dropsite.folder-transfer.v1"`) on the already-authenticated handshake stream (Initiator then Responder). Unknown strings are preserved in transcript hashing and ignored by capability lookup.
+- Both peers derive the final session transcript hash:
+  `H_session = BLAKE3_derive_key("dropsite-v2-session-transcript", cde_cbor(H_id, init_ext_caps, resp_ext_caps))`
+- **Unified downstream binding:** `H_session` is the single session transcript hash bound into all post-handshake operations on that connection — pairing (`H_pair`, `PairCommit`), single-file `transfer_offer_commitment`, folder `folder_offer_commitment`, and `WireTransferKey`.
 
 ## 4. Mutual SAS Pairing Protocol (Commit-Then-Reveal — M1.1 Specification)
 
@@ -140,5 +153,34 @@ Data stream header on `STREAM_KIND_TRANSFER_DATA` (`0x05`, Sender → Receiver):
 - **Finalization completion acknowledgment wait (sender):** `60s`
 
 ### 5.5 Explicitly Deferred Beyond M1.2
-- **M1.3 (Folder Transfers):** Multi-file manifests, directory trees, and per-file stream indexing.
-- **M1.4 (Interrupted Transfer Resume):** Batched durable chunk checkpoints (`INV-FS-03`) and partial `ChunkRanges` negotiation in `TransferStart`.
+- **M1.3 (Folder Transfers):** Specified in §6 below.
+- **M1.4 (Interrupted Transfer Resume):** Batched durable chunk checkpoints (`INV-FS-03`) and partial `ChunkRanges` negotiation.
+
+## 6. Folder Transfer Control & Streaming Protocol (M1.3 Specification)
+
+Folder transfers extend M1.2 with metadata-first offers, authenticated post-consent canonical manifests, whole-tree `INV-FS-01` validation, lazy per-file `bao-tree 0.17` verified streaming, and atomic no-clobber whole-directory publication (`INV-FS-02`–`INV-FS-05`).
+
+### 6.1 Capability Gating & Stream Topology
+- **Capability:** `"dropsite.folder-transfer.v1"` exchanged via `ExtCapabilitiesV2` on `PROTOCOL_VERSION_V2+`. Both peers MUST support the capability before opening or admitting folder streams. Builds without complete folder transfer functionality MUST NOT advertise `"dropsite.folder-transfer.v1"`.
+- **Stream kinds:**
+  - `STREAM_KIND_FOLDER_CONTROL = 0x06` (bidirectional): length-prefixed canonical CBOR `FolderMessage` frames (`<= 64 KiB`, during-decode recursion limit `8`, exact canonical round-trip verification).
+  - `STREAM_KIND_FOLDER_DATA = 0x07` (unidirectional, Sender → Receiver): `FolderDataHeader` (`<= 1 KiB`) followed sequentially in canonical manifest order (`0..file_count`) by `[u32 BE len][FileStreamHeader { entry_index, size, bao_root }][raw bao-tree 0.17 bytes]` terminated by a single QUIC FIN.
+- **Session & kind isolation:** Data rendezvous is keyed by `(peer_device_id, H_session, transfer_id, TransferKind)` so folder data streams (`0x07`) can never collide with single-file streams (`0x05`).
+
+### 6.2 Canonical Manifest Format & Commitments
+- **Canonical manifest stream:** Length-prefixed canonical CBOR records (`<= 4608` bytes each):
+  `ManifestHeader { version: 2, root_name, dir_count, file_count, total_bytes }` → `dir_count` `ManifestDirRecord { path }` (strictly ascending UTF-8) → `file_count` `ManifestFileRecord { path, size }` (strictly ascending UTF-8).
+- **Unicode collision policy:** Unicode Standard §3.13 D145 canonical caseless matching (`NFD(toCasefold(NFD(segment)))`) pinned to `Unicode-18.0.0-D145-ICU4X-2.4.0` (`icu_normalizer = "=2.4.0"`, `icu_casemap = "=2.4.0"`), paired with exclusive destination creation (`create_new`) as a mandatory second line of defense.
+- **Commitments:**
+  - `manifest_hash = BLAKE3_derive_key("dropsite-v1-folder-manifest", canonical_manifest_bytes)`
+  - `offer_commitment = BLAKE3_derive_key("dropsite-v1-folder-offer", cde_cbor(H_session, FolderOffer))`
+  - `tree_root = BLAKE3_derive_key("dropsite-v1-folder-tree-root", manifest_hash || bao_root_0 || ... || bao_root_{N-1})`
+
+### 6.3 Phase-Aware Liveness, Deadlines & Source Consistency
+- **Separate monotonic work units (all rate-limited `1/s`, burst `2`, with hard overall phase deadlines):**
+  - `FolderManifestChunk`: non-empty (`1..=48 KiB`), sequential `seq`, exact `manifest_bytes` match on `is_last == true`; overall deadline `clamp(manifest_bytes / 64 KiB, 60s, 300s)`.
+  - `FolderStageProgress { dirs_created }`: Receiver → Sender during `StagingDirs` (`<= dir_count`, strictly increasing); overall deadline `clamp(dir_count / 100, 60s, 600s)`.
+  - `FolderPrepareProgress { entry_index, file_hashed_bytes }`: Sender → Receiver during lazy per-file Bao prep in `Streaming` (strictly lexicographically increasing, `>= 16 KiB` step or file end, forbidden once audit begins).
+  - `FolderAuditProgress { entries_audited }`: Sender → Receiver during post-stream full tree audit in `Streaming` (`<= file_count + dir_count`, strictly increasing); overall deadline `clamp(total_entries / 200, 60s, 600s)`.
+  - `FolderFinalizeProgress { dirs_synced }`: Receiver → Sender during pre-rename bottom-up directory sync in `Finalizing` (`<= dir_count + 1`, strictly increasing); overall deadline `clamp((dir_count + 1) / 50, 60s, 600s)`.
+- **Source consistency guarantee (honest non-snapshot boundary):** DropSite guarantees cryptographically verified transmitted contents, race-resistant handle-relative source access (`INV-FS-05`), and detection of observable metadata and directory-membership changes at scan, per-file transmit, and post-stream audit boundaries. It does not implement OS point-in-time filesystem snapshots.
