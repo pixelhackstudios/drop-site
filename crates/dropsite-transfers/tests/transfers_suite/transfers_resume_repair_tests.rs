@@ -142,7 +142,8 @@ async fn interrupted_bao_stream_preserves_only_synced_checkpointed_payload() {
     let mut active = claim_retained_single_file_resume(&root, key, &restarted_budgets)
         .unwrap()
         .into_active(&restarted_budgets)
-        .unwrap();
+        .ok()
+        .expect("activate verified claim");
     let missing = verify_single_file_resume_checkpoint(
         &active.staged.transfer_dir,
         &active.record,

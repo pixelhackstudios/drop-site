@@ -11,8 +11,6 @@ use dropsite_transfers::{
 use crate::CoreError;
 
 const RETENTION_SECS: u64 = 24 * 60 * 60;
-const MAX_RETAINED_PROFILE: usize = 8;
-const MAX_RETAINED_PER_PEER: usize = 2;
 
 /// Restore the sole Core owner for a durable receiver record before opening
 /// the listener. Invalid, expired, or excess records are deleted under lock.
@@ -158,9 +156,12 @@ pub(crate) fn within_expiry(accepted_at_unix: u64) -> bool {
         .is_some_and(|age| age <= RETENTION_SECS)
 }
 
-fn can_retain(owned: &BTreeMap<String, RetainedResumeClaim>, claim: &RetainedResumeClaim) -> bool {
+pub(crate) fn can_retain(
+    owned: &BTreeMap<String, RetainedResumeClaim>,
+    claim: &RetainedResumeClaim,
+) -> bool {
     let commitment = &claim.record.commitment;
-    owned.len() < MAX_RETAINED_PROFILE
+    owned.len() < dropsite_transfers::MAX_RESUME_RECORDS_PER_PROFILE
         && !owned.contains_key(&claim.record.staging_key)
         && !owned
             .values()
@@ -169,5 +170,5 @@ fn can_retain(owned: &BTreeMap<String, RetainedResumeClaim>, claim: &RetainedRes
             .values()
             .filter(|entry| entry.record.commitment.sender == commitment.sender)
             .count()
-            < MAX_RETAINED_PER_PEER
+            < dropsite_transfers::MAX_RESUME_RECORDS_PER_PEER
 }

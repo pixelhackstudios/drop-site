@@ -46,6 +46,8 @@ pub struct CoreConfig {
     pub finalize_fault_hooks: FinalizeFaultHooks,
     #[doc(hidden)]
     pub stream_io_fault_hooks: StreamIoFaultHooks,
+    #[cfg(test)]
+    pub(crate) reset_before_resume_ack: bool,
 }
 
 impl CoreConfig {
@@ -106,6 +108,8 @@ impl Default for CoreConfig {
             enable_protocol_v2: true,
             finalize_fault_hooks: FinalizeFaultHooks::default(),
             stream_io_fault_hooks: StreamIoFaultHooks::default(),
+            #[cfg(test)]
+            reset_before_resume_ack: false,
         }
     }
 }

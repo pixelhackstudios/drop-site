@@ -104,6 +104,44 @@ impl SenderResumeStore {
         name
     }
 
+    // Called under the stable profile lock so admission and creation are one
+    // operation across independently opened stores. Abort scanning at the cap.
+    fn check_capacity(&self, peer: dropsite_identity::DeviceId) -> Result<(), TransferError> {
+        let entries = self
+            .dir
+            .entries()
+            .map_err(|e| TransferError::Io(format!("list sender resume records failed: {e}")))?;
+        let mut total = 0;
+        let mut for_peer = 0;
+        for entry in entries {
+            let name = entry
+                .map_err(|e| TransferError::Io(format!("inspect sender resume entry failed: {e}")))?
+                .file_name();
+            if name == RESUME_LOCK_NAME {
+                continue;
+            }
+            total += 1;
+            if total >= crate::MAX_RESUME_RECORDS_PER_PROFILE {
+                return Err(TransferError::BudgetExceeded(
+                    "sender resume profile limit reached".into(),
+                ));
+            }
+            let name = name
+                .to_str()
+                .ok_or_else(|| TransferError::Io("invalid sender resume entry name".into()))?;
+            let record = self.read_named(name)?;
+            if record.commitment.receiver == peer {
+                for_peer += 1;
+                if for_peer >= crate::MAX_RESUME_RECORDS_PER_PEER {
+                    return Err(TransferError::BudgetExceeded(
+                        "sender resume peer limit reached".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn create(&self, record: &SenderResumeRecord) -> Result<(), TransferError> {
         record.validate()?;
         let encoded = encode_cde_bounded(record, MAX_RECORD_BYTES)?;
@@ -118,6 +156,7 @@ impl SenderResumeStore {
                 )));
             }
         }
+        self.check_capacity(record.commitment.receiver)?;
         let (mut file, _) = open_child_file_create_new_nofollow(&self.dir, &name, None)?;
         file.write_all(&encoded)
             .map_err(|e| TransferError::Io(format!("write sender resume record failed: {e}")))?;
@@ -139,7 +178,11 @@ impl SenderResumeStore {
                 )));
             }
         }
-        let (file, evidence) = open_child_file_nofollow(&self.dir, &name, None, true)?;
+        self.read_named(&name).map(Some)
+    }
+
+    fn read_named(&self, name: &str) -> Result<SenderResumeRecord, TransferError> {
+        let (file, evidence) = open_child_file_nofollow(&self.dir, name, None, true)?;
         if evidence.size > MAX_RECORD_BYTES as u64 {
             return Err(TransferError::Io("sender resume record too large".into()));
         }
@@ -149,10 +192,10 @@ impl SenderResumeStore {
             .map_err(|e| TransferError::Io(format!("read sender resume record failed: {e}")))?;
         let record: SenderResumeRecord = decode_canonical_bounded(&bytes, MAX_RECORD_BYTES)?;
         record.validate()?;
-        if record.commitment.id != id {
+        if Self::record_name(record.commitment.id) != name {
             return Err(TransferError::Io("sender resume ID mismatch".into()));
         }
-        Ok(Some(record))
+        Ok(record)
     }
 
     pub fn remove(&self, id: FileResumeId) -> Result<(), TransferError> {

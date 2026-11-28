@@ -192,7 +192,6 @@ pub(crate) async fn run_receiver_streaming(
             commitment,
             tid,
             send,
-            cancel_rx,
         )
         .await
         {
@@ -202,6 +201,35 @@ pub(crate) async fn run_receiver_streaming(
     } else {
         (staged, None)
     };
+
+    if let Some((record, _)) = resume_state.as_ref()
+        && let Err(abort) = crate::resume_initial_receive::acknowledge_commitment(
+            shared,
+            record.commitment.id,
+            send,
+            cancel_rx,
+        )
+        .await
+    {
+        crate::resume_initial_receive::end_staged_setup(
+            shared,
+            recv_root,
+            staged,
+            resume_state,
+            staging_permit,
+            crate::resume_initial_receive::write_was_interrupted(&abort)
+                && cancel_rx.borrow().is_none(),
+        )
+        .await;
+        return match abort {
+            ControlWriteAbort::Cancelled(reason) => TransferState::Cancelled {
+                reason: format!("{reason:?}"),
+            },
+            ControlWriteAbort::Error(error) => TransferState::Failed {
+                reason: format!("send resume acknowledgement failed: {error}"),
+            },
+        };
+    }
 
     let data_rx = shared
         .transfer_registry
@@ -223,8 +251,16 @@ pub(crate) async fn run_receiver_streaming(
     )
     .await
     {
-        drop(resume_state);
-        cleanup_staged_async(shared, recv_root, staged).await;
+        crate::resume_initial_receive::end_staged_setup(
+            shared,
+            recv_root,
+            staged,
+            resume_state,
+            staging_permit,
+            crate::resume_initial_receive::write_was_interrupted(&abort)
+                && cancel_rx.borrow().is_none(),
+        )
+        .await;
         return match abort {
             ControlWriteAbort::Cancelled(r) => TransferState::Cancelled {
                 reason: format!("{r:?}"),
@@ -258,8 +294,10 @@ pub(crate) async fn run_receiver_streaming(
             }
         },
         remote = ctrl_rx.next_frame() => {
-            drop(resume_state);
-            cleanup_staged_async(shared, recv_root, staged).await;
+            let disconnected = matches!(remote, Err(crate::CoreError::Transport(_))) && cancel_rx.borrow().is_none();
+            crate::resume_initial_receive::end_staged_setup(
+                shared, recv_root, staged, resume_state, staging_permit, disconnected,
+            ).await;
             return match remote {
                 Ok(m) => handle_terminal_or_bad_recv_msg(fsm, &m, send, tid, setup_timeout, "AwaitingData").await,
                 Err(e) => classify_control_read_error(e, send, tid, setup_timeout, "AwaitingData").await,

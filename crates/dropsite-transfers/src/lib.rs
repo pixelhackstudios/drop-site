@@ -105,7 +105,8 @@ pub use recovery::{
     recover_post_finalization_crash_with_hooks, verify_recovery_evidence,
 };
 pub use resume_checkpoint::{
-    ActiveResumeClaim, RESUME_STAGING_OVERHEAD_INODES, ResumeProofFile, RetainedResumeClaim,
+    ActiveResumeClaim, MAX_RESUME_RECORDS_PER_PEER, MAX_RESUME_RECORDS_PER_PROFILE,
+    RESUME_STAGING_OVERHEAD_INODES, ResumeProofFile, RetainedResumeClaim,
     SingleFileResumeCheckpoint, claim_retained_single_file_resume, initialize_single_file_resume,
     load_single_file_resume_checkpoint, persist_single_file_resume_checkpoint,
     resume_staging_charge, verify_single_file_resume_checkpoint,

@@ -46,12 +46,22 @@ Every change must uphold:
 - **Dependency & license governance:** All transitive dependencies must remain commercially compatible (`deny.toml`). Audit new dependencies for licensing, advisories, size, and `unsafe` usage.
 - **Observability redaction:** Use structured `tracing` events. Never log private keys, TLS exporter material, SAS codes, file contents, or sensitive paths.
 
+## Execution Continuity & Acceptance Ownership
+
+- Authorization for a milestone or slice covers the implementation, debugging, regression tests, measurements, and verification required for its acceptance.
+- Maintain a persistent acceptance inventory with evidence and outstanding requirements. A passing component test, successful build, or progress report does not complete the assignment. Continue directly to the next authorized requirement.
+- End execution only at complete acceptance, a genuine technical blocker, a necessary owner decision, an actual external execution constraint, or an explicit instruction to stop.
+- If an external constraint ends execution, record the exact repository state, last verified evidence, outstanding requirements, and next executable action.
+- These rules preserve security invariants, architectural boundaries, milestone scope, and all repository mutation authorization.
+
 ## Repository Workflow & CI Resource Governance
 
 - Work directly on local `main` within the approved milestone or slice. Creating a branch, worktree, pull request, or merge commit requires explicit project-owner authorization.
-- Commits, pushes, and hosted CI dispatches or reruns each require explicit project-owner authorization. Local verification and measurements have standing authorization.
-- GitHub Actions workflows use manual dispatch only. Reserve hosted runs for milestone acceptance and necessary native verification. Preserve all existing jobs and coverage.
-- Verify the precise candidate acceptance SHA in hosted CI. If a subsequent fix changes the candidate tree, obtain authorization to verify the revised candidate before claiming native acceptance.
+- Commits, pushes, and merges each require explicit project-owner authorization. Local implementation, verification, and measurements within scope have standing authorization.
+- DropSite is public. Standard GitHub-hosted runners do not consume the owner's private repository compute allowance. Existing production CI dispatches and reruns have standing authorization for approved work. Workflows remain manual and preserve Linux, Windows, and macOS coverage.
+- Own monitoring, diagnosis, remediation, and recorded verification for production CI. Avoid redundant runs on an unchanged candidate. Experimental spike workflows, larger billable runners, and material CI infrastructure changes require separate authorization.
+- Record the exact verified candidate SHA for final native acceptance. Candidate commits and pushes remain separately authorized.
+
 
 ## Cross-Platform Engineering & CI Accountability
 

@@ -261,7 +261,10 @@ fn resume_checkpoint_reopens_and_revalidates_retained_bytes() {
         budgets.snapshot().retained_staging_bytes,
         dropsite_transfers::resume_staging_charge(data.len() as u64).unwrap()
     );
-    let active = claim.into_active(&budgets).unwrap();
+    let active = claim
+        .into_active(&budgets)
+        .ok()
+        .expect("activate verified claim");
     assert_eq!(active.record, checkpoint);
     assert_eq!(budgets.snapshot().retained_staging_bytes, 0);
     assert_eq!(
@@ -340,6 +343,31 @@ fn sender_resume_record_is_confined_durable_and_rejects_duplicate_id() {
         reopened.read(record.commitment.id).unwrap(),
         Some(record.clone())
     );
+    let mut second = record.clone();
+    second.commitment.id = FileResumeId([0x43; 16]);
+    reopened.create(&second).unwrap();
+    let independently_opened = SenderResumeStore::open(profile.path()).unwrap();
+    let mut third = record.clone();
+    third.commitment.id = FileResumeId([0x44; 16]);
+    assert!(matches!(
+        independently_opened.create(&third),
+        Err(TransferError::BudgetExceeded(_))
+    ));
+    assert!(reopened.read(third.commitment.id).unwrap().is_none());
+    reopened.remove(second.commitment.id).unwrap();
+    independently_opened.create(&third).unwrap();
+    independently_opened.remove(third.commitment.id).unwrap();
     reopened.remove(record.commitment.id).unwrap();
     assert_eq!(reopened.read(record.commitment.id).unwrap(), None);
+
+    for index in 0..8 {
+        let mut row = record.clone();
+        row.commitment.id = FileResumeId([index; 16]);
+        row.commitment.receiver = LocalIdentity::generate("another peer").unwrap().device_id();
+        reopened.create(&row).unwrap();
+    }
+    assert!(matches!(
+        independently_opened.create(&record),
+        Err(TransferError::BudgetExceeded(_))
+    ));
 }

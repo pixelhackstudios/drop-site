@@ -120,7 +120,6 @@ pub(crate) async fn persist_commitment(
     commitment: FileResumeCommitment,
     tid: TransferId,
     send: &mut IrohSendStream,
-    cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
 ) -> Result<
     (
         dropsite_transfers::StagedTransfer,
@@ -196,24 +195,51 @@ pub(crate) async fn persist_commitment(
             });
         }
     };
+    Ok((staged, (record, proof)))
+}
+
+pub(crate) async fn acknowledge_commitment(
+    shared: &RuntimeShared,
+    id: dropsite_protocol::file_resume::FileResumeId,
+    send: &mut IrohSendStream,
+    cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
+) -> Result<(), ControlWriteAbort> {
+    let setup_timeout = shared.config.stream_setup_timeout;
     let committed = TransferMessage::Resume(FileResumeFrame {
         version: FILE_RESUME_VERSION,
-        message: FileResumeMessage::Committed {
-            id: record.commitment.id,
-        },
+        message: FileResumeMessage::Committed { id },
     });
-    if let Err(error) = write_control_cancellable(send, &committed, setup_timeout, cancel_rx).await
-    {
-        drop(proof);
-        cleanup_staged_async(shared, recv_root, staged).await;
-        return Err(match error {
-            ControlWriteAbort::Cancelled(reason) => TransferState::Cancelled {
-                reason: format!("{reason:?}"),
-            },
-            ControlWriteAbort::Error(error) => TransferState::Failed {
-                reason: format!("send resume acknowledgement failed: {error}"),
-            },
-        });
+    #[cfg(test)]
+    if shared.config.reset_before_resume_ack {
+        let _ = send.reset(4);
     }
-    Ok((staged, (record, proof)))
+    write_control_cancellable(send, &committed, setup_timeout, cancel_rx).await
+}
+
+/// Release setup state or keep a durable bilateral checkpoint after transport
+/// interruption. An explicit cancellation or protocol failure must discard it.
+pub(crate) async fn end_staged_setup(
+    shared: &Arc<RuntimeShared>,
+    root: Arc<dropsite_transfers::ConfinedReceiveRoot>,
+    staged: dropsite_transfers::StagedTransfer,
+    resume: Option<(SingleFileResumeCheckpoint, ResumeProofFile)>,
+    reservation: dropsite_transfers::StagingSpacePermit,
+    interrupted: bool,
+) {
+    if let Some((record, proof)) = resume {
+        drop(proof);
+        if interrupted {
+            crate::resume_recovery::retain_interrupted(shared, root, staged, record, reservation)
+                .await;
+            return;
+        }
+    }
+    cleanup_staged_async(shared, root, staged).await;
+}
+
+pub(crate) fn write_was_interrupted(abort: &ControlWriteAbort) -> bool {
+    matches!(
+        abort,
+        ControlWriteAbort::Error(crate::CoreError::Transport(_) | crate::CoreError::TimedOut(_))
+    )
 }

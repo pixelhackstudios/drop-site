@@ -33,6 +33,8 @@ pub(crate) const RESUME_TEMP_NAME: &str = "resume.tmp";
 const MAX_RESUME_RECORD_BYTES: usize = 2048;
 const GROUP_BYTES: u64 = 16 * 1024;
 const MAX_REUSABLE_ISLANDS: usize = 31;
+pub const MAX_RESUME_RECORDS_PER_PROFILE: usize = 8;
+pub const MAX_RESUME_RECORDS_PER_PEER: usize = 2;
 /// Stage directory, liveness lock, payload, proof, resume record and temp,
 /// finalization record and temp.
 pub const RESUME_STAGING_OVERHEAD_INODES: u64 = 8;
@@ -121,27 +123,38 @@ impl RetainedResumeClaim {
         }
     }
 
+    /// A failed promotion returns the claim with its lock and reservation intact.
     pub fn into_active(
         self,
         budgets: &ResourceBudgetManager,
-    ) -> Result<ActiveResumeClaim, TransferError> {
-        let payload_permit = budgets.try_acquire_open_file()?;
-        let payload = match open_child_file_rw_nofollow(
-            &self._transfer_dir,
-            crate::STAGED_PAYLOAD_NAME,
-            false,
-            None,
-        )? {
-            OpenRwOutcome::Opened(file) => file,
-            _ => return Err(TransferError::Io("retained resume payload missing".into())),
-        };
-        let proof_permit = budgets.try_acquire_open_file()?;
-        let proof =
-            match open_child_file_rw_nofollow(&self._transfer_dir, RESUME_PROOF_NAME, false, None)?
-            {
+    ) -> Result<ActiveResumeClaim, Box<(Self, TransferError)>> {
+        let opened = (|| {
+            let payload_permit = budgets.try_acquire_open_file()?;
+            let payload = match open_child_file_rw_nofollow(
+                &self._transfer_dir,
+                crate::STAGED_PAYLOAD_NAME,
+                false,
+                None,
+            )? {
+                OpenRwOutcome::Opened(file) => file,
+                _ => return Err(TransferError::Io("retained resume payload missing".into())),
+            };
+            let proof_permit = budgets.try_acquire_open_file()?;
+            let proof = match open_child_file_rw_nofollow(
+                &self._transfer_dir,
+                RESUME_PROOF_NAME,
+                false,
+                None,
+            )? {
                 OpenRwOutcome::Opened(file) => file,
                 _ => return Err(TransferError::Io("retained resume proof missing".into())),
             };
+            Ok((payload, payload_permit, proof, proof_permit))
+        })();
+        let (payload, payload_permit, proof, proof_permit) = match opened {
+            Ok(handles) => handles,
+            Err(error) => return Err(Box::new((self, error))),
+        };
         let Self {
             record,
             _transfer_dir: transfer_dir,

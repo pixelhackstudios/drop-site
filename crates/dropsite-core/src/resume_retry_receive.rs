@@ -87,25 +87,51 @@ pub(crate) async fn receive_retry(
 
     let budgets = shared.budgets.clone();
     let prep = tokio::task::spawn_blocking(move || {
-        let claim = claim.into_active(&budgets)?;
-        let missing = verify_single_file_resume_checkpoint(
-            &claim.staged.transfer_dir,
-            &claim.record,
-            &budgets,
-        );
-        Ok::<_, TransferError>((claim, missing))
+        claim.into_active(&budgets).map(|claim| {
+            let missing = verify_single_file_resume_checkpoint(
+                &claim.staged.transfer_dir,
+                &claim.record,
+                &budgets,
+            );
+            (claim, missing)
+        })
     })
     .await;
-    let Ok(Ok((mut active, missing))) = prep else {
-        finalize_transfer_record(
-            &shared,
-            view,
-            TransferState::Failed {
-                reason: "resume stage could not be opened".into(),
-            },
-        )
-        .await;
-        return Ok(());
+    let (mut active, missing) = match prep {
+        Ok(Ok(active)) => active,
+        failure => {
+            if let Ok(Err(failure)) = failure {
+                let (claim, error) = *failure;
+                tracing::debug!(error = %error, "retained resume activation failed");
+                let mut owned = shared.retained_resumes.lock().await;
+                if crate::resume_recovery::can_retain(&owned, &claim) {
+                    owned.insert(key, claim);
+                } else {
+                    drop(owned);
+                    let result = tokio::task::spawn_blocking(move || claim.discard(&root)).await;
+                    let cleanup_error = match result {
+                        Ok(Ok(())) => None,
+                        Ok(Err(error)) => Some(error.to_string()),
+                        Err(error) => Some(error.to_string()),
+                    };
+                    if let Some(error) = cleanup_error {
+                        crate::transfer_stream_recv_fin::record_staging_cleanup_error(
+                            &shared, &key, error,
+                        )
+                        .await;
+                    }
+                }
+            }
+            finalize_transfer_record(
+                &shared,
+                view,
+                TransferState::Failed {
+                    reason: "resume stage could not be opened".into(),
+                },
+            )
+            .await;
+            return Ok(());
+        }
     };
     let timeout = shared.config.stream_setup_timeout;
     let cancel_flag = Arc::new(AtomicBool::new(false));

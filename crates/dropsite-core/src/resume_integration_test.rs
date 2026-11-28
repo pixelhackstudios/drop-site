@@ -55,6 +55,15 @@ fn trust(profile: &Path, peer: &LocalIdentity) -> Arc<FileTrustStore> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn core_restarts_both_peers_and_repairs_only_missing_file_payload() {
+    interrupted_receive_and_retry(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn core_reconciles_lost_resume_ack_after_bilateral_persistence() {
+    interrupted_receive_and_retry(true).await;
+}
+
+async fn interrupted_receive_and_retry(lose_ack: bool) {
     let alice = tempfile::tempdir().unwrap();
     let bob = tempfile::tempdir().unwrap();
     let alice_id = LocalIdentity::generate("alice").unwrap();
@@ -70,7 +79,9 @@ async fn core_restarts_both_peers_and_repairs_only_missing_file_payload() {
     let sender = start_core_with_config(alice_id, alice_trust.clone(), sender_config)
         .await
         .unwrap();
-    let receiver = start_core_with_config(bob_id, bob_trust.clone(), config(bob.path()))
+    let mut receiver_config = config(bob.path());
+    receiver_config.reset_before_resume_ack = lose_ack;
+    let receiver = start_core_with_config(bob_id, bob_trust.clone(), receiver_config)
         .await
         .unwrap();
 
@@ -115,21 +126,28 @@ async fn core_restarts_both_peers_and_repairs_only_missing_file_payload() {
             .await
             .accepted
     );
-    until("checkpoint", || {
-        assert!(
-            receiver.snapshot().terminal_transfers.is_empty(),
-            "receiver terminal: {:?}; sender terminal: {:?}",
-            receiver.snapshot().terminal_transfers,
-            sender.snapshot().terminal_transfers
-        );
-        receiver
-            .snapshot()
-            .active_transfers
-            .get(&offered)
-            .filter(|v| v.bytes_transferred >= 5 * 1024 * 1024)
-            .map(|_| ())
-    })
-    .await;
+    if lose_ack {
+        until("sender observed lost ACK", || {
+            sender.snapshot().terminal_transfers.back().cloned()
+        })
+        .await;
+    } else {
+        until("checkpoint", || {
+            assert!(
+                receiver.snapshot().terminal_transfers.is_empty(),
+                "receiver terminal: {:?}; sender terminal: {:?}",
+                receiver.snapshot().terminal_transfers,
+                sender.snapshot().terminal_transfers
+            );
+            receiver
+                .snapshot()
+                .active_transfers
+                .get(&offered)
+                .filter(|v| v.bytes_transferred >= 5 * 1024 * 1024)
+                .map(|_| ())
+        })
+        .await;
+    }
     sender.shutdown().await;
     let sender_runtime = Arc::downgrade(&sender.shared_for_test());
     drop(sender);
@@ -154,7 +172,11 @@ async fn core_restarts_both_peers_and_repairs_only_missing_file_payload() {
         .expect("live retained checkpoint")
         .record
         .clone();
-    assert!(record.checkpointed_prefix >= 4 * 1024 * 1024);
+    if lose_ack {
+        assert_eq!(record.checkpointed_prefix, 0);
+    } else {
+        assert!(record.checkpointed_prefix >= 4 * 1024 * 1024);
+    }
     assert!(record.checkpointed_prefix < payload.len() as u64);
     let id = record.commitment.id;
     drop(claims);
@@ -182,6 +204,43 @@ async fn core_restarts_both_peers_and_repairs_only_missing_file_payload() {
     .await
     .unwrap();
     assert_eq!(receiver.retained_resume_count().await, 1);
+    if !lose_ack {
+        let runtime = receiver.shared_for_test();
+        let reserved = receiver.budget_snapshot().reserved_staging_bytes;
+        let mut permits = Vec::new();
+        while let Ok(permit) = runtime.budgets.try_acquire_open_file() {
+            permits.push(permit);
+        }
+        let ticket = receiver.snapshot().connection_ticket;
+        let failed = sender.retry_file(&ticket, id).await;
+        assert!(!matches!(failed, Ok(TransferState::Completed { .. })));
+        until("failed retry terminal", || {
+            receiver.snapshot().terminal_transfers.back().cloned()
+        })
+        .await;
+        assert_eq!(receiver.retained_resume_count().await, 1);
+        assert_eq!(receiver.budget_snapshot().reserved_staging_bytes, reserved);
+        drop(permits);
+
+        let stage = bob
+            .path()
+            .join("receive/.dropsite-staging")
+            .join(&record.staging_key);
+        for (index, file) in ["payload.part", "proof.part"].into_iter().enumerate() {
+            let original = stage.join(file);
+            let parked = stage.join("parked");
+            std::fs::rename(&original, &parked).unwrap();
+            let failed = sender.retry_file(&ticket, id).await;
+            assert!(!matches!(failed, Ok(TransferState::Completed { .. })));
+            until("failed reopen terminal", || {
+                (receiver.snapshot().terminal_transfers.len() == index + 2).then_some(())
+            })
+            .await;
+            assert_eq!(receiver.retained_resume_count().await, 1);
+            assert_eq!(receiver.budget_snapshot().reserved_staging_bytes, reserved);
+            std::fs::rename(parked, original).unwrap();
+        }
+    }
     let state = sender
         .retry_file(&receiver.snapshot().connection_ticket, id)
         .await
@@ -195,7 +254,12 @@ async fn core_restarts_both_peers_and_repairs_only_missing_file_payload() {
         payload
     );
     let terminal = until("retry terminal", || {
-        receiver.snapshot().terminal_transfers.back().cloned()
+        receiver
+            .snapshot()
+            .terminal_transfers
+            .back()
+            .filter(|record| matches!(record.view.state, TransferState::Completed { .. }))
+            .cloned()
     })
     .await;
     assert_eq!(
