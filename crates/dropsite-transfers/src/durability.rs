@@ -75,6 +75,10 @@ pub struct FinalizeFaultHooks {
     #[doc(hidden)]
     pub simulate_crash_before_rename: bool,
     pub simulate_crash_after_rename: bool,
+    #[doc(hidden)]
+    pub simulate_panic_before_rename: bool,
+    #[doc(hidden)]
+    pub simulate_panic_after_rename: bool,
     pub simulate_post_rename_sync_failure: bool,
     pub simulate_post_rename_verify_failure: bool,
     pub pre_rename_delay_ms: u64,

@@ -3,76 +3,24 @@ use std::time::Duration;
 
 use dropsite_identity::DeviceId;
 use dropsite_protocol::{
-    ErrorCode, FolderCancel, FolderErrorFrame, FolderMessage, FolderReject,
-    MAX_CONTROL_FRAME_BYTES, ProtocolError, ReceiverFolderFsm, SenderFolderFsm,
-    TransferCancelReason, TransferId, TransferRejectReason, decode_canonical_bounded,
+    ErrorCode, FolderCancel, FolderErrorFrame, FolderMessage, FolderReject, ReceiverFolderFsm,
+    SenderFolderFsm, TransferCancelReason, TransferId, TransferRejectReason,
 };
 use dropsite_transfers::{
     ConfinedReceiveRoot, StagedFolderTransfer, TransferDataSource, TransferError,
 };
-use dropsite_transport::{IrohRecvStream, IrohSendStream, TransportError};
+use dropsite_transport::IrohRecvStream;
 
 use crate::CoreError;
 use crate::engine::RuntimeShared;
+use crate::folder_wire::is_budget_error;
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::TransferState;
 use crate::transfer_stream_recv_fin::record_staging_cleanup_error;
-use crate::wire::write_cbor_frame_with_timeout;
 
-/// Cancellation-safe canonical CBOR control reader for `STREAM_KIND_FOLDER_CONTROL` (`0x06`).
-pub(crate) struct FolderControlFrameReader {
-    recv: IrohRecvStream,
-    max_bytes: usize,
-    len_buf: [u8; 4],
-    len_read: usize,
-    body_buf: Vec<u8>,
-    body_read: usize,
-}
-
-impl FolderControlFrameReader {
-    pub fn new(recv: IrohRecvStream, max_bytes: usize) -> Self {
-        Self { recv, max_bytes, len_buf: [0; 4], len_read: 0, body_buf: Vec::new(), body_read: 0 }
-    }
-
-    pub async fn next_frame(&mut self) -> Result<FolderMessage, CoreError> {
-        while self.len_read < 4 {
-            match self.recv.read(&mut self.len_buf[self.len_read..]).await? {
-                Some(0) | None => {
-                    return Err(TransportError::Stream("folder control stream closed (EOF)".into()).into());
-                }
-                Some(n) => self.len_read += n,
-            }
-        }
-        let body_len = u32::from_be_bytes(self.len_buf) as usize;
-        if body_len == 0 || body_len > self.max_bytes {
-            self.len_read = 0;
-            return Err(ProtocolError::FrameTooLarge { actual: body_len, limit: self.max_bytes }.into());
-        }
-        if self.body_buf.len() != body_len {
-            self.body_buf.resize(body_len, 0);
-            self.body_read = 0;
-        }
-        while self.body_read < body_len {
-            match self.recv.read(&mut self.body_buf[self.body_read..]).await? {
-                Some(0) | None => {
-                    return Err(TransportError::Stream("folder control stream truncated mid-frame".into()).into());
-                }
-                Some(n) => self.body_read += n,
-            }
-        }
-        let decoded: FolderMessage = decode_canonical_bounded(&self.body_buf, self.max_bytes)?;
-        self.len_read = 0;
-        self.body_read = 0;
-        self.body_buf.clear();
-        Ok(decoded)
-    }
-
-    pub async fn next_frame_with_timeout(&mut self, deadline: Duration) -> Result<FolderMessage, CoreError> {
-        tokio::time::timeout(deadline, self.next_frame())
-            .await
-            .map_err(|_| CoreError::TimedOut("read folder control frame timed out".into()))?
-    }
-}
+pub(crate) use crate::folder_wire::{
+    BudgetedFolderFrame, FolderControlFrameReader, FolderControlFrameWriter,
+};
 
 /// `TransferDataSource` replaying `[u32 len][FolderDataHeader]` bytes before streaming `IrohRecvStream`.
 pub(crate) struct PrefixedIrohTransferSource<'a> {
@@ -95,54 +43,55 @@ impl TransferDataSource for PrefixedIrohTransferSource<'_> {
             self.pos += take;
             return Ok(Some(take));
         }
-        self.recv.read(buf).await.map_err(|e| TransferError::Io(format!("folder transport recv failed: {e}")))
+        self.recv
+            .read(buf)
+            .await
+            .map_err(|e| TransferError::Io(format!("folder transport recv failed: {e}")))
     }
 }
 
 pub(crate) async fn send_folder_reject(
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     transfer_id: TransferId,
     reason: TransferRejectReason,
     timeout: Duration,
 ) {
     let msg = FolderMessage::Reject(FolderReject { transfer_id, reason });
-    let _ = write_cbor_frame_with_timeout(send, &msg, MAX_CONTROL_FRAME_BYTES, timeout).await;
-    let _ = send.finish();
-    let _ = tokio::time::timeout(Duration::from_millis(250), send.wait_acknowledged()).await;
+    send.write_terminal_and_finish(&msg, timeout).await;
 }
 
 pub(crate) async fn send_folder_cancel(
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     transfer_id: TransferId,
     reason: TransferCancelReason,
     timeout: Duration,
 ) {
     let msg = FolderMessage::Cancel(FolderCancel { transfer_id, reason });
-    let _ = write_cbor_frame_with_timeout(send, &msg, MAX_CONTROL_FRAME_BYTES, timeout).await;
-    let _ = send.finish();
-    let _ = tokio::time::timeout(Duration::from_millis(250), send.wait_acknowledged()).await;
+    send.write_terminal_and_finish(&msg, timeout).await;
 }
 
 pub(crate) async fn send_folder_protocol_error(
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     transfer_id: Option<TransferId>,
     code: ErrorCode,
     detail: &str,
     timeout: Duration,
 ) {
     let err = FolderMessage::Error(FolderErrorFrame { transfer_id, code, detail: detail.into() });
-    let _ = write_cbor_frame_with_timeout(send, &err, MAX_CONTROL_FRAME_BYTES, timeout).await;
-    let _ = send.finish();
-    let _ = tokio::time::timeout(Duration::from_millis(250), send.wait_acknowledged()).await;
+    send.write_terminal_and_finish(&err, timeout).await;
 }
 
 pub(crate) async fn classify_folder_read_error(
     err: CoreError,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     tid: TransferId,
     timeout: Duration,
     context: &str,
 ) -> TransferState {
+    if is_budget_error(&err) {
+        send_folder_cancel(send, tid, TransferCancelReason::ResourceLimit, timeout).await;
+        return TransferState::Cancelled { reason: format!("ResourceLimit during {context}: {err}") };
+    }
     match err {
         CoreError::Protocol(e) => {
             send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "malformed folder control frame", timeout).await;
@@ -156,7 +105,7 @@ pub(crate) async fn classify_folder_read_error(
 pub(crate) async fn handle_terminal_or_bad_folder_recv_msg(
     fsm: &mut ReceiverFolderFsm,
     msg: &FolderMessage,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     tid: TransferId,
     timeout: Duration,
     phase: &str,
@@ -190,7 +139,7 @@ pub(crate) async fn handle_terminal_or_bad_folder_recv_msg(
 pub(crate) async fn handle_terminal_or_bad_folder_sender_msg(
     fsm: &mut SenderFolderFsm,
     msg: &FolderMessage,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     tid: TransferId,
     timeout: Duration,
     phase: &str,
@@ -225,7 +174,7 @@ pub(crate) async fn check_folder_auth_or_cancel(
     shared: &Arc<RuntimeShared>,
     local_id: u64,
     peer_id: DeviceId,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     tid: TransferId,
     timeout: Duration,
 ) -> Option<TransferState> {

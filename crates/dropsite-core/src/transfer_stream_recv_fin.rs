@@ -142,14 +142,34 @@ pub(crate) async fn run_receiver_finalize(
             TransferState::Cancelled { reason: format!("{reason:?}") }
         }
         Ok(Err(e)) => {
-            cleanup_staging_async(shared, recv_root, staging_key).await;
-            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
-            TransferState::Failed { reason: format!("finalization failed: {e}") }
+            let err_desc = format!("finalization failed: {e}");
+            match crate::folder_stream_recv_fin::recover_after_finalize_failure_async(
+                shared, recv_root, staging_key, view.file_name.clone(), err_desc.clone(),
+            ).await {
+                crate::folder_stream_recv_fin::FinalizeFailureRecovery::ConfirmedPreCommit => {
+                    send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+                    TransferState::Failed { reason: err_desc }
+                }
+                crate::folder_stream_recv_fin::FinalizeFailureRecovery::PreserveAsUncertain { final_name, reason } => {
+                    let _ = send.reset(9);
+                    TransferState::FinalizedDurabilityUncertain { final_name, reason }
+                }
+            }
         }
         Err(e) => {
-            cleanup_staging_async(shared, recv_root, staging_key).await;
-            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
-            TransferState::Failed { reason: format!("finalization worker panicked: {e}") }
+            let err_desc = format!("finalization worker panicked: {e}");
+            match crate::folder_stream_recv_fin::recover_after_finalize_failure_async(
+                shared, recv_root, staging_key, view.file_name.clone(), err_desc.clone(),
+            ).await {
+                crate::folder_stream_recv_fin::FinalizeFailureRecovery::ConfirmedPreCommit => {
+                    send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+                    TransferState::Failed { reason: err_desc }
+                }
+                crate::folder_stream_recv_fin::FinalizeFailureRecovery::PreserveAsUncertain { final_name, reason } => {
+                    let _ = send.reset(9);
+                    TransferState::FinalizedDurabilityUncertain { final_name, reason }
+                }
+            }
         }
     }
 }

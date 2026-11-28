@@ -6,10 +6,10 @@ use dropsite_protocol::{
     TransferCancelReason, TransferRejectReason,
 };
 use dropsite_transfers::{
-    ConfinedReceiveRoot, PendingOfferPermit, StreamAdmissionPermit, TransferError,
-    ValidatedFolderOffer, folder_estimated_staging_bytes, folder_required_inodes, same_filesystem,
+    PendingOfferPermit, StreamAdmissionPermit, TransferError, ValidatedFolderOffer,
+    folder_estimated_staging_bytes, folder_required_inodes, same_filesystem,
 };
-use dropsite_transport::{IrohRecvStream, IrohSendStream};
+use dropsite_transport::IrohRecvStream;
 use rand::RngCore;
 use rand::rngs::OsRng;
 use tokio::sync::watch;
@@ -17,12 +17,12 @@ use tokio::sync::watch;
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::folder_inbound_stage::{receive_and_decode_manifest, stage_manifest_directories};
 use crate::folder_io::{
-    FolderControlFrameReader, check_folder_auth_or_cancel, cleanup_staged_folder_async,
-    send_folder_cancel, send_folder_reject,
+    FolderControlFrameReader, FolderControlFrameWriter, check_folder_auth_or_cancel,
+    cleanup_staged_folder_async, send_folder_cancel, send_folder_reject,
 };
 use crate::folder_stream_recv::run_folder_receiver_streaming;
 use crate::state::CoreEvent;
-use crate::transfer_io::{ControlWriteAbort, publish_transfer_state, write_control_cancellable};
+use crate::transfer_io::{ControlWriteAbort, publish_transfer_state};
 use crate::transfer_registry::{IncomingDataStream, RegisterError};
 use crate::transfer_state::{TransferKind, TransferState, TransferView, WireTransferKey};
 use crate::wire::{VerifiedPeerSession, read_framed_prefix_and_canonical_with_timeout};
@@ -35,7 +35,7 @@ pub(crate) async fn run_post_consent_folder_receiver(
     fsm: &mut ReceiverFolderFsm,
     view: &mut TransferView,
     pending_permit: PendingOfferPermit,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     ctrl_rx: &mut FolderControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
 ) -> TransferState {
@@ -101,7 +101,7 @@ pub(crate) async fn run_post_consent_folder_receiver(
     let Ok(accept) = fsm.on_local_accept() else {
         return TransferState::Failed { reason: "invalid folder accept state".into() };
     };
-    if let Err(abort) = write_control_cancellable(send, &FolderMessage::Accept(accept), setup_timeout, cancel_rx).await {
+    if let Err(abort) = send.write_cbor_cancellable(&FolderMessage::Accept(accept), setup_timeout, cancel_rx).await {
         return match abort {
             ControlWriteAbort::Cancelled(r) => TransferState::Cancelled { reason: format!("{r:?}") },
             ControlWriteAbort::Error(e) => TransferState::Failed { reason: format!("send FolderAccept failed: {e}") },
@@ -128,6 +128,20 @@ pub(crate) async fn run_post_consent_folder_receiver(
         return term;
     }
 
+    // P1-02: Reuse Core's process-shared ConfinedReceiveRoot so EmergencyCleanupAllowance and
+    // persistent handles remain aggregate-bounded across all concurrent transfers and recovery.
+    let recv_root = match shared.get_or_open_receive_root().await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+            return TransferState::Failed { reason: "receive_dir not configured".into() };
+        }
+        Err(e) => {
+            send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+            return TransferState::Failed { reason: format!("open receive root failed: {e}") };
+        }
+    };
+
     let (Ok(td_permit), Ok(tree_permit), Ok(lock_permit)) = (
         shared.budgets.try_acquire_open_file(),
         shared.budgets.try_acquire_open_file(),
@@ -141,17 +155,13 @@ pub(crate) async fn run_post_consent_folder_receiver(
     let staging_key = hex::encode(key_bytes);
 
     let stage_open = tokio::task::spawn_blocking({
-        let dir = receive_dir.clone();
+        let root_c = recv_root.clone();
         let sk = staging_key.clone();
-        move || {
-            let root = Arc::new(ConfinedReceiveRoot::open(&dir)?);
-            let staged = root.create_staged_folder_transfer(&sk, td_permit, tree_permit, lock_permit)?;
-            Ok::<_, TransferError>((root, staged))
-        }
+        move || root_c.create_staged_folder_transfer(&sk, td_permit, tree_permit, lock_permit)
     })
     .await;
-    let (recv_root, staged) = match stage_open {
-        Ok(Ok(pair)) => pair,
+    let staged = match stage_open {
+        Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
             return TransferState::Failed { reason: format!("folder staging setup failed: {e}") };
@@ -164,7 +174,7 @@ pub(crate) async fn run_post_consent_folder_receiver(
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let staged = match stage_manifest_directories(
-        shared, &recv_root, staged, &manifest, fsm, tid, send, ctrl_rx, cancel_rx, &cancel_flag,
+        shared, &recv_root, staged, &manifest, fsm, view, tid, send, ctrl_rx, cancel_rx, &cancel_flag,
     )
     .await
     {
@@ -177,7 +187,7 @@ pub(crate) async fn run_post_consent_folder_receiver(
         cleanup_staged_folder_async(shared, recv_root, staged).await;
         return TransferState::Failed { reason: "invalid folder receiver start transition".into() };
     };
-    if let Err(abort) = write_control_cancellable(send, &FolderMessage::Start(start), setup_timeout, cancel_rx).await {
+    if let Err(abort) = send.write_cbor_cancellable(&FolderMessage::Start(start), setup_timeout, cancel_rx).await {
         cleanup_staged_folder_async(shared, recv_root, staged).await;
         return match abort {
             ControlWriteAbort::Cancelled(r) => TransferState::Cancelled { reason: format!("{r:?}") },

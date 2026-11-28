@@ -10,25 +10,26 @@ use dropsite_transfers::{
     BlockingIoTracker, FolderSendProgress, SENDER_STREAM_BUFFER_BYTES, ScannedFolderPlan,
     TransferError, stream_send_folder_verified,
 };
-use dropsite_transport::{IrohConnection, IrohSendStream};
+use dropsite_transport::IrohConnection;
 use tokio::sync::watch;
 
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::folder_io::{
-    FolderControlFrameReader, classify_folder_read_error, handle_terminal_or_bad_folder_sender_msg,
-    send_folder_cancel,
+    FolderControlFrameReader, FolderControlFrameWriter, classify_folder_read_error,
+    handle_terminal_or_bad_folder_sender_msg, send_folder_cancel,
 };
 use crate::folder_outbound_active::await_folder_sender_complete;
 use crate::transfer_io::{
     ControlWriteAbort, IrohTransferSink, PREPARE_HEARTBEAT_INTERVAL, PROGRESS_COALESCE_INTERVAL,
-    ProgressCoalescer, open_uni_with_timeout, publish_transfer_state, write_control_cancellable,
+    ProgressCoalescer, open_uni_with_timeout, publish_transfer_state,
 };
 use crate::transfer_state::{TransferState, TransferView};
 use crate::wire::write_stream_kind_with_timeout;
 
 /// Open `STREAM_KIND_FOLDER_DATA` (`0x07`), stream verified files via `stream_send_folder_verified`
-/// with torn-read-free `FolderPrepareProgress` + `FolderAuditProgress` liveness heartbeats and
-/// coalesced progress, join all blocking workers on cancel/error (`P1-15`), then await `FolderComplete`.
+/// with seqlock-coherent `FolderPrepareProgress` (`P2-3`) + `FolderAuditProgress` liveness
+/// heartbeats and coalesced progress, join all blocking workers on cancel/error, then await
+/// `FolderComplete`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_folder_sender_streaming(
     shared: &Arc<RuntimeShared>,
@@ -37,7 +38,7 @@ pub(crate) async fn run_folder_sender_streaming(
     fsm: &mut SenderFolderFsm,
     view: &mut TransferView,
     tid: TransferId,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     ctrl_rx: &mut FolderControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
 ) -> TransferState {
@@ -63,10 +64,7 @@ pub(crate) async fn run_folder_sender_streaming(
 
     let cancel_flag = Arc::new(AtomicBool::new(false));
     let progress = FolderSendProgress::default();
-    let payload_sent = progress.payload_bytes_sent.clone();
-    let prep_idx = progress.prep_entry_index.clone();
-    let prep_hashed = progress.prep_file_hashed_bytes.clone();
-    let audited_cnt = progress.entries_audited.clone();
+    let progress_reader = progress.clone_handles();
 
     let mut coalescer = ProgressCoalescer::new();
     let mut prog_tick = tokio::time::interval(PROGRESS_COALESCE_INTERVAL);
@@ -75,11 +73,8 @@ pub(crate) async fn run_folder_sender_streaming(
     hb_tick.tick().await;
 
     let mut last_sent = 0u64;
-    let mut last_prep_tick = (0u64, 0u64);
+    let mut last_prep_tick: Option<(u64, u64)> = None;
     let mut last_activity_at = Instant::now();
-    // Torn-read guard across independent `(prep_entry_index, prep_file_hashed_bytes)` atomics:
-    // only emit `FolderPrepareProgress` after observing strictly advancing bytes on the same index.
-    let mut observed_prep: Option<(u64, u64)> = None;
     let mut last_sent_prep: Option<(u64, u64)> = None;
     let mut last_sent_audited = 0u64;
     let mut audit_started = false;
@@ -121,8 +116,8 @@ pub(crate) async fn run_folder_sender_streaming(
                         Err(TransferState::Cancelled { reason: format!("{reason:?}") })
                     }
                     Err(e) => {
-                        if let Ok(m) = ctrl_rx.next_frame_with_timeout(Duration::from_millis(400)).await {
-                            Err(handle_terminal_or_bad_folder_sender_msg(fsm, &m, send, tid, setup_timeout, "Streaming").await)
+                        if let Ok(f) = ctrl_rx.next_frame_with_timeout(Duration::from_millis(400)).await {
+                            Err(handle_terminal_or_bad_folder_sender_msg(fsm, &f.msg, send, tid, setup_timeout, "Streaming").await)
                         } else {
                             send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
                             Err(TransferState::Failed { reason: format!("folder streaming send error: {e}") })
@@ -132,18 +127,19 @@ pub(crate) async fn run_folder_sender_streaming(
                 remote = ctrl_rx.next_frame() => {
                     cancel_flag.store(true, Ordering::SeqCst);
                     break Err(match remote {
-                        Ok(m) => handle_terminal_or_bad_folder_sender_msg(fsm, &m, send, tid, setup_timeout, "Streaming").await,
+                        Ok(f) => handle_terminal_or_bad_folder_sender_msg(fsm, &f.msg, send, tid, setup_timeout, "Streaming").await,
                         Err(e) => classify_folder_read_error(e, send, tid, setup_timeout, "Streaming").await,
                     });
                 }
                 _ = prog_tick.tick() => {
-                    let cur = payload_sent.load(Ordering::Relaxed);
-                    let cur_prep = (prep_idx.load(Ordering::Relaxed), prep_hashed.load(Ordering::Relaxed));
+                    let cur = progress_reader.payload_bytes_sent.load(Ordering::Relaxed);
+                    let cur_prep = progress_reader.snapshot_prep();
+                    let cur_aud = progress_reader.entries_audited.load(Ordering::Relaxed);
                     if cur > last_sent {
                         last_sent = cur;
                         last_activity_at = Instant::now();
                         coalescer.maybe_emit(shared, view, cur).await;
-                    } else if cur_prep != last_prep_tick || audited_cnt.load(Ordering::Relaxed) > last_sent_audited {
+                    } else if (cur_prep.is_some() && cur_prep != last_prep_tick) || cur_aud > last_sent_audited {
                         last_prep_tick = cur_prep;
                         last_activity_at = Instant::now();
                     } else if last_activity_at.elapsed() >= idle_timeout {
@@ -153,57 +149,50 @@ pub(crate) async fn run_folder_sender_streaming(
                     }
                 }
                 _ = hb_tick.tick() => {
-                    let cur_audited = audited_cnt.load(Ordering::Relaxed).min(total_entries);
+                    let cur_audited = progress_reader.entries_audited.load(Ordering::Relaxed).min(total_entries);
                     if cur_audited > last_sent_audited {
                         audit_started = true;
                         last_sent_audited = cur_audited;
                         last_activity_at = Instant::now();
+                        view.entries_audited = cur_audited;
+                        mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
                         let msg = FolderMessage::AuditProgress(FolderAuditProgress {
                             transfer_id: tid,
                             entries_audited: cur_audited,
                         });
-                        if let Err(abort) = write_control_cancellable(send, &msg, setup_timeout, cancel_rx).await {
+                        if let Err(abort) = send.write_cbor_cancellable(&msg, setup_timeout, cancel_rx).await {
                             cancel_flag.store(true, Ordering::SeqCst);
                             break Err(map_write_abort(abort, "AuditProgress"));
                         }
-                    } else if !audit_started {
-                        let idx1 = prep_idx.load(Ordering::Relaxed);
-                        let hashed = prep_hashed.load(Ordering::Relaxed);
-                        let idx2 = prep_idx.load(Ordering::Relaxed);
-                        if idx1 == idx2
-                            && let Some(entry) = plan.files().get(idx1 as usize)
-                        {
-                            let clamped = hashed.min(entry.size);
-                            if let Some((prev_obs_idx, prev_obs_b)) = observed_prep
-                                && prev_obs_idx == idx1
-                                && clamped > prev_obs_b
-                            {
-                                let can_send = match last_sent_prep {
-                                    Some((li, _)) if idx1 < li => false,
-                                    Some((li, lb)) if idx1 == li => {
-                                        clamped > lb
-                                            && ((clamped - lb) >= MIN_PREPARE_PROGRESS_STEP_BYTES
-                                                || clamped == entry.size)
-                                    }
-                                    _ => clamped >= MIN_PREPARE_PROGRESS_STEP_BYTES || clamped == entry.size,
-                                };
-                                if can_send {
-                                    last_sent_prep = Some((idx1, clamped));
-                                    last_activity_at = Instant::now();
-                                    view.bytes_prepared = clamped;
-                                    mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
-                                    let msg = FolderMessage::PrepareProgress(FolderPrepareProgress {
-                                        transfer_id: tid,
-                                        entry_index: idx1,
-                                        file_hashed_bytes: clamped,
-                                    });
-                                    if let Err(abort) = write_control_cancellable(send, &msg, setup_timeout, cancel_rx).await {
-                                        cancel_flag.store(true, Ordering::SeqCst);
-                                        break Err(map_write_abort(abort, "PrepareProgress"));
-                                    }
-                                }
+                    } else if !audit_started
+                        && let Some((idx, hashed)) = progress_reader.snapshot_prep()
+                        && let Some(entry) = plan.files().get(idx as usize)
+                    {
+                        let clamped = hashed.min(entry.size);
+                        let can_send = match last_sent_prep {
+                            Some((li, _)) if idx < li => false,
+                            Some((li, lb)) if idx == li => {
+                                clamped > lb
+                                    && ((clamped - lb) >= MIN_PREPARE_PROGRESS_STEP_BYTES
+                                        || clamped == entry.size)
                             }
-                            observed_prep = Some((idx1, clamped));
+                            _ => clamped >= MIN_PREPARE_PROGRESS_STEP_BYTES || clamped == entry.size,
+                        };
+                        if can_send {
+                            last_sent_prep = Some((idx, clamped));
+                            last_activity_at = Instant::now();
+                            view.prep_entry_index = Some(idx);
+                            view.bytes_prepared = clamped;
+                            mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
+                            let msg = FolderMessage::PrepareProgress(FolderPrepareProgress {
+                                transfer_id: tid,
+                                entry_index: idx,
+                                file_hashed_bytes: clamped,
+                            });
+                            if let Err(abort) = send.write_cbor_cancellable(&msg, setup_timeout, cancel_rx).await {
+                                cancel_flag.store(true, Ordering::SeqCst);
+                                break Err(map_write_abort(abort, "PrepareProgress"));
+                            }
                         }
                     }
                 }
@@ -219,7 +208,6 @@ pub(crate) async fn run_folder_sender_streaming(
             if let Some(reason) = local_cancel {
                 send_folder_cancel(send, tid, reason, setup_timeout).await;
             }
-            // `P1-15`: Wait for any in-flight blocking read/prep/audit worker BEFORE reporting terminal!
             io_tracker.wait_idle().await;
             return term_state;
         }

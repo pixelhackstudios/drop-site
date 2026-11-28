@@ -15,8 +15,15 @@ use crate::state::{CommandResult, CoreEvent};
 use crate::transfer_outbound::allocate_local_transfer_id;
 use crate::transfer_state::{TransferDirection, TransferKind, TransferState, TransferView};
 
-/// Handle `CoreCommand::SendFolder` with immediate root precheck, Core-owned `local_id`,
-/// and full cancellation support across scanning, dialing, handshake, and streaming (`P1-05`).
+/// Handle `CoreCommand::SendFolder` with explicit pre-spawn outbound admission control (`P1-04`),
+/// immediate root precheck, Core-owned `local_id`, and full cancellation support across scanning,
+/// dialing, handshake, and streaming.
+///
+/// Pre-authentication revocation policy (`P1-04`): `ConnectionTicket` carries only the transport
+/// principal, not an authenticated `DeviceId` (Principle 2). Therefore `peer_device_id` remains
+/// unset during pre-authentication scanning, local cancel by `local_id` interrupts scanning
+/// immediately, and `RevokeTrust` for the target peer is enforced atomically right after
+/// `IdentityHandshake` via `attach_outbound_wire_if_trusted` BEFORE any `FolderOffer` is sent.
 pub(crate) async fn handle_send_folder_command(
     shared: Arc<RuntimeShared>,
     id: u64,
@@ -32,9 +39,7 @@ pub(crate) async fn handle_send_folder_command(
     }
     let parsed_ticket = match ConnectionTicket::decode_string(&ticket) {
         Ok(t) => t,
-        Err(e) => {
-            return CommandResult { command_id: id, accepted: false, message: e.to_string() };
-        }
+        Err(e) => return CommandResult { command_id: id, accepted: false, message: e.to_string() },
     };
     let Some(raw_name) = source_path.file_name().and_then(|s| s.to_str()).map(str::to_owned) else {
         return CommandResult {
@@ -45,10 +50,14 @@ pub(crate) async fn handle_send_folder_command(
     };
     let root_name = match ValidatedFileName::parse(&raw_name) {
         Ok(v) => v,
-        Err(e) => {
-            return CommandResult { command_id: id, accepted: false, message: e.to_string() };
-        }
+        Err(e) => return CommandResult { command_id: id, accepted: false, message: e.to_string() },
     };
+    // P1-04: Enforce bounded outbound preparation admission BEFORE spawning any probe or scan!
+    let prep_permit = match shared.budgets.try_acquire_outbound_preparation() {
+        Ok(p) => p,
+        Err(e) => return CommandResult { command_id: id, accepted: false, message: e.to_string() },
+    };
+
     let probe_path = source_path.clone();
     let probe = tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&probe_path) {
         Ok(m) if m.file_type().is_symlink() => Err("source folder root must not be a symlink".to_owned()),
@@ -86,8 +95,13 @@ pub(crate) async fn handle_send_folder_command(
         file_count: None,
         dir_count: None,
         manifest_bytes: None,
+        manifest_bytes_transferred: 0,
+        dirs_staged: 0,
+        prep_entry_index: None,
         bytes_prepared: 0,
         bytes_transferred: 0,
+        entries_audited: 0,
+        dirs_synced: 0,
         state: TransferState::Preparing,
         bao_root_hex: None,
         durability: None,
@@ -110,7 +124,16 @@ pub(crate) async fn handle_send_folder_command(
 
     let s = shared.clone();
     tokio::spawn(async move {
-        run_outbound_folder_transfer(s, parsed_ticket, source_path, transfer_id, view, cancel_rx).await;
+        run_outbound_folder_transfer(
+            s,
+            parsed_ticket,
+            source_path,
+            transfer_id,
+            view,
+            prep_permit,
+            cancel_rx,
+        )
+        .await;
     });
     CommandResult {
         command_id: id,

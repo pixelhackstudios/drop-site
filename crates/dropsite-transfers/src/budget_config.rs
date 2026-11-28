@@ -41,6 +41,7 @@ pub struct TransferBudgetConfig {
     pub max_pre_offer_streams_per_peer: usize,
     pub max_pending_offers: usize,
     pub max_pending_offers_per_peer: usize,
+    pub max_outbound_preparations: usize,
     pub max_concurrent_transfers: usize,
     pub max_stream_buffer_bytes: usize,
     /// Hard aggregate cap for staging disk reservations (0 = bounded only by `min_free_space_bytes`).
@@ -68,6 +69,7 @@ impl Default for TransferBudgetConfig {
             max_pre_offer_streams_per_peer: 8,
             max_pending_offers: 16,
             max_pending_offers_per_peer: 4,
+            max_outbound_preparations: 4,
             max_concurrent_transfers: 4,
             max_stream_buffer_bytes: 16 * 1024 * 1024,
             max_staging_bytes: 0,
@@ -89,6 +91,7 @@ pub struct BudgetSnapshot {
     pub active_connections: usize,
     pub active_pre_offer_streams: usize,
     pub active_pending_offers: usize,
+    pub active_outbound_preparations: usize,
     pub active_transfers: usize,
     pub reserved_buffer_bytes: usize,
     pub reserved_staging_bytes: u64,

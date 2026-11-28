@@ -54,8 +54,8 @@ pub use budget::{
     DEFAULT_MAX_FOLDER_ENTRIES, DEFAULT_MAX_MANIFEST_BYTES, DEFAULT_MAX_MANIFEST_MEMORY_BYTES,
     DEFAULT_MIN_FREE_INODES, FOLDER_STAGING_OVERHEAD_INODES, HashWorkerPermit,
     MAX_CLEANUP_HANDLES_PER_OP, METADATA_OVERHEAD_BYTES_PER_ENTRY, ManifestMemoryPermit,
-    OUTBOARD_TEMP_INODES, OpenFilePermit, OutboardSpacePermit, PERSISTENT_RECEIVE_ROOT_HANDLES,
-    PendingOfferPermit, ResourceBudgetManager, SINGLE_FILE_STAGING_OVERHEAD_INODES,
+    OUTBOARD_TEMP_INODES, OpenFilePermit, OutboundPrepPermit, OutboardSpacePermit,
+    PERSISTENT_RECEIVE_ROOT_HANDLES, PendingOfferPermit, ResourceBudgetManager, SINGLE_FILE_STAGING_OVERHEAD_INODES,
     StagingSpacePermit, StreamAdmissionPermit, TransferBudgetConfig,
     folder_estimated_staging_bytes, folder_required_inodes,
 };
@@ -98,7 +98,8 @@ pub use path_guard::{
 pub use platform::{DurabilityLevel, RenameOutcome, StagedFileEvidence, file_evidence_from_handle};
 pub use recovery::{
     IdentityMatchQuality, RecoveryFaultHooks, RecoveryOutcome, RecoveryReport,
-    recover_all_finalizing, recover_all_finalizing_with_budgets, recover_post_finalization_crash,
+    is_staging_entry_confirmed_pre_commit, recover_all_finalizing,
+    recover_all_finalizing_with_budgets, recover_post_finalization_crash,
     recover_post_finalization_crash_with_budgets,
     recover_post_finalization_crash_with_budgets_and_hooks,
     recover_post_finalization_crash_with_hooks, verify_recovery_evidence,

@@ -2,25 +2,26 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dropsite_protocol::{
-    FolderManifestChunk, FolderMessage, MAX_MANIFEST_CHUNK_BYTES, SenderFolderFsm,
-    TransferCancelReason, TransferId, manifest_phase_deadline_secs,
+    MAX_MANIFEST_CHUNK_BYTES, SenderFolderFsm, TransferCancelReason, TransferId,
+    manifest_phase_deadline_secs,
 };
 use dropsite_transfers::{
     BudgetedManifestChunk, CanonicalManifestEncoder, ScannedFolderPlan, TransferError,
 };
-use dropsite_transport::IrohSendStream;
 use tokio::sync::{mpsc, watch};
 
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::folder_io::{
-    FolderControlFrameReader, classify_folder_read_error, handle_terminal_or_bad_folder_sender_msg,
-    send_folder_cancel,
+    FolderControlFrameReader, FolderControlFrameWriter, classify_folder_read_error,
+    handle_terminal_or_bad_folder_sender_msg, send_folder_cancel,
 };
-use crate::transfer_io::{ControlWriteAbort, write_control_cancellable};
+use crate::folder_wire::{encode_budgeted_manifest_chunk_frame, is_budget_error};
+use crate::transfer_io::ControlWriteAbort;
 use crate::transfer_state::{TransferState, TransferView};
 
-/// Stream canonical manifest chunks off async workers via bounded `mpsc(2)` backpressure,
-/// enforcing `manifest_phase_deadline_secs` and per-chunk timeouts (`PROTOCOL.md` §6.3).
+/// Stream canonical manifest chunks off async workers via bounded `mpsc(2)` backpressure with
+/// zero-copy budgeted wire-frame serialization (`P1-01`), framing-safe interrupted-write handling
+/// (`P1-05`), and `manifest_phase_deadline_secs` / per-chunk timeouts (`PROTOCOL.md` §6.3).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn send_canonical_manifest_stream(
     shared: &Arc<RuntimeShared>,
@@ -28,13 +29,14 @@ pub(crate) async fn send_canonical_manifest_stream(
     fsm: &mut SenderFolderFsm,
     view: &mut TransferView,
     tid: TransferId,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     ctrl_rx: &mut FolderControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
 ) -> Result<(), TransferState> {
     let setup_timeout = shared.config.stream_setup_timeout;
     let chunk_timeout = shared.config.transfer_idle_timeout;
-    let overall_deadline = Instant::now() + Duration::from_secs(manifest_phase_deadline_secs(plan.manifest_bytes()));
+    let overall_deadline =
+        Instant::now() + Duration::from_secs(manifest_phase_deadline_secs(plan.manifest_bytes()));
 
     let (tx, mut rx) = mpsc::channel::<Result<BudgetedManifestChunk, TransferError>>(2);
     let enc_task = tokio::task::spawn_blocking({
@@ -63,7 +65,9 @@ pub(crate) async fn send_canonical_manifest_stream(
     while let Some(chunk_res) = {
         let now = Instant::now();
         if now >= overall_deadline {
-            abort_state = Some(TransferState::Failed { reason: "sender manifest phase deadline exceeded".into() });
+            abort_state = Some(TransferState::Failed {
+                reason: "sender manifest phase deadline exceeded".into(),
+            });
             None
         } else {
             let step = chunk_timeout.min(overall_deadline.saturating_duration_since(now));
@@ -79,7 +83,7 @@ pub(crate) async fn send_canonical_manifest_stream(
                 }
                 remote = ctrl_rx.next_frame() => {
                     abort_state = Some(match remote {
-                        Ok(m) => handle_terminal_or_bad_folder_sender_msg(fsm, &m, send, tid, setup_timeout, "SendingManifest").await,
+                        Ok(f) => handle_terminal_or_bad_folder_sender_msg(fsm, &f.msg, send, tid, setup_timeout, "SendingManifest").await,
                         Err(e) => classify_folder_read_error(e, send, tid, setup_timeout, "SendingManifest").await,
                     });
                     None
@@ -101,34 +105,54 @@ pub(crate) async fn send_canonical_manifest_stream(
                 break;
             }
         };
-        let chunk_len = chunk.data().len() as u64;
-        let msg = FolderMessage::ManifestChunk(FolderManifestChunk {
-            transfer_id: tid,
-            seq: chunk.seq(),
-            data: chunk.data().to_vec(),
-            is_last: chunk.is_last(),
-        });
         let rem = overall_deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             drop(chunk);
             send_folder_cancel(send, tid, TransferCancelReason::TimedOut, setup_timeout).await;
-            abort_state = Some(TransferState::Failed { reason: "sender manifest phase deadline exceeded".into() });
+            abort_state = Some(TransferState::Failed {
+                reason: "sender manifest phase deadline exceeded".into(),
+            });
             break;
         }
+        // P1-01: Move chunk payload without copying and account for CBOR + framed wire buffer.
+        let (frame, chunk_len, frame_permit) =
+            match encode_budgeted_manifest_chunk_frame(tid, chunk, &shared.budgets) {
+                Ok(triple) => triple,
+                Err(e) => {
+                    let code = if is_budget_error(&e) {
+                        TransferCancelReason::ResourceLimit
+                    } else {
+                        TransferCancelReason::StorageError
+                    };
+                    send_folder_cancel(send, tid, code, setup_timeout).await;
+                    abort_state = Some(if is_budget_error(&e) {
+                        TransferState::Cancelled { reason: format!("ManifestMemoryLimit: {e}") }
+                    } else {
+                        TransferState::Failed { reason: format!("manifest frame encode failed: {e}") }
+                    });
+                    break;
+                }
+            };
+
         let write_timeout = chunk_timeout.min(rem);
+        // P1-05: If `ctrl_rx` fires while a framed write is partially transmitted, drop the write
+        // future and call `send.abort_if_dirty(4)` BEFORE any handler attempts a subsequent write.
         let write_res = tokio::select! {
             biased;
             remote = ctrl_rx.next_frame() => {
-                drop(chunk);
+                drop(frame);
+                drop(frame_permit);
+                send.abort_if_dirty(4);
                 abort_state = Some(match remote {
-                    Ok(m) => handle_terminal_or_bad_folder_sender_msg(fsm, &m, send, tid, setup_timeout, "SendingManifest").await,
+                    Ok(f) => handle_terminal_or_bad_folder_sender_msg(fsm, &f.msg, send, tid, setup_timeout, "SendingManifest").await,
                     Err(e) => classify_folder_read_error(e, send, tid, setup_timeout, "SendingManifest").await,
                 });
                 break;
             }
-            res = write_control_cancellable(send, &msg, write_timeout, cancel_rx) => res,
+            res = send.write_raw_frame_cancellable(&frame, write_timeout, cancel_rx) => res,
         };
-        drop(chunk);
+        drop(frame);
+        drop(frame_permit);
         if let Err(abort) = write_res {
             abort_state = Some(match abort {
                 ControlWriteAbort::Cancelled(r) => TransferState::Cancelled { reason: format!("{r:?}") },
@@ -137,7 +161,7 @@ pub(crate) async fn send_canonical_manifest_stream(
             break;
         }
         sent_bytes = sent_bytes.saturating_add(chunk_len);
-        view.bytes_prepared = sent_bytes;
+        view.manifest_bytes_transferred = sent_bytes;
     }
 
     drop(rx);

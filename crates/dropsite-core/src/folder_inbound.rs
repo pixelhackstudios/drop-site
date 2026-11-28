@@ -16,29 +16,32 @@ use crate::CoreError;
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::folder_inbound_active::run_post_consent_folder_receiver;
 use crate::folder_io::{
-    FolderControlFrameReader, classify_folder_read_error, handle_terminal_or_bad_folder_recv_msg,
-    send_folder_cancel, send_folder_protocol_error, send_folder_reject,
+    FolderControlFrameReader, FolderControlFrameWriter, classify_folder_read_error,
+    handle_terminal_or_bad_folder_recv_msg, send_folder_cancel, send_folder_protocol_error,
+    send_folder_reject,
 };
+use crate::folder_wire::is_budget_error;
 use crate::state::CoreEvent;
 use crate::transfer_inbound_active::finalize_transfer_record;
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{
     TransferDirection, TransferKind, TransferState, TransferView, WireTransferKey,
 };
-use crate::wire::{
-    VerifiedPeerSession, read_canonical_cbor_frame_with_timeout, write_cbor_frame_with_timeout,
-};
+use crate::wire::VerifiedPeerSession;
 
 /// Handle an inbound `STREAM_KIND_FOLDER_CONTROL` (`0x06`) stream (`PROTOCOL.md` §6).
 pub(crate) async fn handle_inbound_folder_control(
     shared: Arc<RuntimeShared>,
     verified: VerifiedPeerSession,
-    mut send: IrohSendStream,
-    mut recv: IrohRecvStream,
+    raw_send: IrohSendStream,
+    recv: IrohRecvStream,
     admission_permit: StreamAdmissionPermit,
 ) -> Result<(), CoreError> {
     let peer_id = verified.remote_cert.device_id;
     let setup_timeout = shared.config.stream_setup_timeout;
+    let mut send = FolderControlFrameWriter::new(raw_send, MAX_CONTROL_FRAME_BYTES);
+    let mut ctrl_rx =
+        FolderControlFrameReader::new(recv, MAX_CONTROL_FRAME_BYTES, shared.budgets.clone());
 
     if !shared.trust.is_trusted(&peer_id)? {
         send_folder_protocol_error(&mut send, None, ErrorCode::NotTrusted, "peer device is not trusted", setup_timeout).await;
@@ -52,13 +55,19 @@ pub(crate) async fn handle_inbound_folder_control(
         return Ok(());
     }
 
-    let msg: FolderMessage = match read_canonical_cbor_frame_with_timeout(
-        &mut recv, MAX_CONTROL_FRAME_BYTES, shared.config.transfer_offer_timeout,
-    )
-    .await
+    let offer_frame = match ctrl_rx
+        .next_frame_with_timeout(shared.config.transfer_offer_timeout)
+        .await
     {
-        Ok(m) => m,
+        Ok(f) => f,
         Err(e) => {
+            if is_budget_error(&e) {
+                send_folder_protocol_error(
+                    &mut send, None, ErrorCode::TransferBusy,
+                    "manifest memory budget exceeded reading folder offer", setup_timeout,
+                ).await;
+                return Ok(());
+            }
             send_folder_protocol_error(
                 &mut send, None, ErrorCode::ProtocolViolation,
                 "invalid or timed-out folder offer frame", setup_timeout,
@@ -66,14 +75,15 @@ pub(crate) async fn handle_inbound_folder_control(
             return Err(e);
         }
     };
-    if msg.validate_bounds().is_err() {
-        send_folder_protocol_error(&mut send, msg.transfer_id(), ErrorCode::ProtocolViolation, "folder frame bounds exceeded", setup_timeout).await;
+    if offer_frame.msg.validate_bounds().is_err() {
+        send_folder_protocol_error(&mut send, offer_frame.msg.transfer_id(), ErrorCode::ProtocolViolation, "folder frame bounds exceeded", setup_timeout).await;
         return Ok(());
     }
-    let FolderMessage::Offer(offer) = msg else {
-        send_folder_protocol_error(&mut send, msg.transfer_id(), ErrorCode::InvalidStateTransition, "expected FolderOffer as first frame", setup_timeout).await;
+    let FolderMessage::Offer(offer) = offer_frame.msg else {
+        send_folder_protocol_error(&mut send, offer_frame.msg.transfer_id(), ErrorCode::InvalidStateTransition, "expected FolderOffer as first frame", setup_timeout).await;
         return Ok(());
     };
+    let _offer_permit = offer_frame._permit;
 
     let validated = match ValidatedFolderOffer::validate(&verified.h_id, &offer, shared.budgets.config()) {
         Ok(v) => v,
@@ -101,6 +111,7 @@ pub(crate) async fn handle_inbound_folder_control(
         send_folder_reject(&mut send, validated.transfer_id, TransferRejectReason::InvalidOffer, setup_timeout).await;
         return Ok(());
     }
+    drop(_offer_permit);
 
     let local_id = shared.next_transfer_local_id.fetch_add(1, Ordering::Relaxed);
     let wire_key = WireTransferKey { peer_device_id: peer_id, session_h_id: verified.h_id, transfer_id: validated.transfer_id };
@@ -131,8 +142,10 @@ pub(crate) async fn handle_inbound_folder_control(
         peer_label: verified.remote_cert.device_label.clone(),
         file_name: validated.root_name.as_str().to_owned(), total_bytes: validated.total_bytes,
         file_count: Some(validated.file_count), dir_count: Some(validated.dir_count),
-        manifest_bytes: Some(validated.manifest_bytes), bytes_prepared: 0, bytes_transferred: 0,
-        state: TransferState::PendingConsent, bao_root_hex: None, durability: None,
+        manifest_bytes: Some(validated.manifest_bytes), manifest_bytes_transferred: 0,
+        dirs_staged: 0, prep_entry_index: None, bytes_prepared: 0, bytes_transferred: 0,
+        entries_audited: 0, dirs_synced: 0, state: TransferState::PendingConsent,
+        bao_root_hex: None, durability: None,
     };
     let seq = mutate_snapshot(&shared, |st| { st.pending_transfer_offers.insert(local_id, view.clone()); }).await;
     let _ = shared.event_tx.send(CoreEvent::TransferOfferReceived {
@@ -142,7 +155,6 @@ pub(crate) async fn handle_inbound_folder_control(
         dir_count: Some(validated.dir_count), manifest_bytes: Some(validated.manifest_bytes),
     });
 
-    let mut ctrl_rx = FolderControlFrameReader::new(recv, MAX_CONTROL_FRAME_BYTES);
     let consent_deadline = tokio::time::sleep(shared.config.transfer_consent_timeout);
     tokio::pin!(consent_deadline);
     let mut consent_rx = consent_rx;
@@ -164,16 +176,14 @@ pub(crate) async fn handle_inbound_folder_control(
             }
             Ok(false) => {
                 if let Ok(r) = fsm.on_local_reject(TransferRejectReason::UserDeclined) {
-                    let _ = write_cbor_frame_with_timeout(&mut send, &FolderMessage::Reject(r), MAX_CONTROL_FRAME_BYTES, setup_timeout).await;
-                    let _ = send.finish();
-                    let _ = tokio::time::timeout(std::time::Duration::from_millis(250), send.wait_acknowledged()).await;
+                    send.write_terminal_and_finish(&FolderMessage::Reject(r), setup_timeout).await;
                 }
                 TransferState::Rejected { reason: "UserDeclined".into() }
             }
             Err(_) => TransferState::Cancelled { reason: "consent channel closed".into() },
         },
         remote = ctrl_rx.next_frame() => match remote {
-            Ok(m) => handle_terminal_or_bad_folder_recv_msg(&mut fsm, &m, &mut send, validated.transfer_id, setup_timeout, "consent").await,
+            Ok(f) => handle_terminal_or_bad_folder_recv_msg(&mut fsm, &f.msg, &mut send, validated.transfer_id, setup_timeout, "consent").await,
             Err(e) => classify_folder_read_error(e, &mut send, validated.transfer_id, setup_timeout, "consent").await,
         },
         () = &mut consent_deadline => {

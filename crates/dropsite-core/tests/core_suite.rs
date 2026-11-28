@@ -13,6 +13,8 @@ mod core_suite {
     mod core_slice2_p1_14_17_regressions;
     mod core_slice2_p1_17_staging_ownership_tests;
     mod core_slice2_p1_hardening_tests;
+    mod core_slice3_backpressure_and_p2_tests;
+    mod core_slice3_review_regressions;
     mod core_state_tests;
     mod core_transfer_consent_tests;
     mod core_transfer_e2e_tests;

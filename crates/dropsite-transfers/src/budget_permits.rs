@@ -48,6 +48,16 @@ impl Drop for PendingOfferPermit {
     }
 }
 
+pub struct OutboundPrepPermit {
+    pub(crate) inner: Arc<BudgetInner>,
+}
+impl Drop for OutboundPrepPermit {
+    fn drop(&mut self) {
+        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        c.outbound_preparations = c.outbound_preparations.saturating_sub(1);
+    }
+}
+
 pub struct ActiveTransferPermit {
     pub(crate) inner: Arc<BudgetInner>,
 }
@@ -133,6 +143,18 @@ impl ManifestMemoryPermit {
         c.peak_manifest_memory_bytes = c.peak_manifest_memory_bytes.max(next);
         self.bytes = next_self;
         Ok(())
+    }
+
+    /// Release excess reserved bytes back to the owning `ResourceBudgetManager` without dropping
+    /// the permit (used when shrinking transient encode/decode scratch down to retained buffers).
+    pub fn shrink_to(&mut self, target_bytes: usize) {
+        if target_bytes >= self.bytes {
+            return;
+        }
+        let release = self.bytes - target_bytes;
+        let mut c = self.inner.counters.lock().unwrap_or_else(|e| e.into_inner());
+        c.manifest_memory_bytes = c.manifest_memory_bytes.saturating_sub(release);
+        self.bytes = target_bytes;
     }
 }
 impl std::fmt::Debug for ManifestMemoryPermit {

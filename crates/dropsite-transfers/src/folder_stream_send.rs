@@ -19,18 +19,56 @@ use crate::{
     expected_outboard_bytes, same_filesystem,
 };
 
-/// Optional progress hooks for Slice 3 liveness heartbeats during lazy prep, streaming, and audit.
+/// Progress hooks for Slice 3 liveness heartbeats during lazy prep, streaming, and audit.
+/// Uses an even/odd seqlock (`prep_seq`) so `(entry_index, file_hashed_bytes)` snapshots are
+/// strictly coherent without taking locks in the hashing hot path (`P2-3`).
 pub struct FolderSendProgress {
     pub payload_bytes_sent: Arc<AtomicU64>,
+    pub prep_seq: Arc<AtomicU64>,
     pub prep_entry_index: Arc<AtomicU64>,
     pub prep_file_hashed_bytes: Arc<AtomicU64>,
     pub entries_audited: Arc<AtomicU64>,
+}
+
+impl FolderSendProgress {
+    /// Publish a coherent `(entry_index, file_hashed_bytes)` pair using the even/odd seqlock.
+    pub fn publish_prep(&self, entry_index: u64, file_hashed_bytes: u64) {
+        self.prep_seq.fetch_add(1, Ordering::Release);
+        std::sync::atomic::fence(Ordering::Release);
+        self.prep_entry_index.store(entry_index, Ordering::Relaxed);
+        self.prep_file_hashed_bytes.store(file_hashed_bytes, Ordering::Relaxed);
+        self.prep_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Return a coherent `(entry_index, file_hashed_bytes)` snapshot once large-file prep has begun.
+    pub fn snapshot_prep(&self) -> Option<(u64, u64)> {
+        let s1 = self.prep_seq.load(Ordering::Acquire);
+        if s1 == 0 || (s1 & 1) != 0 {
+            return None;
+        }
+        let idx = self.prep_entry_index.load(Ordering::Relaxed);
+        let hashed = self.prep_file_hashed_bytes.load(Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Acquire);
+        let s2 = self.prep_seq.load(Ordering::Acquire);
+        (s1 == s2).then_some((idx, hashed))
+    }
+
+    pub fn clone_handles(&self) -> Self {
+        Self {
+            payload_bytes_sent: self.payload_bytes_sent.clone(),
+            prep_seq: self.prep_seq.clone(),
+            prep_entry_index: self.prep_entry_index.clone(),
+            prep_file_hashed_bytes: self.prep_file_hashed_bytes.clone(),
+            entries_audited: self.entries_audited.clone(),
+        }
+    }
 }
 
 impl Default for FolderSendProgress {
     fn default() -> Self {
         Self {
             payload_bytes_sent: Arc::new(AtomicU64::new(0)),
+            prep_seq: Arc::new(AtomicU64::new(0)),
             prep_entry_index: Arc::new(AtomicU64::new(0)),
             prep_file_hashed_bytes: Arc::new(AtomicU64::new(0)),
             entries_audited: Arc::new(AtomicU64::new(0)),
@@ -120,8 +158,10 @@ pub async fn stream_send_folder_verified<S: TransferDataSink>(
             encode_small_file_bao_into_slab(&small_buf, root, &mut slab_writer, &cancel).await?;
             root
         } else {
+            progress.prep_seq.fetch_add(1, Ordering::Release);
             progress.prep_entry_index.store(idx as u64, Ordering::Relaxed);
             progress.prep_file_hashed_bytes.store(0, Ordering::Relaxed);
+            progress.prep_seq.fetch_add(1, Ordering::Release);
 
             let plan_open = plan.clone();
             let budgets_open = budgets.clone();

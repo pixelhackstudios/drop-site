@@ -4,8 +4,8 @@ use std::sync::atomic::AtomicU64;
 
 use dropsite_identity::{LocalIdentity, TrustStore};
 use dropsite_transfers::{
-    BudgetSnapshot, FreeSpaceProvider, OsFreeSpaceProvider, RecoveryOutcome, RecoveryReport,
-    ResourceBudgetManager,
+    BudgetSnapshot, ConfinedReceiveRoot, FreeSpaceProvider, OsFreeSpaceProvider, RecoveryOutcome,
+    RecoveryReport, ResourceBudgetManager, STAGING_DIR_NAME,
 };
 use dropsite_transport::{DiscoveryEvent, IrohEndpoint, LanTransportConfig};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
@@ -35,8 +35,30 @@ pub(crate) struct RuntimeShared {
     pub rate_limiter: Mutex<PairingRateLimiter>,
     pub pending_decisions: Mutex<BTreeMap<String, oneshot::Sender<bool>>>,
     pub transfer_registry: Mutex<TransferRegistry>,
+    pub receive_root: Mutex<Option<Arc<ConfinedReceiveRoot>>>,
     pub next_transfer_local_id: AtomicU64,
     pub state_lock: Mutex<CoreSnapshot>,
+}
+
+impl RuntimeShared {
+    /// Return the process-shared pinned `ConfinedReceiveRoot` for this Core instance, opening it
+    /// lazily on first post-consent transfer or recovery so a single `EmergencyCleanupAllowance`
+    /// and persistent handle pair govern all concurrent operations (`P1-02`).
+    pub(crate) async fn get_or_open_receive_root(
+        &self,
+    ) -> Result<Option<Arc<ConfinedReceiveRoot>>, CoreError> {
+        let Some(dir) = self.config.receive_dir.clone() else { return Ok(None); };
+        let mut guard = self.receive_root.lock().await;
+        if let Some(root) = guard.as_ref() {
+            return Ok(Some(root.clone()));
+        }
+        let opened = tokio::task::spawn_blocking(move || ConfinedReceiveRoot::open(&dir))
+            .await
+            .map_err(|e| CoreError::Transfer(dropsite_transfers::TransferError::Io(format!("open receive root worker panicked: {e}"))))??;
+        let arc = Arc::new(opened);
+        *guard = Some(arc.clone());
+        Ok(Some(arc))
+    }
 }
 
 /// Cloneable handle consumed identically by `apps/cli` and future `apps/desktop`.
@@ -47,29 +69,30 @@ pub struct CoreHandle {
 }
 
 impl CoreHandle {
-    pub fn snapshot(&self) -> CoreSnapshot {
-        self.shared.snapshot_tx.borrow().clone()
-    }
+    pub fn snapshot(&self) -> CoreSnapshot { self.shared.snapshot_tx.borrow().clone() }
+    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> { self.shared.event_tx.subscribe() }
+    pub async fn active_pairing_count(&self) -> usize { self.shared.rate_limiter.lock().await.active_count() }
+    pub fn budget_snapshot(&self) -> BudgetSnapshot { self.shared.budgets.snapshot() }
+    pub fn peak_manifest_memory_bytes(&self) -> usize { self.shared.budgets.peak_manifest_memory_bytes() }
 
-    pub fn subscribe(&self) -> broadcast::Receiver<CoreEvent> {
-        self.shared.event_tx.subscribe()
-    }
-
-    /// Number of currently reserved pairing rate-limiter slots (for lifecycle diagnostics/tests).
-    pub async fn active_pairing_count(&self) -> usize {
-        self.shared.rate_limiter.lock().await.active_count()
-    }
-
-    pub fn budget_snapshot(&self) -> BudgetSnapshot {
-        self.shared.budgets.snapshot()
+    #[doc(hidden)]
+    pub async fn receive_root_cleanup_stats(&self) -> Option<(usize, usize)> {
+        self.shared.receive_root.lock().await.as_ref().map(|r| (r.active_cleanup_handles(), r.peak_cleanup_handles()))
     }
 
     pub async fn recover_receive_dir(&self) -> Result<RecoveryReport, CoreError> {
-        crate::transfer_io::run_startup_recovery(
-            self.shared.config.receive_dir.clone(),
-            self.shared.config.transfer_budgets.clone(),
-        )
-        .await
+        let existing = self.shared.receive_root.lock().await.clone();
+        let root_opt = if existing.is_some() {
+            existing
+        } else if self.shared.config.receive_dir.as_deref().is_some_and(|d| d.join(STAGING_DIR_NAME).is_dir()) {
+            self.shared.get_or_open_receive_root().await?
+        } else {
+            return Ok(RecoveryReport::default());
+        };
+        let (report, _) = crate::transfer_io::run_startup_recovery(
+            self.shared.config.receive_dir.clone(), self.shared.budgets.clone(), root_opt,
+        ).await?;
+        Ok(report)
     }
 
     pub async fn send(&self, command_id: u64, cmd: CoreCommand) -> CommandResult {
@@ -108,15 +131,19 @@ pub async fn start_core_with_config(
     config: CoreConfig,
 ) -> Result<CoreHandle, CoreError> {
     let endpoint = IrohEndpoint::bind(config.transport.clone()).await?;
+    let budgets = ResourceBudgetManager::new(config.transfer_budgets.clone());
     let mut startup_recovery_outcomes = Vec::new();
     let mut startup_recovery_errors = Vec::new();
+    let mut initial_receive_root = None;
     match crate::transfer_io::run_startup_recovery(
         config.receive_dir.clone(),
-        config.transfer_budgets.clone(),
+        budgets.clone(),
+        None,
     )
     .await
     {
-        Ok(report) => {
+        Ok((report, opened_root)) => {
+            initial_receive_root = opened_root;
             for (staging_key, outcome) in report.outcomes {
                 match &outcome {
                     RecoveryOutcome::RecoveredIdentityUncertain { final_name, reason } => {
@@ -151,7 +178,6 @@ pub async fn start_core_with_config(
         startup_recovery_outcomes, startup_recovery_errors, staging_cleanup_errors: VecDeque::new(),
     };
 
-    let budgets = ResourceBudgetManager::new(config.transfer_budgets.clone());
     let free_space = config
         .free_space
         .clone()
@@ -170,6 +196,7 @@ pub async fn start_core_with_config(
         rate_limiter: Mutex::new(PairingRateLimiter::default()),
         pending_decisions: Mutex::new(BTreeMap::new()),
         transfer_registry: Mutex::new(TransferRegistry::default()),
+        receive_root: Mutex::new(initial_receive_root),
         next_transfer_local_id: AtomicU64::new(1),
         state_lock: Mutex::new(initial),
     });

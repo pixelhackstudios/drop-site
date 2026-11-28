@@ -202,9 +202,18 @@ pub(crate) fn verify_staging_unlocked_for_cleanup(
     }
 }
 
+pub(crate) struct CoordLockGuard<'a> {
+    _file: File,
+    _inproc: std::sync::MutexGuard<'a, ()>,
+}
+
 impl ConfinedReceiveRoot {
-    pub(crate) fn acquire_coord_lock(&self) -> Result<File, TransferError> {
-        acquire_staging_coord_lock(self.staging_dir(), self.staging_identity())
+    /// Acquire the in-process coordination mutex BEFORE opening `.staging.lock` and locking it
+    /// in the kernel so concurrent local waiters hold 0 extra OS file descriptors (`P1-02`).
+    pub(crate) fn acquire_coord_lock(&self) -> Result<CoordLockGuard<'_>, TransferError> {
+        let inproc = self.coord_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let file = acquire_staging_coord_lock(self.staging_dir(), self.staging_identity())?;
+        Ok(CoordLockGuard { _file: file, _inproc: inproc })
     }
 
     pub fn cleanup_owned_staging(

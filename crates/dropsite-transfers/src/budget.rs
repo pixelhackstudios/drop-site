@@ -15,8 +15,8 @@ pub use crate::budget_config::{
 };
 pub use crate::budget_permits::{
     ActiveTransferPermit, BufferPoolPermit, ConnectionPermit, HashWorkerPermit,
-    ManifestMemoryPermit, OpenFilePermit, OutboardSpacePermit, PendingOfferPermit,
-    StagingSpacePermit, StreamAdmissionPermit,
+    ManifestMemoryPermit, OpenFilePermit, OutboundPrepPermit, OutboardSpacePermit,
+    PendingOfferPermit, StagingSpacePermit, StreamAdmissionPermit,
 };
 
 #[derive(Default)]
@@ -26,6 +26,7 @@ pub(crate) struct BudgetCounters {
     pub pre_offer_streams_by_peer: BTreeMap<DeviceId, usize>,
     pub pending_offers: usize,
     pub pending_offers_by_peer: BTreeMap<DeviceId, usize>,
+    pub outbound_preparations: usize,
     pub active_transfers: usize,
     pub buffer_bytes: usize,
     pub staging_bytes: u64,
@@ -70,6 +71,7 @@ impl ResourceBudgetManager {
             active_connections: c.connections,
             active_pre_offer_streams: c.pre_offer_streams,
             active_pending_offers: c.pending_offers,
+            active_outbound_preparations: c.outbound_preparations,
             active_transfers: c.active_transfers,
             reserved_buffer_bytes: c.buffer_bytes,
             reserved_staging_bytes: c.staging_bytes,
@@ -131,6 +133,17 @@ impl ResourceBudgetManager {
         c.pending_offers += 1;
         *c.pending_offers_by_peer.entry(peer).or_insert(0) += 1;
         Ok(PendingOfferPermit { inner: self.inner.clone(), peer })
+    }
+
+    pub fn try_acquire_outbound_preparation(&self) -> Result<OutboundPrepPermit, TransferError> {
+        let mut c = self.inner.counters.lock().expect("budget lock poisoned");
+        if c.outbound_preparations >= self.inner.cfg.max_outbound_preparations {
+            return Err(TransferError::BudgetExceeded(
+                "max_outbound_preparations limit reached".into(),
+            ));
+        }
+        c.outbound_preparations += 1;
+        Ok(OutboundPrepPermit { inner: self.inner.clone() })
     }
 
     pub fn try_acquire_active_transfer(&self) -> Result<ActiveTransferPermit, TransferError> {

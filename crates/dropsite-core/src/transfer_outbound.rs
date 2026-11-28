@@ -6,7 +6,7 @@ use dropsite_protocol::{
     PROTOCOL_VERSION_V1, STREAM_KIND_TRANSFER_CONTROL, SenderTransferFsm, TransferCancelReason,
     TransferId, TransferMessage, TransferOffer,
 };
-use dropsite_transfers::PinnedSourceFile;
+use dropsite_transfers::{OutboundPrepPermit, PinnedSourceFile};
 use dropsite_transport::ConnectionTicket;
 use tokio::sync::watch;
 
@@ -35,6 +35,7 @@ pub(crate) async fn run_outbound_transfer(
     outboard_bytes: u64,
     transfer_id: TransferId,
     mut view: TransferView,
+    prep_permit: OutboundPrepPermit,
     mut cancel_rx: watch::Receiver<Option<TransferCancelReason>>,
 ) {
     let initial_cancel = *cancel_rx.borrow();
@@ -205,6 +206,7 @@ pub(crate) async fn run_outbound_transfer(
                                             &conn,
                                             &source_path,
                                             pinned_arc,
+                                            prep_permit,
                                             &mut fsm,
                                             &mut view,
                                             transfer_id,

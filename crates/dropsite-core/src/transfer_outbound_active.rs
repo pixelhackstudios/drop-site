@@ -7,8 +7,8 @@ use dropsite_protocol::{
     TransferId, TransferMessage,
 };
 use dropsite_transfers::{
-    OUTBOARD_TEMP_INODES, PinnedSourceFile, check_inode_budget, check_space_budget,
-    expected_outboard_bytes, same_filesystem,
+    OUTBOARD_TEMP_INODES, OutboundPrepPermit, PinnedSourceFile, check_inode_budget,
+    check_space_budget, expected_outboard_bytes, same_filesystem,
 };
 use dropsite_transport::{IrohConnection, IrohSendStream};
 
@@ -71,6 +71,7 @@ pub(crate) async fn run_post_accept_sender(
     conn: &IrohConnection,
     source_path: &Path,
     pinned: Arc<PinnedSourceFile>,
+    prep_permit: OutboundPrepPermit,
     fsm: &mut SenderTransferFsm,
     view: &mut TransferView,
     transfer_id: TransferId,
@@ -86,6 +87,7 @@ pub(crate) async fn run_post_accept_sender(
         send_cancel(send, transfer_id, TransferCancelReason::ResourceLimit, setup_timeout).await;
         return TransferState::Cancelled { reason: "ResourceLimit".into() };
     };
+    drop(prep_permit);
 
     // P1-02: Atomically enforce free-space floor + shared-FS staging/outboard reservation.
     let outboard_permit = if outboard_bytes > 0 {

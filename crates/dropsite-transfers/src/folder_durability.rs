@@ -110,14 +110,8 @@ where
         dir_evidence_from_handle(&staged.tree_dir)?
     };
     let StagedFolderTransfer {
-        staging_key,
-        transfer_dir,
-        tree_dir,
-        tree_identity: _,
-        lock_file,
-        _transfer_dir_permit,
-        _tree_dir_permit,
-        _lock_permit,
+        staging_key, transfer_dir, tree_dir, tree_identity: _, lock_file,
+        _transfer_dir_permit, _tree_dir_permit, _lock_permit,
     } = staged;
 
     // Close `payload-tree/` handle before atomic rename (required on Windows; harmless on Unix).
@@ -154,6 +148,9 @@ where
             return Err(TransferError::Io(
                 "simulated crash after Finalizing journal before atomic rename".into(),
             ));
+        }
+        if hooks.simulate_panic_before_rename {
+            panic!("simulated worker panic after Finalizing journal before atomic rename");
         }
 
         if hooks.pre_rename_delay_ms > 0 {
@@ -207,8 +204,7 @@ where
             Ok(RenameOutcome::Renamed) => {
                 if hooks.simulate_post_rename_verify_failure {
                     return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
-                        final_name: cand,
-                        reason: "simulated post-rename directory identity verification failure".into(),
+                        final_name: cand, reason: "simulated post-rename directory identity verification failure".into(),
                     });
                 }
                 if hooks.post_rename_delay_ms > 0 {
@@ -216,24 +212,20 @@ where
                 }
                 if hooks.simulate_crash_after_rename {
                     return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
-                        final_name: cand,
-                        reason: "simulated crash immediately after atomic directory rename".into(),
+                        final_name: cand, reason: "simulated crash immediately after atomic directory rename".into(),
                     });
+                }
+                if hooks.simulate_panic_after_rename {
+                    panic!("simulated worker panic immediately after atomic directory rename");
                 }
                 if hooks.simulate_post_rename_sync_failure {
                     return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
-                        final_name: cand,
-                        reason: "simulated post-rename directory sync failure".into(),
+                        final_name: cand, reason: "simulated post-rename directory sync failure".into(),
                     });
                 }
                 let post_dur = match sync_folder_post_rename(root, &transfer_dir, budgets) {
                     Ok(d) => d,
-                    Err(e) => {
-                        return Ok(FinalizeOutcome::FinalizedDurabilityUncertain {
-                            final_name: cand,
-                            reason: e.to_string(),
-                        });
-                    }
+                    Err(e) => return Ok(FinalizeOutcome::FinalizedDurabilityUncertain { final_name: cand, reason: e.to_string() }),
                 };
                 let mut final_dur = combine_durability(durability, post_dur);
                 if let Some(forced) = hooks.force_durability_override {

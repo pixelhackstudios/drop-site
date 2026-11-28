@@ -5,15 +5,16 @@ use dropsite_protocol::{
     ErrorCode, FolderMessage, SenderFolderFsm, TransferCancelReason, TransferId,
     finalize_phase_deadline_secs, staging_phase_deadline_secs,
 };
-use dropsite_transfers::ScannedFolderPlan;
-use dropsite_transport::{IrohConnection, IrohSendStream};
+use dropsite_transfers::{OutboundPrepPermit, ScannedFolderPlan};
+use dropsite_transport::IrohConnection;
 use tokio::sync::watch;
 
 use crate::CoreError;
-use crate::engine::RuntimeShared;
+use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::folder_io::{
-    FolderControlFrameReader, check_folder_auth_or_cancel, classify_folder_read_error,
-    handle_terminal_or_bad_folder_sender_msg, send_folder_cancel, send_folder_protocol_error,
+    FolderControlFrameReader, FolderControlFrameWriter, check_folder_auth_or_cancel,
+    classify_folder_read_error, handle_terminal_or_bad_folder_sender_msg, send_folder_cancel,
+    send_folder_protocol_error,
 };
 use crate::folder_outbound_manifest::send_canonical_manifest_stream;
 use crate::folder_stream_send::run_folder_sender_streaming;
@@ -28,7 +29,8 @@ pub(crate) async fn run_post_accept_folder_sender(
     fsm: &mut SenderFolderFsm,
     view: &mut TransferView,
     tid: TransferId,
-    send: &mut IrohSendStream,
+    prep_permit: OutboundPrepPermit,
+    send: &mut FolderControlFrameWriter,
     ctrl_rx: &mut FolderControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
 ) -> TransferState {
@@ -36,9 +38,11 @@ pub(crate) async fn run_post_accept_folder_sender(
     let peer_id = view.peer_device_id;
 
     let Ok(_active_permit) = shared.budgets.try_acquire_active_transfer() else {
+        drop(prep_permit);
         send_folder_cancel(send, tid, TransferCancelReason::ResourceLimit, setup_timeout).await;
         return TransferState::Cancelled { reason: "ResourceLimit".into() };
     };
+    drop(prep_permit);
     if let Some(term) = check_folder_auth_or_cancel(shared, view.local_id, peer_id, send, tid, setup_timeout).await {
         return term;
     }
@@ -48,7 +52,7 @@ pub(crate) async fn run_post_accept_folder_sender(
     if let Err(term) = send_canonical_manifest_stream(shared, &plan, fsm, view, tid, send, ctrl_rx, cancel_rx).await {
         return term;
     }
-    if let Err(term) = await_folder_start(shared, &plan, fsm, tid, send, ctrl_rx, cancel_rx).await {
+    if let Err(term) = await_folder_start(shared, &plan, fsm, view, tid, send, ctrl_rx, cancel_rx).await {
         return term;
     }
     if let Some(term) = check_folder_auth_or_cancel(shared, view.local_id, peer_id, send, tid, setup_timeout).await {
@@ -63,8 +67,9 @@ async fn await_folder_start(
     shared: &Arc<RuntimeShared>,
     plan: &Arc<ScannedFolderPlan>,
     fsm: &mut SenderFolderFsm,
+    view: &mut TransferView,
     tid: TransferId,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     ctrl_rx: &mut FolderControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
 ) -> Result<(), TransferState> {
@@ -95,15 +100,15 @@ async fn await_folder_start(
                 return Err(TransferState::Failed { reason: "timed out awaiting FolderStart".into() });
             }
             remote = ctrl_rx.next_frame() => {
-                let msg = match remote {
-                    Ok(m) => m,
+                let frame = match remote {
+                    Ok(f) => f,
                     Err(e) => return Err(classify_folder_read_error(e, send, tid, setup_timeout, "AwaitingStart").await),
                 };
-                if let Err(e) = msg.validate_bounds() {
+                if let Err(e) = frame.msg.validate_bounds() {
                     send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "bounds violation", setup_timeout).await;
                     return Err(TransferState::Failed { reason: format!("ProtocolViolation: {e}") });
                 }
-                match msg {
+                match frame.msg {
                     FolderMessage::StageProgress(p) => {
                         if !stage_limiter.try_consume() {
                             send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "FolderStageProgress rate limit exceeded", setup_timeout).await;
@@ -113,6 +118,8 @@ async fn await_folder_start(
                             send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid FolderStageProgress", setup_timeout).await;
                             return Err(TransferState::Failed { reason: format!("ProtocolViolation: {e}") });
                         }
+                        view.dirs_staged = p.dirs_created;
+                        mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
                     }
                     FolderMessage::Start(s) => match fsm.on_start(&s) {
                         Ok(()) => return Ok(()),
@@ -137,7 +144,7 @@ pub(crate) async fn await_folder_sender_complete(
     fsm: &mut SenderFolderFsm,
     view: &mut TransferView,
     tid: TransferId,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     ctrl_rx: &mut FolderControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
 ) -> TransferState {
@@ -178,27 +185,31 @@ pub(crate) async fn await_folder_sender_complete(
                 };
             }
             res = ctrl_rx.next_frame() => match res {
-                Ok(FolderMessage::FinalizeProgress(p)) => {
-                    if !fin_limiter.try_consume() {
-                        send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "FolderFinalizeProgress rate limit exceeded", setup_timeout).await;
-                        return TransferState::Failed { reason: "ProtocolViolation: FolderFinalizeProgress rate limit exceeded".into() };
+                Ok(f) => match f.msg {
+                    FolderMessage::FinalizeProgress(p) => {
+                        if !fin_limiter.try_consume() {
+                            send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "FolderFinalizeProgress rate limit exceeded", setup_timeout).await;
+                            return TransferState::Failed { reason: "ProtocolViolation: FolderFinalizeProgress rate limit exceeded".into() };
+                        }
+                        if let Err(e) = fsm.on_finalize_progress(&p) {
+                            send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid FolderFinalizeProgress", setup_timeout).await;
+                            return TransferState::Failed { reason: format!("ProtocolViolation: {e}") };
+                        }
+                        view.dirs_synced = p.dirs_synced;
+                        mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
                     }
-                    if let Err(e) = fsm.on_finalize_progress(&p) {
-                        send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid FolderFinalizeProgress", setup_timeout).await;
-                        return TransferState::Failed { reason: format!("ProtocolViolation: {e}") };
-                    }
-                }
-                Ok(FolderMessage::Complete(c)) => match fsm.on_complete(&c) {
-                    Ok(durability) => {
-                        view.durability = Some(durability);
-                        return TransferState::Completed { final_name: view.file_name.clone(), durability };
-                    }
-                    Err(e) => {
-                        send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid FolderComplete", setup_timeout).await;
-                        return TransferState::Failed { reason: format!("ProtocolViolation: {e}") };
-                    }
+                    FolderMessage::Complete(c) => match fsm.on_complete(&c) {
+                        Ok(durability) => {
+                            view.durability = Some(durability);
+                            return TransferState::Completed { final_name: view.file_name.clone(), durability };
+                        }
+                        Err(e) => {
+                            send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid FolderComplete", setup_timeout).await;
+                            return TransferState::Failed { reason: format!("ProtocolViolation: {e}") };
+                        }
+                    },
+                    m => return handle_terminal_or_bad_folder_sender_msg(fsm, &m, send, tid, setup_timeout, "Finalizing").await,
                 },
-                Ok(m) => return handle_terminal_or_bad_folder_sender_msg(fsm, &m, send, tid, setup_timeout, "Finalizing").await,
                 Err(CoreError::Protocol(e)) => {
                     send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "malformed frame awaiting FolderComplete", setup_timeout).await;
                     return TransferState::Failed { reason: format!("ProtocolViolation: {e}") };

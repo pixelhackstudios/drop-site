@@ -7,7 +7,7 @@ use dropsite_protocol::{
     ErrorCode, ReceiverTransferFsm, TransferCancelReason, TransferId, TransferMessage,
 };
 use dropsite_transfers::{
-    BlockingIoTracker, ConfinedReceiveRoot, RECEIVER_STREAM_BUFFER_BYTES, TransferError,
+    BlockingIoTracker, RECEIVER_STREAM_BUFFER_BYTES, TransferError,
     stream_recv_verified_with_hooks,
 };
 use dropsite_transport::IrohSendStream;
@@ -33,7 +33,7 @@ use crate::transfer_stream_recv_fin::{
 pub(crate) async fn run_receiver_streaming(
     shared: &Arc<RuntimeShared>,
     negotiated_version: u16,
-    receive_dir: PathBuf,
+    _receive_dir: PathBuf,
     wire_key: WireTransferKey,
     fsm: &mut ReceiverTransferFsm,
     view: &mut TransferView,
@@ -113,18 +113,25 @@ pub(crate) async fn run_receiver_streaming(
     OsRng.fill_bytes(&mut key_bytes);
     let staging_key = hex::encode(key_bytes);
 
-    let stage_res = tokio::task::spawn_blocking({
-        let dir = receive_dir.clone();
-        let sk = staging_key.clone();
-        move || {
-            let root = Arc::new(ConfinedReceiveRoot::open(&dir)?);
-            let staged = root.create_staged_transfer(&sk, payload_permit, lock_permit)?;
-            Ok::<_, TransferError>((root, staged))
+    let recv_root = match shared.get_or_open_receive_root().await {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+            return TransferState::Failed { reason: "receive_dir not configured".into() };
         }
+        Err(e) => {
+            send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+            return TransferState::Failed { reason: format!("receive root open failed: {e}") };
+        }
+    };
+    let stage_res = tokio::task::spawn_blocking({
+        let rr = recv_root.clone();
+        let sk = staging_key.clone();
+        move || rr.create_staged_transfer(&sk, payload_permit, lock_permit)
     })
     .await;
-    let (recv_root, staged) = match stage_res {
-        Ok(Ok(pair)) => pair,
+    let staged = match stage_res {
+        Ok(Ok(s)) => s,
         Ok(Err(e)) => {
             send_transfer_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
             return TransferState::Failed { reason: format!("staging setup failed: {e}") };

@@ -163,21 +163,15 @@ pub(crate) async fn handle_command(
         }
         CoreCommand::SendFile { ticket, source_path } => {
             if !shared.config.advertise_single_file_transfer {
-                return CommandResult {
-                    command_id: id,
-                    accepted: false,
-                    message: "single-file transfer capability is disabled in CoreConfig".into(),
-                };
+                return CommandResult { command_id: id, accepted: false, message: "single-file transfer capability is disabled in CoreConfig".into() };
             }
             let t = match ConnectionTicket::decode_string(&ticket) {
                 Ok(t) => t,
-                Err(e) => {
-                    return CommandResult {
-                        command_id: id,
-                        accepted: false,
-                        message: e.to_string(),
-                    };
-                }
+                Err(e) => return CommandResult { command_id: id, accepted: false, message: e.to_string() },
+            };
+            let prep_permit = match shared.budgets.try_acquire_outbound_preparation() {
+                Ok(p) => p,
+                Err(e) => return CommandResult { command_id: id, accepted: false, message: e.to_string() },
             };
             // Pin source handle off async worker threads BEFORE dialing (INV-FS-05, P2).
             let s_pin = shared.clone();
@@ -185,20 +179,8 @@ pub(crate) async fn handle_command(
             let pin_res = tokio::task::spawn_blocking(move || pin_source_for_send(&s_pin, &path_pin)).await;
             let (pinned, outboard_bytes) = match pin_res {
                 Ok(Ok(p)) => p,
-                Ok(Err(e)) => {
-                    return CommandResult {
-                        command_id: id,
-                        accepted: false,
-                        message: e.to_string(),
-                    };
-                }
-                Err(e) => {
-                    return CommandResult {
-                        command_id: id,
-                        accepted: false,
-                        message: format!("source pin worker failed: {e}"),
-                    };
-                }
+                Ok(Err(e)) => return CommandResult { command_id: id, accepted: false, message: e.to_string() },
+                Err(e) => return CommandResult { command_id: id, accepted: false, message: format!("source pin worker failed: {e}") },
             };
             // P1-05: Immediately establish Core-owned local_id, snapshot visibility, and
             // cancellation ownership BEFORE spawning network setup or returning CommandResult.
@@ -219,8 +201,13 @@ pub(crate) async fn handle_command(
                 file_count: None,
                 dir_count: None,
                 manifest_bytes: None,
+                manifest_bytes_transferred: 0,
+                dirs_staged: 0,
+                prep_entry_index: None,
                 bytes_prepared: 0,
                 bytes_transferred: 0,
+                entries_audited: 0,
+                dirs_synced: 0,
                 state: TransferState::Offered,
                 bao_root_hex: None,
                 durability: None,
@@ -243,7 +230,7 @@ pub(crate) async fn handle_command(
 
             let s = shared.clone();
             tokio::spawn(async move {
-                run_outbound_transfer(s, t, source_path, pinned, outboard_bytes, transfer_id, view, cancel_rx).await;
+                run_outbound_transfer(s, t, source_path, pinned, outboard_bytes, transfer_id, view, prep_permit, cancel_rx).await;
             });
             CommandResult {
                 command_id: id,

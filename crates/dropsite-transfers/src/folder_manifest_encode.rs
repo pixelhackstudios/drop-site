@@ -30,6 +30,12 @@ impl BudgetedManifestChunk {
     pub fn data(&self) -> &[u8] { &self.data }
     pub fn is_last(&self) -> bool { self.is_last }
     pub fn accounted_bytes(&self) -> usize { self._permit.bytes() }
+
+    /// Move the already-budgeted chunk buffer alongside its owning `ManifestMemoryPermit`
+    /// without duplicating `Vec<u8>` (`P1-01`).
+    pub fn into_parts(self) -> (u64, Vec<u8>, bool, ManifestMemoryPermit) {
+        (self.seq, self.data, self.is_last, self._permit)
+    }
 }
 
 /// Compute exact `(manifest_bytes, manifest_hash)` in O(1) RAM under the global manifest memory

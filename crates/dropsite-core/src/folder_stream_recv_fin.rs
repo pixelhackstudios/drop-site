@@ -3,29 +3,103 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use dropsite_protocol::{
-    FolderMessage, MAX_CONTROL_FRAME_BYTES, ReceiverFolderFsm, TransferCancelReason, TransferId,
+    FolderMessage, ReceiverFolderFsm, TransferCancelReason, TransferId,
+    finalize_phase_deadline_secs,
 };
 use dropsite_transfers::{
     BudgetedFolderManifest, ConfinedReceiveRoot, FinalizeOutcome, FolderReceiveResult,
-    StagedFolderTransfer, finalize_folder_durable_with_hooks,
+    RecoveryOutcome, StagedFolderTransfer, finalize_folder_durable_with_hooks,
+    is_staging_entry_confirmed_pre_commit, recover_post_finalization_crash_with_budgets,
 };
-use dropsite_transport::IrohSendStream;
 use tokio::sync::watch;
 
-use crate::engine::RuntimeShared;
+use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::folder_io::{
-    FolderControlFrameReader, check_folder_auth_or_cancel, classify_folder_read_error,
-    cleanup_staged_folder_async, handle_terminal_or_bad_folder_recv_msg, send_folder_cancel,
+    FolderControlFrameReader, FolderControlFrameWriter, check_folder_auth_or_cancel,
+    classify_folder_read_error, cleanup_staged_folder_async,
+    handle_terminal_or_bad_folder_recv_msg, send_folder_cancel,
 };
-use crate::transfer_io::{
-    PREPARE_HEARTBEAT_INTERVAL, publish_transfer_state, write_control_cancellable,
-};
+use crate::transfer_io::{PREPARE_HEARTBEAT_INTERVAL, publish_transfer_state};
 use crate::transfer_state::{TransferState, TransferView};
-use crate::transfer_stream_recv_fin::{cleanup_staging_async, record_staging_cleanup_error};
-use crate::wire::write_cbor_frame_with_timeout;
+use crate::transfer_stream_recv_fin::record_staging_cleanup_error;
 
-/// Phase 4 durable atomic folder publication enforcing pre-commit vs post-commit boundaries
-/// (`P1-12`) and keeping `BudgetedFolderManifest` alive strictly past `file_roots` and finalization.
+/// Outcome of journal-aware post-failure recovery (`P1-03`).
+pub(crate) enum FinalizeFailureRecovery {
+    ConfirmedPreCommit,
+    PreserveAsUncertain { final_name: String, reason: String },
+}
+
+/// Route finalization errors and blocking-worker panics through journal-aware recovery instead of
+/// generic staging deletion (`P1-03`). Never deletes potentially committed recovery evidence when
+/// the commit boundary is unknown.
+pub(crate) async fn recover_after_finalize_failure_async(
+    shared: &Arc<RuntimeShared>,
+    recv_root: Arc<ConfinedReceiveRoot>,
+    staging_key: String,
+    desired_name: String,
+    err_desc: String,
+) -> FinalizeFailureRecovery {
+    let key_c = staging_key.clone();
+    let budgets = shared.budgets.clone();
+    let rr_c = recv_root.clone();
+    let rec_res = tokio::task::spawn_blocking(move || {
+        let out = recover_post_finalization_crash_with_budgets(&rr_c, &key_c, &budgets);
+        let pre_commit_proven =
+            out.is_err() && is_staging_entry_confirmed_pre_commit(&rr_c, &key_c);
+        (out, pre_commit_proven)
+    })
+    .await;
+    match rec_res {
+        Ok((Ok(RecoveryOutcome::CleanedAbandonedStaging | RecoveryOutcome::NoRecord), _)) => {
+            FinalizeFailureRecovery::ConfirmedPreCommit
+        }
+        Ok((Ok(RecoveryOutcome::RecoveredCompleted { final_name }), _)) => {
+            FinalizeFailureRecovery::PreserveAsUncertain {
+                final_name,
+                reason: format!("{err_desc}; post-commit item verified and preserved by journal recovery"),
+            }
+        }
+        Ok((
+            Ok(
+                RecoveryOutcome::RecoveredIdentityUncertain { final_name, reason }
+                | RecoveryOutcome::RecoveredContentUncertain { final_name, reason },
+            ),
+            _,
+        )) => FinalizeFailureRecovery::PreserveAsUncertain {
+            final_name,
+            reason: format!("{err_desc}; {reason}"),
+        },
+        Ok((Ok(RecoveryOutcome::SkippedLiveTransfer), _)) => {
+            record_staging_cleanup_error(shared, &staging_key, "journal recovery skipped live lock".into()).await;
+            FinalizeFailureRecovery::PreserveAsUncertain {
+                final_name: desired_name,
+                reason: format!("{err_desc}; commit boundary unknown (staging preserved for recovery)"),
+            }
+        }
+        Ok((Err(e), true)) => {
+            record_staging_cleanup_error(shared, &staging_key, e.to_string()).await;
+            FinalizeFailureRecovery::ConfirmedPreCommit
+        }
+        Ok((Err(e), false)) => {
+            record_staging_cleanup_error(shared, &staging_key, format!("journal recovery error: {e}")).await;
+            FinalizeFailureRecovery::PreserveAsUncertain {
+                final_name: desired_name,
+                reason: format!("{err_desc}; journal recovery deferred ({e}); staging preserved"),
+            }
+        }
+        Err(e) => {
+            record_staging_cleanup_error(shared, &staging_key, format!("journal recovery worker panicked: {e}")).await;
+            FinalizeFailureRecovery::PreserveAsUncertain {
+                final_name: desired_name,
+                reason: format!("{err_desc}; journal recovery worker panicked; staging preserved"),
+            }
+        }
+    }
+}
+
+/// Phase 4 durable atomic folder publication enforcing pre-commit vs post-commit boundaries,
+/// an explicit overall finalize deadline (`P2-2`), journal-aware error/panic recovery (`P1-03`),
+/// and keeping `BudgetedFolderManifest` alive strictly past `file_roots` and finalization.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_folder_receiver_finalize(
     shared: &Arc<RuntimeShared>,
@@ -36,14 +110,15 @@ pub(crate) async fn run_folder_receiver_finalize(
     fsm: &mut ReceiverFolderFsm,
     view: &mut TransferView,
     tid: TransferId,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     ctrl_rx: &mut FolderControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
     cancel_flag: Arc<AtomicBool>,
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
     let staging_key = staged.staging_key.clone();
-    let max_dirs_synced = (manifest.dirs().len() as u64).saturating_add(1);
+    let dir_count = manifest.dirs().len() as u64;
+    let max_dirs_synced = dir_count.saturating_add(1);
     let tree_root = recv_res.tree_root;
 
     if fsm.on_tree_verified(tree_root).is_err() {
@@ -65,8 +140,6 @@ pub(crate) async fn run_folder_receiver_finalize(
 
     let dirs_synced = Arc::new(AtomicU64::new(0));
     let hooks = shared.config.finalize_fault_hooks;
-    // Constraint #1: Keep `manifest` (`BudgetedFolderManifest`) alive strictly until `file_roots`
-    // and `finalize_folder_durable_with_hooks` finish, dropping `file_roots` BEFORE `manifest`.
     let mut fin_task = tokio::task::spawn_blocking({
         let rr = recv_root.clone();
         let budgets_fin = shared.budgets.clone();
@@ -86,10 +159,13 @@ pub(crate) async fn run_folder_receiver_finalize(
     });
 
     let mut local_cancelled = false;
+    let mut timed_out = false;
     let mut remote_abort: Option<TransferState> = None;
     let mut ctrl_closed = false;
     let mut hb_tick = tokio::time::interval(PREPARE_HEARTBEAT_INTERVAL);
     hb_tick.tick().await;
+    let finalize_deadline = tokio::time::sleep(Duration::from_secs(finalize_phase_deadline_secs(dir_count)));
+    tokio::pin!(finalize_deadline);
     let mut last_synced = 0u64;
 
     let fin_res = loop {
@@ -99,9 +175,14 @@ pub(crate) async fn run_folder_receiver_finalize(
                 local_cancelled = true;
                 cancel_flag.store(true, Ordering::SeqCst);
             }
+            () = &mut finalize_deadline, if !timed_out => {
+                // P2-2: Signal pre-commit cancel on overall finalize deadline while STILL joining `fin_task`.
+                timed_out = true;
+                cancel_flag.store(true, Ordering::SeqCst);
+            }
             remote = ctrl_rx.next_frame(), if !ctrl_closed && remote_abort.is_none() => match remote {
-                Ok(msg) => {
-                    let st = handle_terminal_or_bad_folder_recv_msg(fsm, &msg, send, tid, setup_timeout, "Finalizing").await;
+                Ok(f) => {
+                    let st = handle_terminal_or_bad_folder_recv_msg(fsm, &f.msg, send, tid, setup_timeout, "Finalizing").await;
                     cancel_flag.store(true, Ordering::SeqCst);
                     remote_abort = Some(st);
                 }
@@ -115,13 +196,15 @@ pub(crate) async fn run_folder_receiver_finalize(
                     }
                 }
             },
-            _ = hb_tick.tick(), if !local_cancelled && remote_abort.is_none() && !ctrl_closed => {
+            _ = hb_tick.tick(), if !local_cancelled && !timed_out && remote_abort.is_none() && !ctrl_closed => {
                 let cur = dirs_synced.load(Ordering::Relaxed).min(max_dirs_synced);
                 if cur > last_synced && cur <= max_dirs_synced
                     && let Ok(prog) = fsm.on_local_finalize_progress(cur)
                 {
                     last_synced = cur;
-                    let _ = write_control_cancellable(send, &FolderMessage::FinalizeProgress(prog), setup_timeout, cancel_rx).await;
+                    view.dirs_synced = cur;
+                    mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
+                    let _ = send.write_cbor_cancellable(&FolderMessage::FinalizeProgress(prog), setup_timeout, cancel_rx).await;
                 }
             }
             res = &mut fin_task => break res,
@@ -133,39 +216,56 @@ pub(crate) async fn run_folder_receiver_finalize(
             if let Some(err) = cleanup_error {
                 record_staging_cleanup_error(shared, &staging_key, err).await;
             }
+            view.dirs_synced = max_dirs_synced;
             view.durability = Some(durability);
             if remote_abort.is_none()
                 && let Ok(complete) = fsm.on_durably_finalized(durability)
             {
-                let _ = write_cbor_frame_with_timeout(
-                    send, &FolderMessage::Complete(complete), MAX_CONTROL_FRAME_BYTES, setup_timeout,
-                ).await;
-                let _ = send.finish();
-                let _ = tokio::time::timeout(Duration::from_millis(250), send.wait_acknowledged()).await;
+                send.write_terminal_and_finish(&FolderMessage::Complete(complete), setup_timeout).await;
             }
             TransferState::Completed { final_name, durability }
         }
         Ok(Ok(FinalizeOutcome::FinalizedDurabilityUncertain { final_name, reason })) => {
-            let _ = send.reset(9);
+            send.reset(9);
             TransferState::FinalizedDurabilityUncertain { final_name, reason }
         }
         Ok(Ok(FinalizeOutcome::CancelledBeforeCommit)) => {
             if let Some(st) = remote_abort {
                 return st;
             }
+            if timed_out && !local_cancelled {
+                send_folder_cancel(send, tid, TransferCancelReason::TimedOut, setup_timeout).await;
+                return TransferState::Failed { reason: "folder finalization deadline exceeded".into() };
+            }
             let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
             send_folder_cancel(send, tid, reason, setup_timeout).await;
             TransferState::Cancelled { reason: format!("{reason:?}") }
         }
         Ok(Err(e)) => {
-            cleanup_staging_async(shared, recv_root, staging_key).await;
-            send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
-            TransferState::Failed { reason: format!("folder finalization failed: {e}") }
+            let err_desc = format!("folder finalization failed: {e}");
+            match recover_after_finalize_failure_async(shared, recv_root, staging_key, view.file_name.clone(), err_desc.clone()).await {
+                FinalizeFailureRecovery::ConfirmedPreCommit => {
+                    send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+                    TransferState::Failed { reason: err_desc }
+                }
+                FinalizeFailureRecovery::PreserveAsUncertain { final_name, reason } => {
+                    send.reset(9);
+                    TransferState::FinalizedDurabilityUncertain { final_name, reason }
+                }
+            }
         }
         Err(e) => {
-            cleanup_staging_async(shared, recv_root, staging_key).await;
-            send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
-            TransferState::Failed { reason: format!("folder finalization worker panicked: {e}") }
+            let err_desc = format!("folder finalization worker panicked: {e}");
+            match recover_after_finalize_failure_async(shared, recv_root, staging_key, view.file_name.clone(), err_desc.clone()).await {
+                FinalizeFailureRecovery::ConfirmedPreCommit => {
+                    send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout).await;
+                    TransferState::Failed { reason: err_desc }
+                }
+                FinalizeFailureRecovery::PreserveAsUncertain { final_name, reason } => {
+                    send.reset(9);
+                    TransferState::FinalizedDurabilityUncertain { final_name, reason }
+                }
+            }
         }
     }
 }

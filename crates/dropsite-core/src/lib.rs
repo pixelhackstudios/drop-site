@@ -19,6 +19,7 @@ mod folder_outbound_manifest;
 mod folder_stream_recv;
 mod folder_stream_recv_fin;
 mod folder_stream_send;
+pub mod folder_wire;
 pub mod pairing;
 mod pairing_session;
 mod rate_limit;

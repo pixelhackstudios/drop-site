@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use cap_std::fs::Dir;
 
@@ -29,6 +30,9 @@ pub struct ConfinedReceiveRoot {
     staging_dir: Dir,
     staging_identity: FileIdentity,
     cleanup_allowance: EmergencyCleanupAllowance,
+    /// In-process serializer acquired BEFORE opening `.staging.lock` so concurrent local threads
+    /// waiting on the coordination lock hold zero extra OS file descriptors (`P1-02`).
+    coord_mutex: Mutex<()>,
 }
 
 /// Exclusive staged transfer directory, kernel liveness lock (`P1-17`), and payload file inside
@@ -97,6 +101,7 @@ impl ConfinedReceiveRoot {
             staging_dir,
             staging_identity: staging_ev.identity,
             cleanup_allowance: EmergencyCleanupAllowance::default(),
+            coord_mutex: Mutex::new(()),
         })
     }
 
@@ -106,6 +111,7 @@ impl ConfinedReceiveRoot {
     pub fn staging_dir(&self) -> &Dir { &self.staging_dir }
     pub fn staging_identity(&self) -> FileIdentity { self.staging_identity }
     pub(crate) fn cleanup_allowance(&self) -> &EmergencyCleanupAllowance { &self.cleanup_allowance }
+    pub(crate) fn coord_mutex(&self) -> &Mutex<()> { &self.coord_mutex }
     /// Persistent OS directory handles retained by this root (`root_dir` + `staging_dir`).
     pub fn persistent_handle_count(&self) -> usize { PERSISTENT_RECEIVE_ROOT_HANDLES }
     pub fn active_cleanup_handles(&self) -> usize { self.cleanup_allowance.active_handles() }

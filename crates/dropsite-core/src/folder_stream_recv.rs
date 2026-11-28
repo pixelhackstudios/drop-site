@@ -10,14 +10,13 @@ use dropsite_transfers::{
     BlockingIoTracker, BudgetedFolderManifest, ConfinedReceiveRoot, FolderReceiveResult,
     RECEIVER_STREAM_BUFFER_BYTES, StagedFolderTransfer, TransferError, stream_recv_folder_verified,
 };
-use dropsite_transport::IrohSendStream;
 use tokio::sync::{oneshot, watch};
 
 use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::folder_io::{
-    FolderControlFrameReader, PrefixedIrohTransferSource, classify_folder_read_error,
-    cleanup_staged_folder_async, handle_terminal_or_bad_folder_recv_msg, send_folder_cancel,
-    send_folder_protocol_error,
+    BudgetedFolderFrame, FolderControlFrameReader, FolderControlFrameWriter,
+    PrefixedIrohTransferSource, classify_folder_read_error, cleanup_staged_folder_async,
+    handle_terminal_or_bad_folder_recv_msg, send_folder_cancel, send_folder_protocol_error,
 };
 use crate::folder_stream_recv_fin::run_folder_receiver_finalize;
 use crate::transfer_io::{
@@ -28,7 +27,8 @@ use crate::transfer_state::{TransferState, TransferView};
 use crate::transfer_stream_recv_fin::cleanup_staging_async;
 
 /// Receive verified folder stream (`0x07`) while monitoring rate-limited sender liveness frames
-/// (`FolderPrepareProgress` + `FolderAuditProgress`), then hand off to durable folder finalization.
+/// (`FolderPrepareProgress` + `FolderAuditProgress`) with an independent absolute audit deadline
+/// (`P2-1`), then hand off to durable folder finalization.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_folder_receiver_streaming(
     shared: &Arc<RuntimeShared>,
@@ -38,7 +38,7 @@ pub(crate) async fn run_folder_receiver_streaming(
     fsm: &mut ReceiverFolderFsm,
     view: &mut TransferView,
     tid: TransferId,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     ctrl_rx: &mut FolderControlFrameReader,
     mut data_rx: oneshot::Receiver<IncomingDataStream>,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
@@ -52,8 +52,6 @@ pub(crate) async fn run_folder_receiver_streaming(
     let total_entries = (manifest.files().len() as u64).saturating_add(manifest.dirs().len() as u64);
     let mut last_progress_at = Instant::now();
 
-    // 1. Await `STREAM_KIND_FOLDER_DATA` (`0x07`) rendezvous while allowing legal `Streaming`-phase
-    //    `PrepareProgress` / `AuditProgress` frames that may arrive ahead of `0x07` across QUIC streams.
     let data_deadline = tokio::time::sleep(setup_timeout);
     tokio::pin!(data_deadline);
     let (header_frame, mut data_recv) = loop {
@@ -125,8 +123,8 @@ pub(crate) async fn run_folder_receiver_streaming(
                 res = &mut recv_fut => break match res {
                     Ok(r) => Ok(r),
                     Err(TransferError::IntegrityMismatch(m)) => {
-                        if let Ok(msg) = ctrl_rx.next_frame_with_timeout(Duration::from_millis(400)).await {
-                            Err(handle_terminal_or_bad_folder_recv_msg(fsm, &msg, send, tid, setup_timeout, "Streaming").await)
+                        if let Ok(f) = ctrl_rx.next_frame_with_timeout(Duration::from_millis(400)).await {
+                            Err(handle_terminal_or_bad_folder_recv_msg(fsm, &f.msg, send, tid, setup_timeout, "Streaming").await)
                         } else {
                             send_folder_cancel(send, tid, TransferCancelReason::IntegrityFailed, setup_timeout).await;
                             Err(TransferState::Failed { reason: format!("IntegrityFailed: {m}") })
@@ -153,17 +151,21 @@ pub(crate) async fn run_folder_receiver_streaming(
                     }
                 }
                 _ = prog_tick.tick() => {
+                    // P2-1: Enforce absolute audit-phase deadline independently of payload progress.
+                    if audit_deadline.is_some_and(|d| Instant::now() >= d) {
+                        cancel_flag.store(true, Ordering::SeqCst);
+                        send_folder_cancel(send, tid, TransferCancelReason::TimedOut, setup_timeout).await;
+                        break Err(TransferState::Failed { reason: "folder audit phase deadline exceeded".into() });
+                    }
                     let cur = bytes_received.load(Ordering::Relaxed);
                     if cur > last_seen {
                         last_seen = cur;
                         last_progress_at = Instant::now();
                         coalescer.maybe_emit(shared, view, cur).await;
-                    } else if last_progress_at.elapsed() >= idle_timeout
-                        || audit_deadline.is_some_and(|d| Instant::now() >= d)
-                    {
+                    } else if last_progress_at.elapsed() >= idle_timeout {
                         cancel_flag.store(true, Ordering::SeqCst);
                         send_folder_cancel(send, tid, TransferCancelReason::TimedOut, setup_timeout).await;
-                        break Err(TransferState::Failed { reason: "folder streaming idle or audit timeout".into() });
+                        break Err(TransferState::Failed { reason: "folder streaming idle timeout".into() });
                     }
                 }
             }
@@ -209,8 +211,8 @@ async fn handle_streaming_ctrl_frame(
     fsm: &mut ReceiverFolderFsm,
     view: &mut TransferView,
     tid: TransferId,
-    send: &mut IrohSendStream,
-    remote: Result<FolderMessage, crate::CoreError>,
+    send: &mut FolderControlFrameWriter,
+    remote: Result<BudgetedFolderFrame, crate::CoreError>,
     prep_limiter: &mut PrepareProgressLimiter,
     audit_limiter: &mut PrepareProgressLimiter,
     last_progress_at: &mut Instant,
@@ -218,15 +220,15 @@ async fn handle_streaming_ctrl_frame(
     total_entries: u64,
 ) -> Result<(), TransferState> {
     let setup_timeout = shared.config.stream_setup_timeout;
-    let msg = match remote {
-        Ok(m) => m,
+    let frame = match remote {
+        Ok(f) => f,
         Err(e) => return Err(classify_folder_read_error(e, send, tid, setup_timeout, "Streaming").await),
     };
-    if let Err(e) = msg.validate_bounds() {
+    if let Err(e) = frame.msg.validate_bounds() {
         send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "bounds violation", setup_timeout).await;
         return Err(TransferState::Failed { reason: format!("ProtocolViolation: {e}") });
     }
-    match msg {
+    match frame.msg {
         FolderMessage::PrepareProgress(p) => {
             if !prep_limiter.try_consume() {
                 send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "FolderPrepareProgress rate limit exceeded", setup_timeout).await;
@@ -238,6 +240,7 @@ async fn handle_streaming_ctrl_frame(
                 return Err(TransferState::Failed { reason: format!("ProtocolViolation: {e}") });
             }
             *last_progress_at = Instant::now();
+            view.prep_entry_index = Some(p.entry_index);
             view.bytes_prepared = p.file_hashed_bytes;
             mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
             Ok(())
@@ -251,10 +254,16 @@ async fn handle_streaming_ctrl_frame(
                 send_folder_protocol_error(send, Some(tid), ErrorCode::ProtocolViolation, "invalid FolderAuditProgress", setup_timeout).await;
                 return Err(TransferState::Failed { reason: format!("ProtocolViolation: {e}") });
             }
-            *last_progress_at = Instant::now();
-            audit_deadline.get_or_insert_with(|| {
+            let deadline = *audit_deadline.get_or_insert_with(|| {
                 Instant::now() + Duration::from_secs(audit_phase_deadline_secs(total_entries))
             });
+            if Instant::now() >= deadline {
+                send_folder_cancel(send, tid, TransferCancelReason::TimedOut, setup_timeout).await;
+                return Err(TransferState::Failed { reason: "folder audit phase deadline exceeded".into() });
+            }
+            *last_progress_at = Instant::now();
+            view.entries_audited = a.entries_audited;
+            mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
             Ok(())
         }
         other => Err(handle_terminal_or_bad_folder_recv_msg(fsm, &other, send, tid, setup_timeout, "Streaming").await),

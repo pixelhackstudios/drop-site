@@ -84,8 +84,20 @@ pub struct TransferView {
     pub dir_count: Option<u64>,
     /// Declared canonical manifest byte length for Folder transfers (`None` for SingleFile).
     pub manifest_bytes: Option<u64>,
+    /// Canonical manifest bytes sent or received so far (`Folder` manifest phase, `P2-4`).
+    pub manifest_bytes_transferred: u64,
+    /// Staged subdirectories created so far (`Folder` `StagingDirs` phase, `P2-4`).
+    pub dirs_staged: u64,
+    /// Source file index currently being hashed during lazy `Folder` Bao prep (`P2-4`).
+    pub prep_entry_index: Option<u64>,
+    /// Bao preparation bytes hashed for the current file (`SingleFile` or `prep_entry_index`).
     pub bytes_prepared: u64,
+    /// Payload bytes transferred across verified Bao streams.
     pub bytes_transferred: u64,
+    /// Source entries audited during post-stream `Folder` tree audit (`P2-4`).
+    pub entries_audited: u64,
+    /// Directories synced during pre-rename bottom-up `Folder` finalization (`P2-4`).
+    pub dirs_synced: u64,
     pub state: TransferState,
     /// Bao root hex (SingleFile) or folder tree_root hex (Folder) once committed.
     pub bao_root_hex: Option<String>,

@@ -6,9 +6,8 @@ use dropsite_protocol::{
     TransferMessage, decode_bounded,
 };
 use dropsite_transfers::{
-    ConfinedReceiveRoot, RecoveryReport, ResourceBudgetManager, STAGING_DIR_NAME,
-    TransferBudgetConfig, TransferDataSink, TransferDataSource, TransferError,
-    recover_all_finalizing_with_budgets,
+    ConfinedReceiveRoot, RecoveryReport, ResourceBudgetManager, STAGING_DIR_NAME, TransferDataSink,
+    TransferDataSource, TransferError, recover_all_finalizing_with_budgets,
 };
 use dropsite_transport::{IrohConnection, IrohRecvStream, IrohSendStream, TransportError};
 use serde::Serialize;
@@ -265,22 +264,32 @@ impl PrepareProgressLimiter {
     }
 }
 
-/// Recover interrupted transfers and clean abandoned pre-commit staging ONLY when `.dropsite-staging`
-/// already exists (preserving zero pre-consent side effects while surfacing all per-record errors).
+/// Recover interrupted transfers using Core's authoritative `ResourceBudgetManager` and shared
+/// `ConfinedReceiveRoot`, creating `.dropsite-staging` ONLY if it already exists (`P1-02`).
 pub(crate) async fn run_startup_recovery(
     receive_dir: Option<PathBuf>,
-    budget_cfg: TransferBudgetConfig,
-) -> Result<RecoveryReport, CoreError> {
+    budgets: ResourceBudgetManager,
+    existing_root: Option<std::sync::Arc<ConfinedReceiveRoot>>,
+) -> Result<(RecoveryReport, Option<std::sync::Arc<ConfinedReceiveRoot>>), CoreError> {
+    if let Some(root) = existing_root {
+        let root_c = root.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            recover_all_finalizing_with_budgets(&root_c, &budgets)
+        })
+        .await
+        .map_err(|e| CoreError::Transfer(TransferError::Io(format!("recovery task failed: {e}"))))??;
+        return Ok((report, Some(root)));
+    }
     let Some(dir) = receive_dir else {
-        return Ok(RecoveryReport::default());
+        return Ok((RecoveryReport::default(), None));
     };
-    tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || -> Result<_, TransferError> {
         if !dir.join(STAGING_DIR_NAME).is_dir() {
-            return Ok(RecoveryReport::default());
+            return Ok((RecoveryReport::default(), None));
         }
-        let root = ConfinedReceiveRoot::open(&dir)?;
-        let budgets = ResourceBudgetManager::new(budget_cfg);
-        recover_all_finalizing_with_budgets(&root, &budgets)
+        let root = std::sync::Arc::new(ConfinedReceiveRoot::open(&dir)?);
+        let report = recover_all_finalizing_with_budgets(&root, &budgets)?;
+        Ok((report, Some(root)))
     })
     .await
     .map_err(|e| CoreError::Transfer(TransferError::Io(format!("recovery task failed: {e}"))))?

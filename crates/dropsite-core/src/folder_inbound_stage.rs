@@ -10,17 +10,15 @@ use dropsite_transfers::{
     BudgetedFolderManifest, ConfinedReceiveRoot, StagedFolderTransfer, StreamingManifestDecoder,
     TransferError, ValidatedFolderOffer,
 };
-use dropsite_transport::IrohSendStream;
 use tokio::sync::watch;
 
-use crate::engine::RuntimeShared;
+use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::folder_io::{
-    FolderControlFrameReader, classify_folder_read_error, cleanup_staged_folder_async,
+    BudgetedFolderFrame, FolderControlFrameReader, FolderControlFrameWriter,
+    classify_folder_read_error, cleanup_staged_folder_async,
     handle_terminal_or_bad_folder_recv_msg, send_folder_cancel, send_folder_protocol_error,
 };
-use crate::transfer_io::{
-    ControlWriteAbort, PREPARE_HEARTBEAT_INTERVAL, write_control_cancellable,
-};
+use crate::transfer_io::{ControlWriteAbort, PREPARE_HEARTBEAT_INTERVAL};
 use crate::transfer_state::{TransferState, TransferView};
 
 #[allow(clippy::too_many_arguments)]
@@ -29,14 +27,15 @@ pub(crate) async fn receive_and_decode_manifest(
     validated: ValidatedFolderOffer,
     fsm: &mut ReceiverFolderFsm,
     view: &mut TransferView,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     ctrl_rx: &mut FolderControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
 ) -> Result<BudgetedFolderManifest, TransferState> {
     let setup_timeout = shared.config.stream_setup_timeout;
     let idle_timeout = shared.config.transfer_idle_timeout;
     let tid = validated.transfer_id;
-    let overall_deadline = Instant::now() + Duration::from_secs(manifest_phase_deadline_secs(validated.manifest_bytes));
+    let overall_deadline =
+        Instant::now() + Duration::from_secs(manifest_phase_deadline_secs(validated.manifest_bytes));
 
     let mut decoder = match StreamingManifestDecoder::new(validated, shared.budgets.clone()) {
         Ok(d) => Some(d),
@@ -69,8 +68,8 @@ pub(crate) async fn receive_and_decode_manifest(
                 return Err(TransferState::Failed { reason: "manifest chunk inactivity timeout".into() });
             }
             remote = ctrl_rx.next_frame() => {
-                let msg = match remote {
-                    Ok(m) => m,
+                let BudgetedFolderFrame { msg, _permit: frame_permit } = match remote {
+                    Ok(f) => f,
                     Err(e) => return Err(classify_folder_read_error(e, send, tid, setup_timeout, "AwaitingManifest").await),
                 };
                 if let Err(e) = msg.validate_bounds() {
@@ -88,8 +87,12 @@ pub(crate) async fn receive_and_decode_manifest(
                         };
                         let chunk_len = chunk.data.len() as u64;
                         let mut dec = decoder.take().expect("decoder present");
+                        // P1-01: Keep `frame_permit` alive across `spawn_blocking` until `chunk` drops.
                         let push_res = tokio::task::spawn_blocking(move || {
-                            dec.push_chunk(&chunk.data)?;
+                            let res = dec.push_chunk(&chunk.data);
+                            drop(chunk);
+                            drop(frame_permit);
+                            res?;
                             Ok::<_, TransferError>(dec)
                         })
                         .await;
@@ -109,8 +112,9 @@ pub(crate) async fn receive_and_decode_manifest(
                             }
                         }
                         received_manifest_bytes = received_manifest_bytes.saturating_add(chunk_len);
-                        view.bytes_prepared = received_manifest_bytes;
+                        view.manifest_bytes_transferred = received_manifest_bytes;
                         if is_last {
+                            mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
                             let dec = decoder.take().expect("decoder present");
                             let fin_res = tokio::task::spawn_blocking(move || dec.finish()).await;
                             return match fin_res {
@@ -140,8 +144,9 @@ pub(crate) async fn stage_manifest_directories(
     staged: StagedFolderTransfer,
     manifest: &Arc<BudgetedFolderManifest>,
     fsm: &mut ReceiverFolderFsm,
+    view: &mut TransferView,
     tid: TransferId,
-    send: &mut IrohSendStream,
+    send: &mut FolderControlFrameWriter,
     ctrl_rx: &mut FolderControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
     cancel_flag: &Arc<AtomicBool>,
@@ -163,7 +168,8 @@ pub(crate) async fn stage_manifest_directories(
         }
     });
 
-    let overall_deadline = tokio::time::sleep(Duration::from_secs(staging_phase_deadline_secs(dir_count)));
+    let overall_deadline =
+        tokio::time::sleep(Duration::from_secs(staging_phase_deadline_secs(dir_count)));
     tokio::pin!(overall_deadline);
     let mut hb_tick = tokio::time::interval(PREPARE_HEARTBEAT_INTERVAL);
     hb_tick.tick().await;
@@ -190,7 +196,11 @@ pub(crate) async fn stage_manifest_directories(
                 return Err(TransferState::Failed { reason: "folder directory staging deadline exceeded".into() });
             }
             res = &mut stage_task => match res {
-                Ok((s, Ok(()))) => return Ok(s),
+                Ok((s, Ok(()))) => {
+                    view.dirs_staged = dir_count;
+                    mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
+                    return Ok(s);
+                }
                 Ok((s, Err(TransferError::Cancelled))) => {
                     cleanup_staged_folder_async(shared, recv_root.clone(), s).await;
                     let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
@@ -213,7 +223,7 @@ pub(crate) async fn stage_manifest_directories(
                     cleanup_staged_folder_async(shared, recv_root.clone(), s).await;
                 }
                 return Err(match remote {
-                    Ok(m) => handle_terminal_or_bad_folder_recv_msg(fsm, &m, send, tid, setup_timeout, "StagingDirs").await,
+                    Ok(f) => handle_terminal_or_bad_folder_recv_msg(fsm, &f.msg, send, tid, setup_timeout, "StagingDirs").await,
                     Err(e) => classify_folder_read_error(e, send, tid, setup_timeout, "StagingDirs").await,
                 });
             }
@@ -223,7 +233,9 @@ pub(crate) async fn stage_manifest_directories(
                     && let Ok(prog) = fsm.on_local_stage_progress(cur)
                 {
                     last_sent = cur;
-                    if let Err(abort) = write_control_cancellable(send, &FolderMessage::StageProgress(prog), setup_timeout, cancel_rx).await {
+                    view.dirs_staged = cur;
+                    mutate_snapshot(shared, |st| { st.active_transfers.insert(view.local_id, view.clone()); }).await;
+                    if let Err(abort) = send.write_cbor_cancellable(&FolderMessage::StageProgress(prog), setup_timeout, cancel_rx).await {
                         cancel_flag.store(true, Ordering::SeqCst);
                         if let Ok((s, _)) = stage_task.await {
                             cleanup_staged_folder_async(shared, recv_root.clone(), s).await;
