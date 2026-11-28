@@ -3,6 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
+use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 
 use crate::{DeviceId, IdentityError, UserId};
@@ -17,9 +18,21 @@ pub struct TrustedDeviceRecord {
     pub trusted_at_unix: u64,
 }
 
+/// Identifies one uninterrupted grant of device trust.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustGeneration([u8; 32]);
+
 pub trait TrustStore: Send + Sync {
     fn is_trusted(&self, device_id: &DeviceId) -> Result<bool, IdentityError>;
     fn get(&self, device_id: &DeviceId) -> Result<Option<TrustedDeviceRecord>, IdentityError>;
+    /// Stores without durable generation support cannot authorize resume.
+    fn trust_generation(
+        &self,
+        _device_id: &DeviceId,
+    ) -> Result<Option<TrustGeneration>, IdentityError> {
+        Ok(None)
+    }
+
     fn trust_device(&self, record: TrustedDeviceRecord) -> Result<(), IdentityError>;
     fn revoke_device(&self, device_id: &DeviceId) -> Result<bool, IdentityError>;
     fn list_trusted(&self) -> Result<Vec<TrustedDeviceRecord>, IdentityError>;
@@ -29,19 +42,27 @@ pub trait TrustStore: Send + Sync {
 struct PersistedTrustFile {
     version: u16,
     devices: Vec<TrustedDeviceRecord>,
+    #[serde(default)]
+    generations: BTreeMap<DeviceId, TrustGeneration>,
+}
+
+#[derive(Clone, Default)]
+struct TrustEntries {
+    devices: BTreeMap<DeviceId, TrustedDeviceRecord>,
+    generations: BTreeMap<DeviceId, TrustGeneration>,
 }
 
 /// Durable CBOR-backed device trust store with atomic temp+sync+rename updates.
 pub struct FileTrustStore {
     path: Option<PathBuf>,
-    entries: RwLock<BTreeMap<DeviceId, TrustedDeviceRecord>>,
+    entries: RwLock<TrustEntries>,
 }
 
 impl FileTrustStore {
     /// Open or initialize a persistent trust store on disk.
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, IdentityError> {
         let path = path.into();
-        let mut entries = BTreeMap::new();
+        let mut entries = TrustEntries::default();
         if path.exists() {
             let bytes = std::fs::read(&path)
                 .map_err(|e| IdentityError::TrustStore(format!("read trust store: {e}")))?;
@@ -54,12 +75,32 @@ impl FileTrustStore {
                 )));
             }
             for rec in parsed.devices {
-                entries.insert(rec.device_id, rec);
+                entries.devices.insert(rec.device_id, rec);
+            }
+            entries.generations = parsed.generations;
+            entries
+                .generations
+                .retain(|id, _| entries.devices.contains_key(id));
+        }
+        let mut migrated = false;
+        for id in entries.devices.keys() {
+            if let std::collections::btree_map::Entry::Vacant(entry) =
+                entries.generations.entry(*id)
+            {
+                entry.insert(new_generation()?);
+                migrated = true;
             }
         }
-        Ok(Self {
+        let store = Self {
             path: Some(path),
+            entries: RwLock::new(TrustEntries::default()),
+        };
+        if migrated {
+            store.persist_locked(&entries)?;
+        }
+        Ok(Self {
             entries: RwLock::new(entries),
+            ..store
         })
     }
 
@@ -67,14 +108,11 @@ impl FileTrustStore {
     pub fn ephemeral() -> Self {
         Self {
             path: None,
-            entries: RwLock::new(BTreeMap::new()),
+            entries: RwLock::new(TrustEntries::default()),
         }
     }
 
-    fn persist_locked(
-        &self,
-        entries: &BTreeMap<DeviceId, TrustedDeviceRecord>,
-    ) -> Result<(), IdentityError> {
+    fn persist_locked(&self, entries: &TrustEntries) -> Result<(), IdentityError> {
         let Some(path) = &self.path else {
             return Ok(());
         };
@@ -84,7 +122,8 @@ impl FileTrustStore {
         }
         let payload = PersistedTrustFile {
             version: 1,
-            devices: entries.values().cloned().collect(),
+            devices: entries.devices.values().cloned().collect(),
+            generations: entries.generations.clone(),
         };
         let mut encoded = Vec::new();
         ciborium::into_writer(&payload, &mut encoded)
@@ -112,7 +151,7 @@ impl TrustStore for FileTrustStore {
             .entries
             .read()
             .map_err(|_| IdentityError::TrustStore("lock poisoned".into()))?;
-        Ok(guard.contains_key(device_id))
+        Ok(guard.devices.contains_key(device_id))
     }
 
     fn get(&self, device_id: &DeviceId) -> Result<Option<TrustedDeviceRecord>, IdentityError> {
@@ -120,7 +159,7 @@ impl TrustStore for FileTrustStore {
             .entries
             .read()
             .map_err(|_| IdentityError::TrustStore("lock poisoned".into()))?;
-        Ok(guard.get(device_id).cloned())
+        Ok(guard.devices.get(device_id).cloned())
     }
 
     fn trust_device(&self, record: TrustedDeviceRecord) -> Result<(), IdentityError> {
@@ -128,8 +167,16 @@ impl TrustStore for FileTrustStore {
             .entries
             .write()
             .map_err(|_| IdentityError::TrustStore("lock poisoned".into()))?;
-        guard.insert(record.device_id, record);
-        self.persist_locked(&guard)
+        let mut updated = guard.clone();
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            updated.generations.entry(record.device_id)
+        {
+            entry.insert(new_generation()?);
+        }
+        updated.devices.insert(record.device_id, record);
+        self.persist_locked(&updated)?;
+        *guard = updated;
+        Ok(())
     }
 
     fn revoke_device(&self, device_id: &DeviceId) -> Result<bool, IdentityError> {
@@ -137,11 +184,27 @@ impl TrustStore for FileTrustStore {
             .entries
             .write()
             .map_err(|_| IdentityError::TrustStore("lock poisoned".into()))?;
-        let removed = guard.remove(device_id).is_some();
-        if removed {
-            self.persist_locked(&guard)?;
+        if !guard.devices.contains_key(device_id) {
+            return Ok(false);
         }
-        Ok(removed)
+        guard.devices.remove(device_id);
+        guard.generations.remove(device_id);
+        self.persist_locked(&guard)?;
+        Ok(true)
+    }
+
+    fn trust_generation(
+        &self,
+        device_id: &DeviceId,
+    ) -> Result<Option<TrustGeneration>, IdentityError> {
+        if self.path.is_none() {
+            return Ok(None);
+        }
+        let guard = self
+            .entries
+            .read()
+            .map_err(|_| IdentityError::TrustStore("lock poisoned".into()))?;
+        Ok(guard.generations.get(device_id).copied())
     }
 
     fn list_trusted(&self) -> Result<Vec<TrustedDeviceRecord>, IdentityError> {
@@ -149,8 +212,16 @@ impl TrustStore for FileTrustStore {
             .entries
             .read()
             .map_err(|_| IdentityError::TrustStore("lock poisoned".into()))?;
-        Ok(guard.values().cloned().collect())
+        Ok(guard.devices.values().cloned().collect())
     }
+}
+
+fn new_generation() -> Result<TrustGeneration, IdentityError> {
+    let mut token = [0; 32];
+    OsRng
+        .try_fill_bytes(&mut token)
+        .map_err(|err| IdentityError::TrustStore(format!("generate trust epoch: {err}")))?;
+    Ok(TrustGeneration(token))
 }
 
 fn sync_parent_dir(path: &Path) {

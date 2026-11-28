@@ -7,6 +7,7 @@
 pub mod cbor;
 mod cbor_preflight;
 pub mod crypto;
+pub mod file_resume;
 pub mod folder_fsm;
 mod folder_manifest_wire;
 mod folder_sender_fsm;

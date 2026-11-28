@@ -105,3 +105,57 @@ fn test_trust_store_device_specific_persistence_and_revocation() {
     assert!(reopened.revoke_device(&id_a.device_id()).expect("revoke"));
     assert!(!reopened.is_trusted(&id_a.device_id()).expect("revoked"));
 }
+
+#[test]
+fn trust_generation_survives_reopen_and_changes_after_repairing() {
+    #[derive(serde::Serialize)]
+    struct LegacyTrustFile {
+        version: u16,
+        devices: Vec<TrustedDeviceRecord>,
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("trust.cbor");
+    let identity = LocalIdentity::generate("peer").unwrap();
+    let id = identity.device_id();
+    let record = TrustedDeviceRecord {
+        device_id: id,
+        user_id: identity.user_id(),
+        device_label: "peer".into(),
+        trusted_at_unix: 1_700_000_000,
+    };
+    ciborium::into_writer(
+        &LegacyTrustFile {
+            version: 1,
+            devices: vec![record.clone()],
+        },
+        std::fs::File::create(&path).unwrap(),
+    )
+    .unwrap();
+
+    let original = FileTrustStore::open(&path)
+        .unwrap()
+        .trust_generation(&id)
+        .unwrap()
+        .unwrap();
+    let reopened = FileTrustStore::open(&path).unwrap();
+    assert_eq!(reopened.trust_generation(&id).unwrap(), Some(original));
+    reopened.trust_device(record.clone()).unwrap();
+    assert_eq!(reopened.trust_generation(&id).unwrap(), Some(original));
+    assert!(reopened.revoke_device(&id).unwrap());
+    drop(reopened);
+
+    let reopened = FileTrustStore::open(&path).unwrap();
+    assert_eq!(reopened.trust_generation(&id).unwrap(), None);
+    reopened.trust_device(record).unwrap();
+    let renewed = reopened.trust_generation(&id).unwrap().unwrap();
+    assert_ne!(renewed, original);
+    drop(reopened);
+    assert_eq!(
+        FileTrustStore::open(&path)
+            .unwrap()
+            .trust_generation(&id)
+            .unwrap(),
+        Some(renewed)
+    );
+}

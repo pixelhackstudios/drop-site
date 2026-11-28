@@ -16,7 +16,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub use cert::{DeviceCertificate, LocalIdentity, verify_certificate};
 pub use secret_store::{EncryptedFileSecretStore, EphemeralSecretStore, SecretStore};
-pub use trust_store::{FileTrustStore, TrustStore, TrustedDeviceRecord};
+pub use trust_store::{FileTrustStore, TrustGeneration, TrustStore, TrustedDeviceRecord};
 
 /// Algorithm tag for Ed25519 keys (allows future algorithm agility without wire breakage).
 pub const ALG_ED25519: u8 = 1;
