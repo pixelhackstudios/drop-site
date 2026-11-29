@@ -316,7 +316,10 @@ pub fn persist_single_file_resume_checkpoint(
     use crate::resume_fault::{CheckpointBoundary, reached};
     let payload_durability = sync_file_durable_level(payload)?;
     let proof_durability = sync_file_durable_level(proof)?;
-    reached(CheckpointBoundary::PayloadSynced);
+    reached(
+        CheckpointBoundary::PayloadSynced,
+        record.checkpointed_prefix,
+    );
     let _ = transfer_dir.remove_file(RESUME_TEMP_NAME);
     let _temp_permit = budgets.try_acquire_open_file()?;
     let (mut temp, _) = open_child_file_create_new_nofollow(transfer_dir, RESUME_TEMP_NAME, None)?;
@@ -324,13 +327,13 @@ pub fn persist_single_file_resume_checkpoint(
         .map_err(|e| TransferError::Io(format!("write resume record failed: {e}")))?;
     let record_durability = sync_file_durable_level(&temp)?;
     drop(temp);
-    reached(CheckpointBoundary::TempSynced);
+    reached(CheckpointBoundary::TempSynced, record.checkpointed_prefix);
     transfer_dir
         .rename(RESUME_TEMP_NAME, transfer_dir, RESUME_RECORD_NAME)
         .map_err(|e| TransferError::Io(format!("replace resume record failed: {e}")))?;
-    reached(CheckpointBoundary::Renamed);
+    reached(CheckpointBoundary::Renamed, record.checkpointed_prefix);
     let dir_durability = sync_dir_handle(transfer_dir)?;
-    reached(CheckpointBoundary::DirSynced);
+    reached(CheckpointBoundary::DirSynced, record.checkpointed_prefix);
     Ok(combine_durability(
         combine_durability(payload_durability, proof_durability),
         combine_durability(record_durability, dir_durability),

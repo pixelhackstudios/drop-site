@@ -5,6 +5,9 @@
 //! boundary and the checkpoint ordinal, for example `renamed:2`; the process
 //! exits immediately when that checkpoint reaches the boundary. This models an
 //! abrupt process termination. It does not model loss of unsynchronized data.
+//! `DROPSITE_TEST_CHECKPOINT_LOG` names a file that receives one
+//! `<ordinal> <prefix>` line per checkpoint, so tests can expect exact durable
+//! prefixes whichever checkpoint trigger fired (owner decision D3).
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CheckpointBoundary {
@@ -19,9 +22,23 @@ pub(crate) enum CheckpointBoundary {
 }
 
 #[cfg(feature = "resume-test-hooks")]
-pub(crate) fn reached(boundary: CheckpointBoundary) {
+pub(crate) fn reached(boundary: CheckpointBoundary, prefix: u64) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static CHECKPOINTS: AtomicU64 = AtomicU64::new(0);
+    if boundary == CheckpointBoundary::PayloadSynced {
+        let ordinal = CHECKPOINTS.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Ok(log) = std::env::var("DROPSITE_TEST_CHECKPOINT_LOG") {
+            use std::io::Write;
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log)
+            {
+                let _ = writeln!(file, "{ordinal} {prefix}");
+                let _ = file.sync_all();
+            }
+        }
+    }
     let Ok(spec) = std::env::var("DROPSITE_TEST_EXIT_AT_CHECKPOINT") else {
         return;
     };
@@ -35,9 +52,6 @@ pub(crate) fn reached(boundary: CheckpointBoundary) {
         "dir_synced" => CheckpointBoundary::DirSynced,
         _ => return,
     };
-    if boundary == CheckpointBoundary::PayloadSynced {
-        CHECKPOINTS.fetch_add(1, Ordering::SeqCst);
-    }
     if boundary == target && ordinal.parse() == Ok(CHECKPOINTS.load(Ordering::SeqCst)) {
         std::process::exit(86);
     }
@@ -45,4 +59,4 @@ pub(crate) fn reached(boundary: CheckpointBoundary) {
 
 #[cfg(not(feature = "resume-test-hooks"))]
 #[inline(always)]
-pub(crate) fn reached(_boundary: CheckpointBoundary) {}
+pub(crate) fn reached(_boundary: CheckpointBoundary, _prefix: u64) {}

@@ -315,7 +315,12 @@ pub(crate) async fn interrupt(lose_ack: bool) -> Interrupted {
     if lose_ack {
         assert_eq!(record.checkpointed_prefix, 0);
     } else {
-        assert!(record.checkpointed_prefix >= 4 * 1024 * 1024);
+        // Checkpoints fire at 4 MiB or 2 s (D3), so on a slow host a time
+        // flush can land before 4 MiB and shift later batch boundaries
+        // (4,145,152 bytes under a 15% CPU quota). The fixture needs a
+        // nonzero, group-aligned durable prefix short of the file.
+        assert!(record.checkpointed_prefix > 0);
+        assert!(record.checkpointed_prefix.is_multiple_of(16 * 1024));
     }
     assert!(record.checkpointed_prefix < payload.len() as u64);
     drop(claims);

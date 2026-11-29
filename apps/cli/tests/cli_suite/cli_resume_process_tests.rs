@@ -180,7 +180,7 @@ fn paired_peers() -> Peers {
 }
 
 impl Peers {
-    fn listen(&self, profile: &Path, extra_env: Option<(&str, &str)>) -> (Running, String) {
+    fn listen(&self, profile: &Path, extra_env: &[(&str, &str)]) -> (Running, String) {
         let mut args = vec![
             "listen",
             "--data-dir",
@@ -194,7 +194,7 @@ impl Peers {
             args.extend(["--receive-dir", path(&self.receive_dir)]);
         }
         let mut command = cli(&args);
-        if let Some((key, value)) = extra_env {
+        for (key, value) in extra_env {
             command.env(key, value);
         }
         let running = Running::spawn(command);
@@ -279,11 +279,11 @@ impl Peers {
 #[test]
 fn separate_processes_survive_abrupt_kill_and_repair_only_missing_bytes() {
     let peers = paired_peers();
-    let (listener, ticket) = peers.listen(peers.receiver.path(), None);
+    let (listener, ticket) = peers.listen(peers.receiver.path(), &[]);
     let send = peers.send_throttled(&ticket);
     listener.wait_line("TRANSFER_OFFER", Duration::from_secs(15));
     // Abruptly terminate both processes after half the payload was sent. The
-    // receiver checkpoints every 4 MiB, so it holds at least one checkpoint.
+    // receiver checkpoints at 4 MiB or 2 s (D3), so it holds at least one.
     send.wait_progress(PAYLOAD_BYTES / 2, Duration::from_secs(60));
     send.kill();
     listener.kill();
@@ -291,11 +291,11 @@ fn separate_processes_survive_abrupt_kill_and_repair_only_missing_bytes() {
 
     let (id, checkpointed) = peers.retained();
     assert!(
-        (4 * MIB..PAYLOAD_BYTES).contains(&checkpointed),
+        (1..PAYLOAD_BYTES).contains(&checkpointed) && checkpointed.is_multiple_of(16 * 1024),
         "{checkpointed}"
     );
 
-    let (listener, ticket) = peers.listen(peers.receiver.path(), None);
+    let (listener, ticket) = peers.listen(peers.receiver.path(), &[]);
     let retry = cli(&[
         "retry",
         "--data-dir",
@@ -337,11 +337,17 @@ fn receiver_exit_at_each_checkpoint_boundary_resumes_from_the_durable_prefix() {
         ("dir_synced", true),
     ] {
         // Ordinal 1 is the empty record written at commitment; 2 and 3 are
-        // the 4 MiB and 8 MiB checkpoints.
+        // the next two checkpoints. Their prefixes depend on which D3
+        // trigger fired, so the receiver logs each one.
         let spec = format!("{boundary}:3");
+        let log_dir = tempfile::tempdir().unwrap();
+        let log = log_dir.path().join("checkpoints.log");
         let (listener, ticket) = peers.listen(
             peers.receiver.path(),
-            Some(("DROPSITE_TEST_EXIT_AT_CHECKPOINT", spec.as_str())),
+            &[
+                ("DROPSITE_TEST_EXIT_AT_CHECKPOINT", spec.as_str()),
+                ("DROPSITE_TEST_CHECKPOINT_LOG", path(&log)),
+            ],
         );
         let send = peers.send_throttled(&ticket);
         let mut listener = listener;
@@ -354,20 +360,25 @@ fn receiver_exit_at_each_checkpoint_boundary_resumes_from_the_durable_prefix() {
         );
 
         let (id, checkpointed) = peers.retained();
-        if second_visible {
-            assert!(
-                (8 * MIB..PAYLOAD_BYTES).contains(&checkpointed),
-                "{boundary}: {checkpointed}"
-            );
-        } else {
-            assert!(
-                (4 * MIB..8 * MIB).contains(&checkpointed),
-                "{boundary}: {checkpointed}"
-            );
-        }
+        let logged = std::fs::read_to_string(&log).unwrap();
+        let prefix_of = |ordinal: u64| -> u64 {
+            logged
+                .lines()
+                .filter_map(|line| line.split_once(' '))
+                .find(|(n, _)| n.parse() == Ok(ordinal))
+                .and_then(|(_, prefix)| prefix.parse().ok())
+                .unwrap_or_else(|| panic!("{boundary}: ordinal {ordinal} not logged: {logged}"))
+        };
+        let (second, third) = (prefix_of(2), prefix_of(3));
+        assert!(
+            0 < second && second < third && third < PAYLOAD_BYTES,
+            "{logged}"
+        );
+        let expected = if second_visible { third } else { second };
+        assert_eq!(checkpointed, expected, "{boundary}: {logged}");
 
         // Receiver-initiated retry: the original sender is online and starts it.
-        let (sender_listener, sender_ticket) = peers.listen(peers.sender.path(), None);
+        let (sender_listener, sender_ticket) = peers.listen(peers.sender.path(), &[]);
         let retry = cli(&[
             "retry",
             "--data-dir",
