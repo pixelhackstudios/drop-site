@@ -1,13 +1,12 @@
 # M1.4 Slice 1 acceptance inventory
 
-Status: engineering baseline accepted by independent review at
-`7a3863e066966cda83d311631a2eef915ddd38cd`, with three-platform production CI
-green ([run 46210557213](https://github.com/pixelhackstudios/drop-site/actions/runs/46210557213)).
-A release-activation candidate on top of it enables the capability in normal
-builds and closes the stalled-EOF checkpoint boundary; it passes local gates
-and a normal-release-binary interrupt, restart and retry, and awaits an
-authorized commit and native CI (see "Release activation"). Slice 1 closes on
-independent acceptance of that candidate.
+Status: release-activated candidate
+`780b4ee7109c67ca39a3390bb988834b873e0a46` passed local gates, a normal
+release-binary interrupt, restart and retry, and three-platform production CI
+([run 46211670816](https://github.com/pixelhackstudios/drop-site/actions/runs/46211670816):
+210 Linux, 207 Windows and 208 macOS passing test executions). The engineering
+baseline before activation, `7a3863e`, was accepted by independent review.
+Slice 1 closes on independent acceptance of `780b4ee`.
 
 This inventory applies the corrective directive and independent review alongside
 [the approved spike contract](../spikes/transfer-resume/README.md), the
@@ -66,7 +65,7 @@ the run. The verified baseline is run 46210557213 at `7a3863e`.
 | Interop | Verified locally | `cli_interop_tests.rs` (opt-in) | Current CLI (advertises resume) with M1.2 `23cab50`: file both directions (`interop-m1_2-23cab50`). With M1.3 `2390db5`: file and folder both directions (`interop-m1_3-2390db5`)  Repeated after activation (`activation-interop-m1_2`, `-m1_3`) | Not run in CI (needs historical binaries) |
 | Offline LAN | Verified on Linux | `resume_offline_lan_test.rs` (namespace) | Unprivileged namespace with only `lo` and `10.77.0.1/24`: LAN-only binding, mDNS on, interrupt, restart, retry, byte-identical output; egress 105 samples, no external remotes (`offline-lan-netns-mdns`). Negative control refuses on a connected host | Linux only. The socket-snapshot monitor cannot exclude single unconnected UDP datagrams between samples |
 | mDNS lifetime | Fixed | Core `engine.rs` discovery task | Found by the offline evidence: with mDNS on, a shut-down Core kept 2 strong references after 60 s (`mdns-release-probe-host`, `-netns`). Discovery now has a stop signal: released immediately (`mdns-release-probe-netns-fixed`) | None |
-| Release gate | Enabled in the activation candidate | `config.rs` `FILE_RESUME_SUPPORTED = true`; fault hooks behind `resume-test-hooks`, rejected by `scripts/check_repo.py` outside dev-dependencies | See "Release activation" | Native CI of the activation candidate |
+| Release gate | Enabled | `config.rs` `FILE_RESUME_SUPPORTED = true`; fault hooks behind `resume-test-hooks`, rejected by `scripts/check_repo.py` outside dev-dependencies | See "Release activation" | None |
 
 Fixed in passing: the receiver and folder finalizer authorization early return
 reported a clean cancel when staging cleanup failed (`P1-17`). Exposed when the
@@ -80,7 +79,7 @@ gate shifted timing in `test_p1_17_core_receiver_surfaces_staging_cleanup_failur
 | Pending authenticated data on a stalled stream | Defect reproduced and fixed. After a 3 s stall the durable prefix was 0 (`stall-checkpoint-red`). The age trigger is now a wall-clock deadline raced against the decoder: 1,032,192 bytes (63 complete groups of a 1 MiB prefix) persisted during the stall | `stalled_stream_checkpoints_pending_authenticated_data`, `stall-checkpoint-green`. 256 MiB with resume after the change: 274–293 MiB/s, 64 checkpoints (`timer-measure-ext4-with-resume-1..3`) |
 | Retention capacity during retained-to-active retry | Defect reproduced and fixed. During activation the claim left the dormant registry uncounted, so two more admissions for the peer succeeded (`retry-capacity-red`). The slot now moves to the live set under the same lock | `activating_retry_keeps_its_retention_slot`, `retry-capacity-green` |
 | Native CI on `f3d9813` ([run 46206050905](https://github.com/pixelhackstudios/drop-site/actions/runs/46206050905)) | macOS failed four tests at the shared `interrupt()` fixture assertion `checkpointed_prefix >= 4 MiB`, which encoded the byte-only policy. Reproduced under a 15% CPU quota (prefix 4,145,152; `macos-fixture-repro-cpuquota-15%`). The fixture now requires a nonzero, group-aligned prefix short of the file; the CLI boundary tests assert exact prefixes from a test-hook checkpoint log. The separate-process CLI tests did execute and pass on macOS in that run (correction from the independent review). Verified at `7a3863e` | `macos-fixture-fixed-cpuquota-15-*`, `cli-process-exact-prefix-cpuquota-25`, run 46210557213 |
-| Final authenticated batch while awaiting clean EOF | Defect reproduced and fixed (review source finding). With the whole response delivered and no EOF, only 4,194,304 of 5,242,887 bytes were durable after the deadline (`stalled-eof-red`). The EOF wait now races the same deadline; all 5,242,887 bytes are checkpointed, and the receive still does not complete without clean EOF | `stalled_eof_checkpoints_the_final_authenticated_batch`, `stalled-eof-green`. Local only; part of the activation candidate |
+| Final authenticated batch while awaiting clean EOF | Defect reproduced and fixed (review source finding). With the whole response delivered and no EOF, only 4,194,304 of 5,242,887 bytes were durable after the deadline (`stalled-eof-red`). The EOF wait now races the same deadline; all 5,242,887 bytes are checkpointed, and the receive still does not complete without clean EOF | `stalled_eof_checkpoints_the_final_authenticated_batch`, `stalled-eof-green`; native at `780b4ee` (run 46211670816) |
 | Alternative `TrustStore` implementations | Documented | `SECURITY.md`: only `FileTrustStore` linearizes publication; other shared stores must override `commit_if_trusted` |
 
 ## Measurements (ext4, release build)
@@ -151,7 +150,7 @@ dev-dependencies and default features.
 | Normal release binary resumes | Two release CLI processes, interactive consent on stdin, no test flags, unthrottled 1 GiB file on ext4. Both processes SIGKILLed after the first durable checkpoint; both profiles listed the retained transfer (4,194,304 checkpointed); after restart, a sender `retry` repaired exactly 1,069,547,520 bytes, SHA-256 matched, no records remained | `release-binary-interrupt-restart-retry` |
 | Workspace with the gate open | `make check`, `make lint`, `make test` pass | `activation-final-check`, `-lint`, `-test` |
 | Historical peers with the gate open | M1.2 and M1.3 interop pass in both directions | `activation-interop-m1_2`, `-m1_3` |
-| Native CI of the activation candidate | Pending an authorized commit | — |
+| Native CI of the activation candidate | Governance, Ubuntu, Windows and macOS passed at `780b4ee`, including the stalled-EOF regression on all three platforms; the macOS mDNS diagnostic remains a non-blocking failure | run 46211670816 |
 
 ## Mandatory Slice 2 work
 
