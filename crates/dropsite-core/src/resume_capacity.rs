@@ -18,15 +18,33 @@ use crate::engine::RuntimeShared;
 /// registry before this drops, so it is briefly counted twice, never zero.
 pub(crate) struct ReceiveSlot {
     shared: Arc<RuntimeShared>,
-    local_id: u64,
+    token: u64,
 }
 
 impl Drop for ReceiveSlot {
     fn drop(&mut self) {
         if let Ok(mut live) = self.shared.resume_receive_slots.lock() {
-            live.retain(|(id, _)| *id != self.local_id);
+            live.retain(|(token, _)| *token != self.token);
         }
     }
+}
+
+fn next_token() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Keep a retained claim counted while a retry activates it. Call while the
+/// dormant registry lock that removed the claim is still held, so the slot
+/// moves from dormant to live without ever being free. No capacity check:
+/// the claim already owned this slot.
+pub(crate) fn hold_activating(shared: &Arc<RuntimeShared>, peer: DeviceId) -> Option<ReceiveSlot> {
+    let token = next_token();
+    shared.resume_receive_slots.lock().ok()?.push((token, peer));
+    Some(ReceiveSlot {
+        shared: shared.clone(),
+        token,
+    })
 }
 
 pub(crate) fn admits(total: usize, for_peer: usize) -> bool {
@@ -37,7 +55,6 @@ pub(crate) fn admits(total: usize, for_peer: usize) -> bool {
 /// the receiver must decline.
 pub(crate) async fn try_reserve(
     shared: &Arc<RuntimeShared>,
-    local_id: u64,
     peer: DeviceId,
 ) -> Option<ReceiveSlot> {
     #[cfg(test)]
@@ -55,10 +72,11 @@ pub(crate) async fn try_reserve(
     if !admits(total, for_peer) {
         return None;
     }
-    live.push((local_id, peer));
+    let token = next_token();
+    live.push((token, peer));
     Some(ReceiveSlot {
         shared: shared.clone(),
-        local_id,
+        token,
     })
 }
 

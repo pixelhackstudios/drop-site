@@ -176,8 +176,9 @@ pub fn finalize_transfer_durable_with_hooks(
 }
 
 /// Decides, at the instant of publication, whether the atomic rename may run.
-/// It must call `rename` exactly once and return `true`, or not call it and
-/// return `false`. Core holds the authorization it checks across the call.
+/// It calls `rename` at most once, while holding the authorization it checks,
+/// and returns whether that authorization held. `rename` itself declines when
+/// the transfer was cancelled meanwhile; either refusal aborts before commit.
 pub type CommitGuard<'a> = &'a dyn Fn(&mut dyn FnMut()) -> bool;
 
 /// `finalize_transfer_durable_with_hooks`, with the atomic rename run inside
@@ -232,16 +233,21 @@ pub fn finalize_transfer_durable_guarded(
             }
         }
 
+        // Cancellation is checked again inside the guard: the guard may wait
+        // for its lock, and a cancel that lands meanwhile precedes the commit.
         let mut renamed = None;
         let authorized = !cancel_flag.load(Ordering::SeqCst)
             && commit_guard(&mut || {
+                if cancel_flag.load(Ordering::SeqCst) {
+                    return;
+                }
                 renamed = Some(root.finalize_candidate_atomic(
                     &transfer_dir,
                     &cand,
                     staged_evidence.identity,
                 ));
             });
-        if !authorized {
+        if !authorized || renamed.is_none() {
             record.phase = FinalizationPhase::AbortingPreCommit;
             let _ = persist_record_durable(&transfer_dir, &record)?;
             root.cleanup_owned_staging_with_hooks(

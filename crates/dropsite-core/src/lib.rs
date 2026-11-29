@@ -101,6 +101,8 @@ pub enum CoreError {
 }
 
 #[cfg(test)]
+mod resume_capacity_test;
+#[cfg(test)]
 mod resume_checkpoint_policy_test;
 #[cfg(test)]
 mod resume_discard_test;

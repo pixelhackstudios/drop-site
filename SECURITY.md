@@ -85,7 +85,16 @@ Use established, audited cryptographic primitives only:
   the receiver evaluates the transfer's trust requirement under the trust
   store's cross-process lock and performs the atomic rename while holding it,
   so every revocation or re-pairing in any process is ordered entirely before
-  or after publication (review finding P1-14). Trust reads run off the async runtime under a
+  or after publication (review finding P1-14). The cancellation flag is checked again
+  inside that locked section, so a cancel that arrives while the finalizer
+  waits for the lock also prevents publication.
+- `TrustStore::commit_if_trusted` carries this guarantee only for
+  `FileTrustStore`. The trait's default implementation checks and then
+  commits without a lock and is ordered only against changes made through
+  the same instance. Any alternative store whose records another process or
+  instance can modify must override it and hold the same lock its mutations
+  take across the commit; otherwise publication is not linearized with
+  revocation. Trust reads run off the async runtime under a
   shared gate. Local revocation holds that gate exclusively across the store
   update and the transfer sweep, so admission cannot race it.
 - A receiver retry intent authorizes nothing. The original sender checks its

@@ -11,6 +11,7 @@ mod transfers_suite {
     mod transfers_resume_checkpoint_tests;
     mod transfers_resume_discard_tests;
     mod transfers_resume_repair_tests;
+    mod transfers_resume_stall_tests;
     mod transfers_slice2_confinement_and_handles_tests;
     mod transfers_slice2_p1_02_terminal_tests;
     mod transfers_slice2_p2_stream_tests;

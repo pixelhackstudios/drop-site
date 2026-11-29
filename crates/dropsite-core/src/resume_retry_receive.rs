@@ -56,8 +56,11 @@ pub(crate) async fn receive_retry(
             .map(|(key, _)| key.clone())
             .ok_or_else(|| ProtocolError::Violation("resume record unavailable".into()))?;
         let claim = owned.remove(&key).expect("located retained claim");
-        (key, claim)
+        // The slot moves from dormant to live under the same lock (D4).
+        let slot = crate::resume_capacity::hold_activating(&shared, peer);
+        (key, (claim, slot))
     };
+    let (claim, _retention_slot) = claim;
     let record = claim.record.clone();
     let need = TrustRequirement::Generation(record.peer_trust_generation);
     let (wire_key, mut view) = attempt_view(

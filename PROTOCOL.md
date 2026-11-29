@@ -225,8 +225,9 @@ reject the transfer.
 
 The receiver checkpoints authenticated progress when 4 MiB is pending or when
 the oldest unpersisted authenticated leaf is two seconds old, whichever comes
-first. A checkpoint always contains authenticated payload; the age is
-evaluated as leaves arrive.
+first. A checkpoint always contains authenticated payload. The age is a
+wall-clock deadline, so authenticated data pending when a stream stalls is
+persisted at the deadline rather than when the next leaf arrives.
 
 On a fresh authenticated session the original sender opens a control stream
 with `Retry` as its first message. The receiver looks up the durable ID and

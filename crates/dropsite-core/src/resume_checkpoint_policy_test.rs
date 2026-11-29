@@ -14,6 +14,20 @@ const MIB: u64 = 1024 * 1024;
 /// 1 MiB/s the byte trigger alone would first checkpoint after roughly 4 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn slow_stream_checkpoints_within_the_time_trigger() {
+    let received = first_checkpoint_after(250).await;
+    // The throttle caps arrival at about 2 MiB per 2 s, so the margin covers
+    // snapshot progress lag, slab granularity and persist time. A slower host
+    // only lowers the figure. Under the byte-only policy this measured
+    // 4,177,920 bytes; with the time trigger, 1,966,080.
+    assert!(
+        received < 3 * MIB,
+        "first checkpoint waited for the byte trigger: {received} bytes"
+    );
+}
+
+/// Bytes the receiver had when its first durable checkpoint appeared, with
+/// the sender reading one 256 KiB slab per `read_delay_ms`.
+async fn first_checkpoint_after(read_delay_ms: u64) -> u64 {
     let alice = tempfile::tempdir().unwrap();
     let bob = tempfile::tempdir().unwrap();
     let (alice_id, bob_id) = (
@@ -23,8 +37,7 @@ async fn slow_stream_checkpoints_within_the_time_trigger() {
     let alice_trust = trust(alice.path(), &bob_id);
     let bob_trust = trust(bob.path(), &alice_id);
     let mut sender_config = config(alice.path());
-    // One 256 KiB slab per 250 ms bounds the source at about 1 MiB/s.
-    sender_config.stream_io_fault_hooks.read_delay_ms = 250;
+    sender_config.stream_io_fault_hooks.read_delay_ms = read_delay_ms;
     let sender = start_core_with_config(alice_id, alice_trust, sender_config)
         .await
         .unwrap();
@@ -90,19 +103,10 @@ async fn slow_stream_checkpoints_within_the_time_trigger() {
     };
     let elapsed = started.elapsed();
     eprintln!(
-        "first-checkpoint-ms={} received-bytes={received_at_first_checkpoint}",
-        elapsed.as_millis()
-    );
-    // The throttle caps arrival at about 2 MiB per 2 s, so the margin covers
-    // snapshot progress lag, slab granularity and persist time. A slower host
-    // only lowers the figure. Under the byte-only policy this measured
-    // 4,177,920 bytes; with the time trigger, 1,966,080.
-    assert!(
-        received_at_first_checkpoint < 3 * MIB,
-        "first checkpoint waited for the byte trigger: {received_at_first_checkpoint} bytes \
-         after {} ms",
+        "read-delay-ms={read_delay_ms} first-checkpoint-ms={} received-bytes={received_at_first_checkpoint}",
         elapsed.as_millis()
     );
     sender.shutdown().await;
     receiver.shutdown().await;
+    received_at_first_checkpoint
 }

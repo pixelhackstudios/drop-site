@@ -48,9 +48,7 @@ pub(crate) async fn negotiate(
         view.resume_fallback = Some("sender resume capacity reached".into());
         return Ok((None, None));
     };
-    if let Some(slot) =
-        crate::resume_capacity::try_reserve(shared, view.local_id, view.peer_device_id).await
-    {
+    if let Some(slot) = crate::resume_capacity::try_reserve(shared, view.peer_device_id).await {
         return Ok((Some(commitment), Some(slot)));
     }
     let declined = TransferMessage::Resume(FileResumeFrame {

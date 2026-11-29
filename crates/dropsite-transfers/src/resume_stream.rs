@@ -21,8 +21,8 @@ use dropsite_protocol::file_resume::{MissingFileRange, validate_file_resume_rang
 
 const CHECKPOINT_BATCH_BYTES: usize = 4 * 1024 * 1024;
 /// Owner decision D3: checkpoint at 4 MiB or when the oldest authenticated
-/// unpersisted leaf is this old, whichever comes first. Evaluated as each
-/// leaf is authenticated; a stalled stream checkpoints on its next leaf.
+/// unpersisted leaf is this old, whichever comes first. The age is a
+/// wall-clock deadline, so pending data is persisted during a stall too.
 pub const CHECKPOINT_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(2);
 const MAX_PENDING_PARENTS: usize = 4096;
 pub const RESUME_RECEIVE_BUFFER_BYTES: usize =
@@ -104,7 +104,29 @@ pub async fn stream_recv_resume_verified<S: TransferDataSource>(
         if cancel.load(Ordering::Relaxed) {
             return Err(TransferError::Cancelled);
         }
-        match decoder.next().await {
+        // Await the next item; while waiting, persist authenticated data that
+        // reaches the age trigger, so a stalled stream still checkpoints.
+        let next = decoder.next();
+        tokio::pin!(next);
+        let step = loop {
+            let Some(due_at) = pending
+                .first_leaf_at
+                .map(|first| first + CHECKPOINT_MAX_AGE)
+            else {
+                break (&mut next).await;
+            };
+            tokio::select! {
+                biased;
+                step = &mut next => break step,
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due_at)) => {
+                    let batch = std::mem::replace(&mut pending, PendingBatch::new(0));
+                    flush_batch(staged, proof, record, budgets, &tracker, memory.clone(), batch)
+                        .await?;
+                    pending = PendingBatch::new(record.checkpointed_prefix);
+                }
+            }
+        };
+        match step {
             ResponseDecoderNext::More((next, item)) => {
                 decoder = next;
                 match item {
