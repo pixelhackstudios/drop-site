@@ -18,10 +18,11 @@ tokio.workspace = true
 tracing.workspace = true
 
 [features]
-# Test builds only. Enables the incomplete single-file resume capability for
-# integration test binaries. Release builds must never enable it until M1.4
-# Slice 1 acceptance; `scripts/check_repo.py` rejects it outside dev-dependencies.
-unreleased-file-resume = ["dropsite-transfers/resume-test-hooks"]
+# Test builds only. Enables resume fault hooks (checkpoint-boundary process
+# exit and checkpoint logging) for integration test binaries. Release builds
+# must never enable it; `scripts/check_repo.py` rejects it outside
+# dev-dependencies and default features.
+resume-test-hooks = ["dropsite-transfers/resume-test-hooks"]
 
 [dev-dependencies]
 tempfile.workspace = true

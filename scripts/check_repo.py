@@ -198,8 +198,9 @@ def check_workspace_licenses(manifest: Path, errors: list[str], warnings: list[s
     return audited
 
 
-UNRELEASED_RESUME_FEATURE = "unreleased-file-resume"
-TEST_ONLY_FEATURES = (UNRELEASED_RESUME_FEATURE, "resume-test-hooks")
+# Resume fault hooks may only reach test builds. `unreleased-file-resume` is
+# the retired pre-activation name and stays forbidden.
+TEST_ONLY_FEATURES = ("resume-test-hooks", "unreleased-file-resume")
 
 
 def check_production_layering(errors: list[str]) -> None:
@@ -224,7 +225,7 @@ def check_production_layering(errors: list[str]) -> None:
         if name not in PERMITTED_DAG:
             continue
         allowed_internal = PERMITTED_DAG[name]
-        # The incomplete M1.4 resume capability may only reach test builds.
+        # Resume fault hooks may only reach test builds.
         for feature in TEST_ONLY_FEATURES:
             if any(feature in entry for entry in pkg.get("features", {}).get("default", [])):
                 errors.append(f"Release gate violation: `{name}` enables `{feature}` by default")

@@ -37,8 +37,10 @@ impl TransferDataSource for StallingSource {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stalled_stream_checkpoints_pending_authenticated_data() {
+/// Feed `limit` bytes of a valid response for a file of `size` bytes (or the
+/// whole response when `limit` is `None`), stall, and return the in-memory
+/// and durable checkpoint prefixes after the deadline plus one second.
+async fn checkpoint_after_stall(size: usize, limit: Option<usize>) -> (u64, u64) {
     let temp = tempfile::tempdir().unwrap();
     let root = ConfinedReceiveRoot::open(&temp.path().join("receive")).unwrap();
     let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
@@ -52,7 +54,7 @@ async fn stalled_stream_checkpoints_pending_authenticated_data() {
             trusted_at_unix: 1,
         })
         .unwrap();
-    let data = vec![0x5au8; 8 * 1024 * 1024];
+    let data = vec![0x5au8; size];
     let mut source = tempfile::tempfile().unwrap();
     source.write_all(&data).unwrap();
     source.seek(SeekFrom::Start(0)).unwrap();
@@ -97,10 +99,11 @@ async fn stalled_stream_checkpoints_pending_authenticated_data() {
     .unwrap();
     let mut encoded = Vec::new();
     encode_ranges_validated(&source, &outboard, &ChunkRanges::all(), &mut encoded).unwrap();
+    let limit = limit.unwrap_or(encoded.len());
     let mut incoming = StallingSource {
         bytes: encoded,
         offset: 0,
-        limit: 1024 * 1024,
+        limit,
     };
     let ranges = [MissingFileRange {
         start: 0,
@@ -118,16 +121,34 @@ async fn stalled_stream_checkpoints_pending_authenticated_data() {
         BlockingIoTracker::new(),
     );
     let stalled = tokio::time::timeout(CHECKPOINT_MAX_AGE + Duration::from_secs(1), receive).await;
-    assert!(stalled.is_err(), "the source never finishes");
-    let durable = load_single_file_resume_checkpoint(&staged.transfer_dir, &budgets).unwrap();
-    eprintln!(
-        "stalled checkpoint: in_memory={} durable={}",
-        record.checkpointed_prefix, durable.checkpointed_prefix
-    );
     assert!(
-        durable.checkpointed_prefix > 0,
+        stalled.is_err(),
+        "a response without clean EOF must not complete: {stalled:?}"
+    );
+    let durable = load_single_file_resume_checkpoint(&staged.transfer_dir, &budgets).unwrap();
+    (record.checkpointed_prefix, durable.checkpointed_prefix)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_stream_checkpoints_pending_authenticated_data() {
+    let (in_memory, durable) = checkpoint_after_stall(8 * 1024 * 1024, Some(1024 * 1024)).await;
+    eprintln!("stalled checkpoint: in_memory={in_memory} durable={durable}");
+    assert!(
+        durable > 0,
         "pending authenticated data was not checkpointed during the stall"
     );
-    assert_eq!(durable.checkpointed_prefix, record.checkpointed_prefix);
-    assert!(durable.checkpointed_prefix < 1024 * 1024);
+    assert_eq!(durable, in_memory);
+    assert!(durable < 1024 * 1024);
+}
+
+/// The whole authenticated response arrives but the sender never closes the
+/// stream. The final batch must still be checkpointed by the deadline, and
+/// the receive must not complete, since publication requires clean EOF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_eof_checkpoints_the_final_authenticated_batch() {
+    let size = 5 * 1024 * 1024 + 7;
+    let (in_memory, durable) = checkpoint_after_stall(size, None).await;
+    eprintln!("stalled eof checkpoint: in_memory={in_memory} durable={durable}");
+    assert_eq!(durable, size as u64, "final batch waited for EOF");
+    assert_eq!(durable, in_memory);
 }

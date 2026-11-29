@@ -21,10 +21,11 @@ pub const DEFAULT_FINALIZE_ACK_TIMEOUT: Duration = Duration::from_secs(60);
 /// Compile-time capability gate (`P1-06`, `PROTOCOL.md` §6.1): enabled in Slice 3 now that
 /// end-to-end M1.3 folder transfer runtime is complete.
 pub const FOLDER_TRANSFER_SUPPORTED: bool = true;
-/// Single-file resume is available only to test builds until M1.4 Slice 1
-/// acceptance: Core unit tests, or integration test binaries that enable the
-/// `unreleased-file-resume` feature through a dev-dependency.
-pub const FILE_RESUME_SUPPORTED: bool = cfg!(any(test, feature = "unreleased-file-resume"));
+/// Compile-time capability gate for single-file resume (`PROTOCOL.md` §7),
+/// enabled at M1.4 Slice 1 release activation. Advertisement still requires a
+/// persistent profile (`CoreConfig::resume_state_dir`) and bilateral support.
+/// The fault hooks remain behind the test-only `resume-test-hooks` feature.
+pub const FILE_RESUME_SUPPORTED: bool = true;
 
 #[derive(Clone)]
 pub struct CoreConfig {

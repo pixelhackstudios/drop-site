@@ -72,9 +72,12 @@ Use established, audited cryptographic primitives only:
     re-pairing instead restores the earlier state and denies. There is no
     unprivileged Windows mechanism to make the revocation durable against
     power loss before the call returns, and an anti-rollback marker kept in
-    the same storage would roll back with it. The exposure is bounded: the
-    revived device is visible in the trusted list and can be revoked again,
-    and retained resume eligibility still expires 24 hours after acceptance.
+    the same storage would roll back with it. The revived device is visible
+    in the trusted list and can be revoked again. Two exposures follow and
+    must not be conflated: a retained resume bound to the old generation
+    stays bounded by its 24-hour eligibility period, but the restored
+    ordinary trust has no such bound and persists until the user revokes the
+    device again.
     Enabling persistent resume authorization on Windows at this level remains
     part of the owner-controlled release decision.
 - Resume authorization requires the peer's current trust generation from a

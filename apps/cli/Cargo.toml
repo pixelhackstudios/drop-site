@@ -13,6 +13,6 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-# Test-only: lets the CLI binaries built for integration tests exercise resume.
-dropsite-core = { path = "../../crates/dropsite-core", features = ["unreleased-file-resume"] }
+# Test-only: resume fault hooks for the CLI binaries built for integration tests.
+dropsite-core = { path = "../../crates/dropsite-core", features = ["resume-test-hooks"] }
 tempfile.workspace = true

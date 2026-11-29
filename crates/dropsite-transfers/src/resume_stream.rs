@@ -203,7 +203,29 @@ pub async fn stream_recv_resume_verified<S: TransferDataSource>(
                 }
             }
             ResponseDecoderNext::Done(reader) => {
-                if let Err(error) = reader.verify_clean_eof().await {
+                // Completion still requires clean EOF, but the final batch is
+                // already authenticated: honor the deadline while waiting.
+                let eof = reader.verify_clean_eof();
+                tokio::pin!(eof);
+                let clean = loop {
+                    let Some(due_at) = pending
+                        .first_leaf_at
+                        .map(|first| first + CHECKPOINT_MAX_AGE)
+                    else {
+                        break (&mut eof).await;
+                    };
+                    tokio::select! {
+                        biased;
+                        clean = &mut eof => break clean,
+                        _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due_at)) => {
+                            let batch = std::mem::replace(&mut pending, PendingBatch::new(0));
+                            flush_batch(staged, proof, record, budgets, &tracker, memory.clone(), batch)
+                                .await?;
+                            pending = PendingBatch::new(record.checkpointed_prefix);
+                        }
+                    }
+                };
+                if let Err(error) = clean {
                     return Err(match error {
                         TransferError::Io(_) => TransferError::ResumeInterrupted,
                         other => other,

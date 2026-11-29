@@ -191,7 +191,8 @@ Folder transfers extend M1.2 with metadata-first offers, authenticated post-cons
 
 The v2 extension identifier `dropsite.file-resume.v1` requires bilateral
 advertisement. A peer without the extension uses the existing single-file
-exchange. Release builds keep advertisement disabled pending Slice 1 acceptance.
+exchange. Release builds advertise the extension from persistent profiles; an
+ephemeral identity never advertises it.
 
 Resume control frames use deterministic CBOR with a version field set to 1.
 A frame is bounded to 4096 encoded bytes, eight levels of nesting, and 103

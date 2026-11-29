@@ -1,8 +1,8 @@
 //! Retained single-file transfer commands: `resumable`, `retry`, `discard`.
 //!
 //! All state comes from `CoreSnapshot::resumable_transfers`; actions are
-//! `CoreCommand`s. Release builds do not advertise resume, so these commands
-//! report no retained transfers there.
+//! `CoreCommand`s. Ephemeral profiles never advertise resume, so these
+//! commands report no retained transfers for them.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
