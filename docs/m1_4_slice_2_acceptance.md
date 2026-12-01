@@ -1,6 +1,6 @@
 # M1.4 Slice 2 acceptance inventory
 
-Status as of 2026-11-30 in America/Edmonton. The enabled native acceptance candidate is `10abebdc7c8f83145f99ccf3a9a5eb0d812ce934`, published on main. Independent acceptance remains open. Baseline source is `5ef0313632317fe7b78f2f3dbf65b98a563b3a4a`. The closed Slice 1 baseline is recorded separately in [its acceptance inventory](m1_4_slice_1_acceptance.md). Statements below about uncommitted work describe the historical state when that evidence was collected.
+Status as of 2026-11-30 in America/Edmonton. The enabled source was first tested at `10abebdc7c8f83145f99ccf3a9a5eb0d812ce934`. Published main now resolves to `eec1b2e432d02656ffac595a48c30413ade56ab2`; independent acceptance remains open. Independent acceptance remains open. Baseline source is `5ef0313632317fe7b78f2f3dbf65b98a563b3a4a`. The closed Slice 1 baseline is recorded separately in [its acceptance inventory](m1_4_slice_1_acceptance.md). Statements below about uncommitted work describe the historical state when that evidence was collected.
 
 ## Native acceptance of the enabled candidate
 
@@ -8,6 +8,12 @@ Status as of 2026-11-30 in America/Edmonton. The enabled native acceptance candi
 - P1-04 incremental request binding is accepted as the architectural direction, subject to final verification. The string-valued terminal classification dependency remains a maintenance concern.
 - Production release-binary process recovery has local Linux/ext4 evidence; Windows/NTFS and macOS/APFS production-entry-point recovery has not yet been established. Workspace tests and release-binary recovery are separate evidence.
 - A portable local driver, `.harness/native_release_process.py`, was exercised with a locked release build of the candidate on Linux 7.0.0-44-generic x86-64, ext4, Rust 1.98.0. `native-acceptance-portable-release-linux` exited 0 in 3,911 ms; 2,097,152 bytes of a 270,532,608-byte tree were retained and 268,435,456 bytes repaired. Both file SHA-256 checks matched. The process test reports file-flush durability with directory sync unavailable and does not test power loss. The driver has not yet run natively on Windows or macOS.
+
+### Follow-up matrix on eec1b2e
+
+Production workflow run [46584231927](https://github.com/pixelhackstudios/drop-site/actions/runs/46584231927) tested `eec1b2e432d02656ffac595a48c30413ade56ab2`: governance, Linux and macOS jobs passed; Windows failed. Linux reported 253 passed and 16 ignored and executed both ext4 source identity tests. macOS executed the required persistent folder source identity test successfully on its APFS-only supported path. Its non-blocking mDNS diagnostic failed; macOS mDNS remains unverified. The main macOS suite excludes the multicast discovery test; historical CLI tests remain ignored without the required binaries. The existing workflow still does not execute the release-process driver on any platform.
+
+Windows Clippy and CLI tests passed (7 CLI tests passed, 2 ignored), but the core suite failed with 52 passed and one failed. `folder_resume_initial_retry_repairs_only_missing_and_corrupt_payload` failed before the retry: its fixture called `sync_all` on a read-only handle and received Windows error 5, access denied. The local correction writes and flushes the corruption through the same writable handle, leaving the repair and byte-count assertions intact. On Linux/ext4, the corrected targeted regression passed (`windows-flush-regression-linux`, 3,254 ms), as did `make check` (2,474 ms), `make test` (46,745 ms), and `make lint` (3,662 ms), with persistent-source checks required. This correction is not yet verified on Windows; subsequent Windows workspace tests, NTFS identity and release recovery did not execute. See [Microsoft's FlushFileBuffers access requirement](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-flushfilebuffers).
 
 ### Native matrix result and corrections in progress
 
@@ -113,6 +119,6 @@ The accepted M1.3 loopback measurements used separate processes and timed from s
 
 ## Outstanding release verification
 
-The matrix on enabled SHA `10abebdc7c8f83145f99ccf3a9a5eb0d812ce934` failed as recorded above. A corrected candidate needs separate authorization to commit and publish. Run native Linux, Windows and macOS verification on the same corrected SHA, including actual advertisement and retry through a production entry point. Require identity tests on ext4, NTFS and APFS so unsupported paths fail the native acceptance run rather than silently bypassing identity coverage. The current evidence includes Windows and macOS cross-compilation only.
+Both native matrices failed as recorded above; the latest tested SHA is `eec1b2e432d02656ffac595a48c30413ade56ab2`. A corrected candidate needs separate authorization to commit and publish. Run native Linux, Windows and macOS verification on the same corrected SHA, including actual advertisement and retry through a production entry point. Require identity tests on ext4, NTFS and APFS so unsupported paths fail the native acceptance run rather than silently bypassing identity coverage. The Windows NTFS source-identity test and native production CLI recovery on all three platforms remain outstanding.
 
 Separate-host LAN discovery and retry, native network traces through interface changes and idle reconnects, and filesystem restart or forced inode reuse remain open. The process-termination tests model crash recovery at specific persistence boundaries. Physical power loss was untested. Replay and role rejection were verified at the protocol layer, and re-pairing at publication was exercised in a live retry.

@@ -182,8 +182,10 @@ pub(super) async fn exercise(ack: bool, capacity: bool, retry: Retry) {
                 assert_eq!(fs::read(staged_tree.join(name)).unwrap(), SMALL_FILE);
             }
             let corrupted = staged_tree.join("b-corrupt");
-            fs::write(&corrupted, [0; SMALL_FILE.len()]).unwrap();
-            fs::File::open(corrupted).unwrap().sync_all().unwrap();
+            let mut corrupt_file = fs::OpenOptions::new().write(true).open(corrupted).unwrap();
+            corrupt_file.write_all(&[0; SMALL_FILE.len()]).unwrap();
+            corrupt_file.sync_all().unwrap();
+            drop(corrupt_file);
             assert_eq!(
                 fs::metadata(&staged_payload).unwrap().len(),
                 4 * 1024 * 1024
