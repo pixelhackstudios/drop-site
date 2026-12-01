@@ -91,6 +91,16 @@ async fn identities_sharing_a_receive_directory_preserve_each_others_stages() {
         matches!(state, TransferState::Completed { .. }),
         "{state:?}"
     );
+    // Sender completion can precede the receiver releasing its reservation.
+    crate::resume_integration_test::until("receiver retry terminal", || {
+        bob_core
+            .snapshot()
+            .terminal_transfers
+            .back()
+            .filter(|record| matches!(record.view.state, TransferState::Completed { .. }))
+            .map(|_| ())
+    })
+    .await;
     assert_eq!(bob_core.retained_resume_count().await, 0);
     assert_eq!(bob_core.budget_snapshot().reserved_staging_bytes, 0);
     assert!(

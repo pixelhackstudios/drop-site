@@ -51,7 +51,7 @@ pub(crate) fn filesystem_identity(fd: impl AsFd) -> io::Result<[u8; 16]> {
         return Err(io::ErrorKind::Unsupported.into());
     }
     let mut uuid = [0u8; 16];
-    for (word, output) in result[1..].iter().zip(uuid.chunks_exact_mut(4)) {
+    for (word, output) in result[1..].iter().zip(uuid.as_chunks_mut::<4>().0) {
         output.copy_from_slice(&word.to_ne_bytes());
     }
     Ok(uuid)

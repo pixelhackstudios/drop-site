@@ -1,3 +1,4 @@
+#[cfg(target_os = "linux")]
 use std::sync::atomic::Ordering;
 
 use crate::folder_resume_initial_test::{Retry, exercise};
