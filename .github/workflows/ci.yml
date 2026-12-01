@@ -53,6 +53,14 @@ jobs:
       - name: Run production workspace tests (macOS headless non-multicast suite)
         if: matrix.os == 'macos-latest'
         run: cargo test --locked --workspace -- --skip test_mdns_local_discovery_announces_and_connects
+      - name: Build production CLI for release recovery
+        run: cargo build --locked --release -p dropsite-cli
+      - name: Verify production release folder recovery
+        shell: bash
+        run: |
+          binary="target/release/dropsite-cli"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then binary="${binary}.exe"; fi
+          python .harness/native_release_process.py --binary "$binary" --temp-dir "$RUNNER_TEMP"
       - name: Diagnostic mDNS discovery check on headless macOS (unverified under macOS 15 LNP)
         if: matrix.os == 'macos-latest'
         continue-on-error: true
