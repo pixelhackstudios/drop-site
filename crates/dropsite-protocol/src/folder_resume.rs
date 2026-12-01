@@ -109,6 +109,17 @@ impl FolderResumeFrame {
         }
     }
 
+    /// Require every frame on an established retry stream to name its attempt.
+    pub fn validate_attempt(&self, attempt: TransferId) -> Result<(), ProtocolError> {
+        self.validate_bounds()?;
+        if self.transfer_id != attempt {
+            return Err(ProtocolError::Violation(
+                "folder resume attempt mismatch".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn verify_reconcile(
         &self,
         commitment: &FolderResumeCommitment,
@@ -291,6 +302,33 @@ impl FolderResumeCatalogChunk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repair_frame_rejects_replayed_attempt_and_invalid_commitment_or_ranges() {
+        let attempt = TransferId([1; 16]);
+        let id = FolderResumeId([2; 16]);
+        let repair = FolderResumeFileRepair {
+            id,
+            index: 0,
+            ranges: vec![MissingFileRange {
+                start: 0,
+                end: 1024,
+            }],
+        };
+        let frame = FolderResumeFrame::new(attempt, FolderResumeMessage::Repair(repair.clone()));
+        assert!(frame.validate_attempt(attempt).is_ok());
+        assert!(frame.validate_attempt(TransferId([3; 16])).is_err());
+        assert!(repair.validate_for(id, 0, 1024).is_ok());
+        assert!(
+            repair
+                .validate_for(FolderResumeId([4; 16]), 0, 1024)
+                .is_err()
+        );
+        assert!(repair.validate_for(id, 1, 1024).is_err());
+        let mut changed = repair;
+        changed.ranges[0].end = 1025;
+        assert!(changed.validate_for(id, 0, 1024).is_err());
+    }
 
     #[test]
     fn catalog_chunk_geometry_and_frame_bound() {

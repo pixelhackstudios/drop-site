@@ -185,9 +185,7 @@ pub(crate) async fn settle_after_finalize(
                     staged,
                     storage: ownership.storage,
                 };
-                if matches!(terminal, TransferState::Cancelled { .. })
-                    && crate::folder_resume_initial::discard_resume_on_terminal(&terminal)
-                {
+                if discard_after_finalize(&terminal) {
                     return claim.discard(&root).map(|()| None);
                 }
                 return Ok(Some(claim));
@@ -220,4 +218,28 @@ pub(crate) async fn settle_after_finalize(
         Err(error) => tracing::warn!(%error, "folder finalization ownership worker failed"),
     }
     state
+}
+
+fn discard_after_finalize(state: &TransferState) -> bool {
+    matches!(
+        state,
+        TransferState::Cancelled { .. }
+            | TransferState::Failed { .. }
+            | TransferState::CompletionUncertain { .. }
+    ) && crate::folder_resume_initial::discard_resume_on_terminal(state)
+}
+
+#[cfg(test)]
+mod review_terminal_tests {
+    use super::*;
+
+    #[test]
+    fn classified_failures_do_not_retain_finalization_claims() {
+        assert!(discard_after_finalize(&TransferState::Failed {
+            reason: "ProtocolViolation during repair: malformed frame".into(),
+        }));
+        assert!(!discard_after_finalize(&TransferState::Failed {
+            reason: "connection lost".into(),
+        }));
+    }
 }

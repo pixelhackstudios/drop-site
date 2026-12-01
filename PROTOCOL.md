@@ -269,8 +269,8 @@ completion uncertainty.
 ## 8. Folder resume negotiation (M1.4 Slice 2)
 
 Both peers must advertise `dropsite.folder-resume.v1` as well as the ordinary
-folder capability. The folder resume capability is withheld in production
-pending acceptance. A peer that lacks the capability uses the ordinary folder
+folder capability. Advertisement requires a persistent profile and enabled
+folder transfers. A peer that lacks the capability uses the ordinary folder
 exchange.
 
 After folder consent and Start, the sender persists a commitment containing
@@ -305,6 +305,18 @@ four-byte big-endian block lengths, with up to 256 KiB per block and a zero
 length terminating the segment. After `RepairsDone` the data stream must end
 with FIN. Empty files and directories are included in the exact committed tree.
 
+The selected repair sequence is bound incrementally rather than committed in
+advance: reconciliation checks the durable commitment against the session and
+attempt before repair, and every request and the end marker travel in order on
+that same authenticated QUIC control stream. The receiver cannot substitute a
+request from another attempt; the sender also checks the resume ID, file index,
+range bounds, and duplicate or out-of-order files. QUIC protects the bytes and
+ordering against network modification and cross-session replay. This does not
+commit the receiver to its future choices before the first payload is sent, nor
+prove that a valid range is needed; it assumes an authenticated peer may choose
+valid ranges for its own transfer. Bao verification and the committed tree
+still govern the data accepted for publication. See [RFC 9001, section 2.1](https://www.rfc-editor.org/rfc/rfc9001.html#section-2.1).
+
 Reopening the source requires a matching confined persistent identity for
 the tree as well as the committed contents. If the platform and filesystem
 cannot provide adequate identity evidence, initial resumability is declined
@@ -312,3 +324,12 @@ and an existing record cannot be retried. A durable finalization journal takes
 precedence over resume metadata. Loss of a completion reply after FIN can
 leave the sender uncertain. A receiver that has renamed the staged tree
 cannot offer its stage as a retry or publish that transfer again.
+
+Persistent folder-source identity currently requires Linux ext4 with a
+nonzero filesystem UUID and generation-bearing file handles, Windows NTFS
+with a volume serial and supported file IDs, or local macOS APFS with a
+volume UUID and persistent inode evidence. Other filesystems, or supported
+filesystems that cannot provide the required evidence, decline initial
+resumability and use the ordinary folder exchange. An already committed
+retry fails closed instead of silently restarting as an ordinary transfer.
+Native NTFS and APFS verification remains a release acceptance requirement.

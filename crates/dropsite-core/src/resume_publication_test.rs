@@ -175,7 +175,7 @@ async fn cancel_while_waiting_for_the_publication_lock_prevents_publishing() {
         }
         let registry = shared.transfer_registry.try_lock().ok()?;
         registry
-            .single_file_trust_targets()
+            .transfer_trust_targets()
             .first()
             .map(|(local_id, ..)| *local_id)
     })

@@ -28,6 +28,8 @@ jobs:
 
   m1-production:
     name: Production Workspace (${{ matrix.os }})
+    env:
+      DROPSITE_TEST_PERSISTENT_SOURCE: "1"
     strategy:
       fail-fast: false
       matrix:

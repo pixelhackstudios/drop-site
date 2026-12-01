@@ -26,6 +26,8 @@ pub const FOLDER_TRANSFER_SUPPORTED: bool = true;
 /// persistent profile (`CoreConfig::resume_state_dir`) and bilateral support.
 /// The fault hooks remain behind the test-only `resume-test-hooks` feature.
 pub const FILE_RESUME_SUPPORTED: bool = true;
+/// Folder resume requires a persistent profile and bilateral folder support.
+pub const FOLDER_RESUME_SUPPORTED: bool = true;
 
 #[derive(Clone)]
 pub struct CoreConfig {
@@ -44,8 +46,15 @@ pub struct CoreConfig {
     pub free_space: Option<Arc<dyn FreeSpaceProvider>>,
     pub advertise_single_file_transfer: bool,
     pub advertise_folder_transfer: bool,
+    pub advertise_folder_resume: bool,
     #[cfg(test)]
-    pub(crate) advertise_folder_resume: bool,
+    pub(crate) after_folder_retry_sender_admission: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) during_folder_retry_send: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) before_folder_retry_receiver_decision: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) before_folder_retry_receiver_registration: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) before_folder_resume_ack: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     #[cfg(test)]
@@ -90,12 +99,11 @@ impl CoreConfig {
         HandshakePolicy {
             advertise_single_file_transfer: self.advertise_single_file_transfer,
             advertise_folder_transfer: self.advertise_folder_transfer && FOLDER_TRANSFER_SUPPORTED,
-            #[cfg(test)]
             advertise_folder_resume: self.advertise_folder_resume
                 && self.advertise_folder_transfer
+                && FOLDER_TRANSFER_SUPPORTED
+                && FOLDER_RESUME_SUPPORTED
                 && self.resume_state_dir.is_some(),
-            #[cfg(not(test))]
-            advertise_folder_resume: false,
             advertise_file_resume: self.advertise_file_resume
                 && FILE_RESUME_SUPPORTED
                 && self.resume_state_dir.is_some(),
@@ -120,6 +128,7 @@ impl std::fmt::Debug for CoreConfig {
                 &self.advertise_single_file_transfer,
             )
             .field("advertise_folder_transfer", &self.advertise_folder_transfer)
+            .field("advertise_folder_resume", &self.advertise_folder_resume)
             .field("advertise_file_resume", &self.advertise_file_resume)
             .field("folder_transfer_supported", &FOLDER_TRANSFER_SUPPORTED)
             .field("enable_protocol_v2", &self.enable_protocol_v2)
@@ -145,8 +154,15 @@ impl Default for CoreConfig {
             free_space: None,
             advertise_single_file_transfer: true,
             advertise_folder_transfer: FOLDER_TRANSFER_SUPPORTED,
-            #[cfg(test)]
             advertise_folder_resume: false,
+            #[cfg(test)]
+            after_folder_retry_sender_admission: None,
+            #[cfg(test)]
+            during_folder_retry_send: None,
+            #[cfg(test)]
+            before_folder_retry_receiver_decision: None,
+            #[cfg(test)]
+            before_folder_retry_receiver_registration: None,
             #[cfg(test)]
             before_folder_resume_ack: None,
             #[cfg(test)]
@@ -176,5 +192,22 @@ impl Default for CoreConfig {
             #[cfg(test)]
             reset_before_resume_commit: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::CoreConfig;
+
+    #[test]
+    fn folder_resume_requires_opt_in_persistent_state_and_folder_transfer() {
+        let mut config = CoreConfig::default();
+        assert!(!config.handshake_policy().advertise_folder_resume);
+        config.advertise_folder_resume = true;
+        assert!(!config.handshake_policy().advertise_folder_resume);
+        config.resume_state_dir = Some("profile".into());
+        assert!(config.handshake_policy().advertise_folder_resume);
+        config.advertise_folder_transfer = false;
+        assert!(!config.handshake_policy().advertise_folder_resume);
     }
 }

@@ -362,3 +362,57 @@ async fn local_revocation_during_retry_activation_ends_eligibility() {
     sender.shutdown().await;
     receiver.shutdown().await;
 }
+
+/// An externally revoked grant must cancel a registered folder retry even
+/// while it is stalled and no further protocol boundary is reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn externally_revoked_stalled_folder_retry_is_cancelled() {
+    use crate::resume_integration_test::trust;
+    use crate::transfer_state::{TransferKind, WireTransferKey};
+    use dropsite_identity::LocalIdentity;
+    use dropsite_protocol::{TransferCancelReason, TransferId};
+
+    let profile = tempfile::tempdir().unwrap();
+    let local = LocalIdentity::generate("local").unwrap();
+    let peer = LocalIdentity::generate("peer").unwrap();
+    let peer_id = peer.device_id();
+    let store = trust(profile.path(), &peer);
+    let generation = store.trust_generation(&peer_id).unwrap().unwrap();
+    let core = crate::start_core_with_config(local, store, config(profile.path()))
+        .await
+        .unwrap();
+    let shared = core.shared_for_test();
+    let mut cancel = {
+        let mut registry = shared.transfer_registry.lock().await;
+        let cancel = registry
+            .register_inbound_if_trusted(
+                WireTransferKey {
+                    peer_device_id: peer_id,
+                    session_h_id: [1; 32],
+                    transfer_id: TransferId([2; 16]),
+                },
+                TransferKind::Folder,
+                123,
+                None,
+                || true,
+            )
+            .unwrap();
+        registry.bind_resume_generation(123, generation);
+        cancel
+    };
+    let external = FileTrustStore::open(profile.path().join("trust.cbor")).unwrap();
+    let grant = external.get(&peer_id).unwrap().unwrap();
+    assert!(external.revoke_device(&peer_id).unwrap());
+    external.trust_device(grant).unwrap();
+    assert_ne!(
+        external.trust_generation(&peer_id).unwrap(),
+        Some(generation)
+    );
+    let observed = tokio::time::timeout(Duration::from_secs(2), cancel.changed()).await;
+    shared.transfer_registry.lock().await.unregister(123);
+    core.shutdown().await;
+    observed
+        .expect("folder trust revocation was not observed")
+        .unwrap();
+    assert_eq!(*cancel.borrow(), Some(TransferCancelReason::TrustRevoked));
+}

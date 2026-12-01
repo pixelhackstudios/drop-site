@@ -28,6 +28,7 @@ pub fn core_config(args: &[String], data_dir: &Path, receive_dir: Option<PathBuf
         receive_dir,
         resume_state_dir: persistent.then(|| data_dir.to_path_buf()),
         advertise_file_resume: persistent,
+        advertise_folder_resume: persistent,
         ..CoreConfig::default()
     }
 }

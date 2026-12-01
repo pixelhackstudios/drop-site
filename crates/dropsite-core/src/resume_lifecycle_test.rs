@@ -377,7 +377,7 @@ async fn user_cancel_during_retry_activation_ends_eligibility() {
     let local_id = until("registered activation", || {
         let registry = shared.transfer_registry.try_lock().ok()?;
         registry
-            .single_file_trust_targets()
+            .transfer_trust_targets()
             .first()
             .map(|(local_id, ..)| *local_id)
     })

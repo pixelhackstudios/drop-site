@@ -68,9 +68,7 @@ impl InitialFolderResumeIo<'_> {
         };
         match result {
             Ok(frame) => match frame.msg {
-                FolderMessage::Resume(message)
-                    if message.transfer_id == tid && message.validate_bounds().is_ok() =>
-                {
+                FolderMessage::Resume(message) if message.validate_attempt(tid).is_ok() => {
                     Ok((message, frame._permit))
                 }
                 FolderMessage::Cancel(cancel) if cancel.transfer_id == tid => {
@@ -118,6 +116,7 @@ impl InitialFolderResumeIo<'_> {
         let reason = match error {
             TransferError::SourceMutated(_) => TransferCancelReason::SourceMutated,
             TransferError::IntegrityMismatch(_) => TransferCancelReason::IntegrityFailed,
+            TransferError::Protocol(_) => TransferCancelReason::ProtocolError,
             TransferError::BudgetExceeded(_) => TransferCancelReason::ResourceLimit,
             _ => TransferCancelReason::StorageError,
         };
@@ -151,12 +150,17 @@ pub(crate) fn discard_resume_on_terminal(state: &TransferState) -> bool {
         TransferState::Completed { .. } | TransferState::FinalizedDurabilityUncertain { .. } => {
             true
         }
-        TransferState::Cancelled { reason } | TransferState::Failed { reason } => [
+        TransferState::Cancelled { reason }
+        | TransferState::Failed { reason }
+        | TransferState::CompletionUncertain { reason } => [
             "UserCancelled",
             "SourceMutated",
             "IntegrityFailed",
+            "IntegrityMismatch",
+            "CommitmentMismatch",
             "ProtocolError",
             "ProtocolViolation",
+            "InvalidStateTransition",
             "TrustRevoked",
         ]
         .iter()
@@ -364,5 +368,37 @@ async fn decline(
     match reply.message {
         FolderResumeMessage::Decline => Ok(None),
         _ => Err(io.abort(TransferCancelReason::ProtocolError).await),
+    }
+}
+
+#[cfg(test)]
+mod review_classification_tests {
+    use super::*;
+
+    #[test]
+    fn remote_security_errors_and_finalizing_revocation_discard() {
+        for reason in [
+            "IntegrityMismatch: bad proof",
+            "InvalidStateTransition: bad frame",
+            "CommitmentMismatch: changed commitment",
+        ] {
+            assert!(
+                discard_resume_on_terminal(&TransferState::Failed {
+                    reason: reason.into()
+                }),
+                "{reason}"
+            );
+        }
+        assert!(discard_resume_on_terminal(
+            &TransferState::CompletionUncertain {
+                reason: "TrustRevoked: local cancel after folder data FIN; remote state uncertain"
+                    .into(),
+            }
+        ));
+        assert!(!discard_resume_on_terminal(
+            &TransferState::CompletionUncertain {
+                reason: "timed out after folder data FIN before FolderComplete".into(),
+            }
+        ));
     }
 }

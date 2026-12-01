@@ -15,7 +15,10 @@ use crate::args::{
 pub async fn cmd_listen(args: &[String]) -> Result<()> {
     let dir = PathBuf::from(flag_val(args, "--data-dir").context("--data-dir required")?);
     let auto_accept_pairing = has_flag(args, "--auto-accept");
+    #[cfg(debug_assertions)]
     let test_auto_accept_transfers = has_flag(args, "--test-auto-accept-transfers");
+    #[cfg(not(debug_assertions))]
+    let test_auto_accept_transfers = false;
     if test_auto_accept_transfers {
         eprintln!(
             "[WARNING] --test-auto-accept-transfers is enabled (TEST-ONLY: auto-accepting file and folder offers from trusted peers)"

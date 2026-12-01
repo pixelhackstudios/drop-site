@@ -244,7 +244,7 @@ pub(crate) async fn await_folder_sender_complete(
                 let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
                 send_folder_cancel(send, tid, reason, setup_timeout).await;
                 return TransferState::CompletionUncertain {
-                    reason: format!("local cancel ({reason:?}) after folder data FIN; remote state uncertain"),
+                    reason: format!("{reason:?}: local cancel after folder data FIN; remote state uncertain"),
                 };
             }
             () = &mut timer => {

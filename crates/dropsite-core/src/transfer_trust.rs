@@ -9,7 +9,7 @@ use crate::engine::RuntimeShared;
 
 pub(crate) const TRUST_OBSERVATION_INTERVAL: Duration = Duration::from_millis(100);
 
-/// Recheck authenticated, registered file attempts, including while their
+/// Recheck authenticated file attempts and generation-bound folder attempts, including while their
 /// network streams are idle. Storage I/O runs outside the registry lock.
 pub(crate) async fn observe(shared: Arc<RuntimeShared>, mut shutdown: oneshot::Receiver<()>) {
     #[cfg(test)]
@@ -28,7 +28,7 @@ pub(crate) async fn observe(shared: Arc<RuntimeShared>, mut shutdown: oneshot::R
             .transfer_registry
             .lock()
             .await
-            .single_file_trust_targets();
+            .transfer_trust_targets();
         if targets.is_empty() {
             continue;
         }
@@ -69,7 +69,7 @@ pub(crate) async fn observe(shared: Arc<RuntimeShared>, mut shutdown: oneshot::R
                     generations.get(&peer).copied().flatten() != Some(generation)
                 })
             {
-                registry.revoke_observed_file(id, peer);
+                registry.revoke_observed_transfer(id, peer);
             }
         }
     }

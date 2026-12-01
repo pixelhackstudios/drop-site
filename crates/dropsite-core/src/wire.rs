@@ -275,7 +275,6 @@ pub async fn run_identity_handshake_with_policy(
         if policy.advertise_folder_transfer && FOLDER_TRANSFER_SUPPORTED {
             my_caps.push(EXT_CAP_FOLDER_TRANSFER_V1.to_owned());
         }
-        #[cfg(test)]
         if policy.advertise_folder_resume {
             my_caps.push(EXT_CAP_FOLDER_RESUME_V1.to_owned());
         }

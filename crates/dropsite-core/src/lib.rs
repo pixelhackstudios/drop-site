@@ -113,11 +113,15 @@ mod folder_publication_test;
 #[cfg(test)]
 mod folder_resume_concurrent_test;
 #[cfg(test)]
+mod folder_resume_initial_cases_test;
+#[cfg(test)]
 mod folder_resume_initial_test;
 #[cfg(all(test, target_os = "linux"))]
 mod folder_resume_measure_test;
 #[cfg(all(test, target_os = "linux"))]
 mod folder_resume_process_test;
+#[cfg(test)]
+mod folder_resume_review_test;
 #[cfg(test)]
 mod resume_capacity_test;
 #[cfg(test)]

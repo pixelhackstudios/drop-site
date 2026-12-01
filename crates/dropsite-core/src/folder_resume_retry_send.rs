@@ -80,10 +80,7 @@ pub(crate) async fn send(
             "wrong receiver or folder resume capability unavailable",
         ));
     }
-    let decision = shared
-        .trust_decision(remote, TrustRequirement::Generation(generation))
-        .await;
-    if !decision.trusted() || !within_expiry(config, record.accepted_at_unix) {
+    if !within_expiry(config, record.accepted_at_unix) {
         remove_sender_record((store, id)).await;
         crate::resume_commands::publish_resumable(&shared).await;
         return Err(CoreError::LocalNotTrusted(remote));
@@ -93,7 +90,10 @@ pub(crate) async fn send(
     let tid = TransferId(random);
     let (key, mut view) =
         attempt_view(&shared, &peer, tid, commitment, TransferDirection::Outbound);
-    let mut cancel = {
+    let admitted = {
+        let decision = shared
+            .trust_decision(remote, TrustRequirement::Generation(generation))
+            .await;
         let mut registry = shared.transfer_registry.lock().await;
         let cancel = registry.register_outbound_early(view.local_id, TransferKind::Folder);
         if registry
@@ -101,11 +101,21 @@ pub(crate) async fn send(
             .is_err()
         {
             registry.unregister(view.local_id);
-            return Err(CoreError::LocalNotTrusted(remote));
+            None
+        } else {
+            registry.bind_resume_generation(view.local_id, generation);
+            Some(cancel)
         }
-        registry.bind_resume_generation(view.local_id, generation);
-        cancel
     };
+    let Some(mut cancel) = admitted else {
+        remove_sender_record((store, id)).await;
+        crate::resume_commands::publish_resumable(&shared).await;
+        return Err(CoreError::LocalNotTrusted(remote));
+    };
+    #[cfg(test)]
+    if let Some(hook) = &shared.config.after_folder_retry_sender_admission {
+        hook();
+    }
     publish_transfer_state(&shared, &mut view, TransferState::Preparing).await;
     let progress = RepairProgress::new();
     let timeout = config.stream_setup_timeout;
@@ -226,5 +236,28 @@ pub(crate) async fn send(
 }
 
 fn core_state(error: CoreError) -> TransferState {
-    failed(&error.to_string())
+    match error {
+        CoreError::Protocol(error) => repair::state(TransferError::Protocol(error)),
+        CoreError::Transfer(error) => repair::state(error),
+        error => failed(&error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn protocol_and_integrity_errors_end_resume_eligibility() {
+        let errors = [
+            CoreError::Protocol(dropsite_protocol::ProtocolError::Violation(
+                "bad frame".into(),
+            )),
+            CoreError::Transfer(TransferError::IntegrityMismatch("bad payload".into())),
+            CoreError::Transfer(TransferError::SourceMutated("changed".into())),
+        ];
+        for error in errors {
+            assert!(discard_resume_on_terminal(&core_state(error)));
+        }
+    }
 }

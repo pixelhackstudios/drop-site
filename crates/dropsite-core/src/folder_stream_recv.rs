@@ -197,6 +197,14 @@ pub(crate) async fn run_folder_receiver_streaming(
                             Err(TransferState::Failed { reason: format!("IntegrityFailed: {m}") })
                         }
                     }
+                    Err(TransferError::Protocol(e)) => {
+                        send_folder_cancel(send, tid, TransferCancelReason::ProtocolError, setup_timeout).await;
+                        Err(TransferState::Cancelled { reason: format!("ProtocolError: {e}") })
+                    }
+                    Err(TransferError::SourceMutated(m)) => {
+                        send_folder_cancel(send, tid, TransferCancelReason::SourceMutated, setup_timeout).await;
+                        Err(TransferState::Cancelled { reason: format!("SourceMutated: {m}") })
+                    }
                     Err(TransferError::Cancelled) => {
                         let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
                         send_folder_cancel(send, tid, reason, setup_timeout).await;

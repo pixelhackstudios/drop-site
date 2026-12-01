@@ -71,12 +71,21 @@ pub(crate) async fn receive(
         };
         frame.verify_reconcile(&claim.record.commitment, &peer.h_id)?;
         let generation = claim.record.peer_trust_generation;
-        let eligible = within_expiry(&shared.config, claim.record.accepted_at_unix)
-            && shared
-                .trust_decision(remote, TrustRequirement::Generation(generation))
-                .await
-                .trusted();
+        #[cfg(test)]
+        if let Some(hook) = &shared.config.before_folder_retry_receiver_decision {
+            hook();
+        }
+        let decision = shared
+            .trust_decision(remote, TrustRequirement::Generation(generation))
+            .await;
+        let eligible =
+            within_expiry(&shared.config, claim.record.accepted_at_unix) && decision.trusted();
+        #[cfg(test)]
+        if let Some(hook) = &shared.config.before_folder_retry_receiver_registration {
+            hook();
+        }
         if !eligible {
+            drop(decision);
             drop(owned);
             send_folder_cancel(
                 &mut send,
@@ -101,6 +110,7 @@ pub(crate) async fn receive(
             })
             .map_err(|_| invalid("folder retry activation denied"))?;
         registry.bind_resume_generation(view.local_id, generation);
+        drop(decision);
         let rendezvous = registry.register_data_rendezvous(key, TransferKind::Folder);
         let stage_key = stage_key.clone();
         let claim = owned.remove(&stage_key).expect("matched retained folder");

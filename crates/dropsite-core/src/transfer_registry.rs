@@ -183,9 +183,7 @@ impl TransferRegistry {
         }
     }
 
-    pub(crate) fn single_file_trust_targets(
-        &self,
-    ) -> Vec<(u64, DeviceId, Option<TrustGeneration>)> {
+    pub(crate) fn transfer_trust_targets(&self) -> Vec<(u64, DeviceId, Option<TrustGeneration>)> {
         self.controls
             .iter()
             .filter_map(|(&id, control)| {
@@ -194,7 +192,11 @@ impl TransferRegistry {
                     control.peer_device_id,
                     *control.cancel_tx.borrow(),
                 ) {
-                    (TransferKind::SingleFile, Some(peer), None) => {
+                    (TransferKind::SingleFile, Some(peer), None)
+                    | (TransferKind::Folder, Some(peer), None)
+                        if control.kind == TransferKind::SingleFile
+                            || control.resume_generation.is_some() =>
+                    {
                         Some((id, peer, control.resume_generation))
                     }
                     _ => None,
@@ -203,7 +205,7 @@ impl TransferRegistry {
             .collect()
     }
 
-    pub(crate) fn revoke_observed_file(&mut self, id: u64, peer: DeviceId) {
+    pub(crate) fn revoke_observed_transfer(&mut self, id: u64, peer: DeviceId) {
         if self.controls.get(&id).is_some_and(|control| {
             control.peer_device_id == Some(peer) && control.cancel_tx.borrow().is_none()
         }) {

@@ -40,7 +40,7 @@ async fn activating_retry_keeps_its_retention_slot() {
     let shared = receiver.shared_for_test();
     until("retry activating", || {
         let registry = shared.transfer_registry.try_lock().ok()?;
-        (!registry.single_file_trust_targets().is_empty()).then_some(())
+        (!registry.transfer_trust_targets().is_empty()).then_some(())
     })
     .await;
     assert_eq!(

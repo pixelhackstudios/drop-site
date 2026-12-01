@@ -25,7 +25,9 @@ pub async fn cmd_send(args: &[String]) -> Result<()> {
 
     let id = load_or_create_identity(args, &dir)?;
     let trust = make_trust_store(args, &dir)?;
+    #[allow(unused_mut)]
     let mut cfg = crate::resume_cli::core_config(args, &dir, None);
+    #[cfg(debug_assertions)]
     if let Some(delay) = flag_val(args, "--test-read-delay-ms").and_then(|v| v.parse().ok()) {
         eprintln!("[WARNING] --test-read-delay-ms is enabled (TEST-ONLY: throttles source reads)");
         cfg.stream_io_fault_hooks.read_delay_ms = delay;

@@ -11,16 +11,21 @@ use crate::resume_integration_test::{config, trust, until};
 use crate::{CoreCommand, TransferState, start_core_with_config};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Retry {
+pub(super) enum Retry {
     Complete,
     PeerWithoutCapability,
     RepairRetained,
     ReplaceSource,
     RePairAtPublication,
     InterruptedAfterRename,
+    RevokeSenderAtAdmission,
+    RevokeReceiverBeforeDecision,
+    RevokeReceiverAfterDecision,
+    ExternalRevokeSender,
+    ExternalRevokeStreaming,
 }
 
-async fn exercise(ack: bool, capacity: bool, retry: Retry) {
+pub(super) async fn exercise(ack: bool, capacity: bool, retry: Retry) {
     let alice = tempfile::tempdir().unwrap();
     let bob = tempfile::tempdir().unwrap();
     let source = alice.path().join("source");
@@ -211,8 +216,42 @@ async fn exercise(ack: bool, capacity: bool, retry: Retry) {
         .await;
         let mut alice_config = config(alice.path());
         alice_config.advertise_folder_resume = true;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
         let mut bob_config = config(bob.path());
         bob_config.advertise_folder_resume = true;
+        if matches!(
+            retry,
+            Retry::RevokeSenderAtAdmission
+                | Retry::ExternalRevokeSender
+                | Retry::ExternalRevokeStreaming
+                | Retry::RevokeReceiverBeforeDecision
+                | Retry::RevokeReceiverAfterDecision
+        ) {
+            let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                entered_tx.send(()).unwrap();
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(10));
+            });
+            match retry {
+                Retry::RevokeSenderAtAdmission | Retry::ExternalRevokeSender => {
+                    alice_config.after_folder_retry_sender_admission = Some(hook)
+                }
+                Retry::ExternalRevokeStreaming => {
+                    alice_config.during_folder_retry_send = Some(hook)
+                }
+                Retry::RevokeReceiverBeforeDecision => {
+                    bob_config.before_folder_retry_receiver_decision = Some(hook)
+                }
+                Retry::RevokeReceiverAfterDecision => {
+                    bob_config.before_folder_retry_receiver_registration = Some(hook)
+                }
+                _ => unreachable!(),
+            }
+        }
         bob_config.finalize_fault_hooks.simulate_crash_after_rename =
             retry == Retry::InterruptedAfterRename;
         if retry == Retry::ReplaceSource {
@@ -285,6 +324,55 @@ async fn exercise(ack: bool, capacity: bool, retry: Retry) {
             )
             .await;
         assert!(requested.accepted, "{requested:?}");
+        if retry == Retry::RevokeSenderAtAdmission {
+            let peer = bob_keys.load_identity().unwrap().unwrap().device_id();
+            crate::folder_resume_review_test::revoke_sender_at_admission(
+                &sender,
+                peer,
+                entered_rx,
+                release_tx,
+                &destination,
+            )
+            .await;
+            sender.shutdown().await;
+            receiver.shutdown().await;
+            return;
+        }
+        if matches!(
+            retry,
+            Retry::ExternalRevokeSender | Retry::ExternalRevokeStreaming
+        ) {
+            crate::folder_resume_review_test::external_revoke_stalled_sender(
+                &sender,
+                bob_keys.load_identity().unwrap().unwrap().device_id(),
+                alice.path(),
+                entered_rx,
+                release_tx,
+                &destination,
+            )
+            .await;
+            sender.shutdown().await;
+            receiver.shutdown().await;
+            return;
+        }
+        if matches!(
+            retry,
+            Retry::RevokeReceiverBeforeDecision | Retry::RevokeReceiverAfterDecision
+        ) {
+            crate::folder_resume_review_test::revoke_receiver_at_admission(
+                &receiver,
+                alice_keys.load_identity().unwrap().unwrap().device_id(),
+                bob.path(),
+                entered_rx,
+                release_tx,
+                retry == Retry::RevokeReceiverAfterDecision,
+                &destination,
+            )
+            .await;
+            sender.shutdown().await;
+            receiver.shutdown().await;
+            return;
+        }
         let published = until("folder retry receiver terminal", || {
             receiver.snapshot().terminal_transfers.back().cloned()
         })
@@ -375,6 +463,11 @@ async fn exercise(ack: bool, capacity: bool, retry: Retry) {
                 assert_eq!(fs::metadata(destination.join("zero")).unwrap().len(), 0);
                 assert!(!destination.with_file_name("source (1)").exists());
             }
+            Retry::RevokeSenderAtAdmission
+            | Retry::ExternalRevokeSender
+            | Retry::ExternalRevokeStreaming
+            | Retry::RevokeReceiverBeforeDecision
+            | Retry::RevokeReceiverAfterDecision => unreachable!(),
         }
         assert_eq!(
             store.retain_folders(|_| true).unwrap().len(),
@@ -389,74 +482,4 @@ async fn exercise(ack: bool, capacity: bool, retry: Retry) {
         sender.shutdown().await;
         receiver.shutdown().await;
     }
-}
-
-fn persistent_source_test_enabled() -> bool {
-    std::env::var_os("DROPSITE_TEST_PERSISTENT_SOURCE").is_some()
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn folder_resume_initial_requires_both_records_and_publishes_exact_tree() {
-    if persistent_source_test_enabled() {
-        exercise(true, true, Retry::Complete).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn folder_resume_initial_ack_loss_leaves_both_records_and_zero_payload() {
-    if persistent_source_test_enabled() {
-        exercise(false, true, Retry::Complete).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn folder_resume_initial_capacity_decline_transfers_ordinarily() {
-    exercise(true, false, Retry::Complete).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn folder_resume_initial_one_sided_capability_transfers_ordinarily() {
-    exercise(true, true, Retry::PeerWithoutCapability).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn folder_resume_initial_retry_rejects_replaced_source_at_both_peers() {
-    if persistent_source_test_enabled() {
-        exercise(false, true, Retry::ReplaceSource).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn folder_resume_initial_retry_rejects_repair_after_journaling() {
-    if persistent_source_test_enabled() {
-        exercise(false, true, Retry::RePairAtPublication).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn folder_resume_initial_retry_repairs_only_missing_and_corrupt_payload() {
-    if persistent_source_test_enabled() {
-        exercise(false, true, Retry::RepairRetained).await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn folder_resume_retry_rename_interruption_never_exposes_second_receive_attempt() {
-    if persistent_source_test_enabled() {
-        exercise(false, true, Retry::InterruptedAfterRename).await;
-    }
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "environment: isolated Linux LAN namespace with ext4 temporary storage"]
-async fn folder_resume_lan_repair_after_restart() {
-    assert!(persistent_source_test_enabled());
-    let default_route = crate::resume_offline_lan_test::default_route_present();
-    assert_eq!(
-        default_route,
-        std::env::var_os("DROPSITE_TEST_DEFAULT_ROUTE").is_some()
-    );
-    crate::resume_integration_test::LAN_ONLY.store(true, Ordering::SeqCst);
-    exercise(false, true, Retry::RepairRetained).await;
 }

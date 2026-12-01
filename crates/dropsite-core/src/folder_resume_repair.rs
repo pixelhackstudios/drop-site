@@ -45,12 +45,20 @@ impl RepairProgress {
     }
 }
 
-struct MeasuredSink<'a>(IrohTransferSink<'a>, &'a AtomicU64);
+struct MeasuredSink<'a>(
+    IrohTransferSink<'a>,
+    &'a AtomicU64,
+    #[cfg(test)] Option<Arc<dyn Fn() + Send + Sync>>,
+);
 
 impl TransferDataSink for MeasuredSink<'_> {
     async fn write_all(&mut self, buf: &[u8]) -> Result<(), TransferError> {
         self.0.write_all(buf).await?;
         self.1.fetch_add(buf.len() as u64, Ordering::Relaxed);
+        #[cfg(test)]
+        if let Some(hook) = self.2.take() {
+            hook();
+        }
         Ok(())
     }
 
@@ -60,6 +68,26 @@ impl TransferDataSink for MeasuredSink<'_> {
 }
 
 struct MeasuredSource<'a>(IrohTransferSource<'a>, &'a AtomicU64);
+
+#[derive(Default)]
+struct RepairOrder {
+    first: Option<usize>,
+    last_ordered: Option<usize>,
+}
+
+impl RepairOrder {
+    fn accept(&mut self, index: usize) -> bool {
+        if self.first == Some(index) || self.last_ordered.is_some_and(|last| index <= last) {
+            return false;
+        }
+        if self.first.is_none() {
+            self.first = Some(index);
+        } else {
+            self.last_ordered = Some(index);
+        }
+        true
+    }
+}
 
 impl TransferDataSource for MeasuredSource<'_> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, TransferError> {
@@ -79,12 +107,16 @@ pub(crate) async fn send(
     mut catalog: FolderResumeCatalog,
     progress: &RepairProgress,
 ) -> Result<(), TransferState> {
-    let mut sink = MeasuredSink(IrohTransferSink(data), &progress.stream_bytes);
+    let mut sink = MeasuredSink(
+        IrohTransferSink(data),
+        &progress.stream_bytes,
+        #[cfg(test)]
+        io.shared.config.during_folder_retry_send.clone(),
+    );
     let budgets = &io.shared.budgets;
     let wait = preparation_timeout(&record.commitment.offer);
     let mut cache = DirHandleCache::new();
-    let mut first = None;
-    let mut last_ordered = None;
+    let mut order = RepairOrder::default();
     loop {
         let (frame, permit) = io.read(wait).await?;
         let repair = match frame.message {
@@ -101,17 +133,10 @@ pub(crate) async fn send(
         if repair
             .validate_for(id, repair.index, plan.files()[index].size)
             .is_err()
-            || first == Some(index)
-            || last_ordered.is_some_and(|last| index <= last)
+            || !order.accept(index)
         {
             return Err(io.abort(TransferCancelReason::ProtocolError).await);
         }
-        if first.is_none() {
-            first = Some(index);
-        } else {
-            last_ordered = Some(index);
-        }
-
         let task = tokio::task::spawn_blocking({
             let token = progress.tracker.begin();
             let plan = plan.clone();
@@ -390,5 +415,22 @@ pub(crate) fn state(error: TransferError) -> TransferState {
     }
     TransferState::Failed {
         reason: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod review_order_tests {
+    use super::RepairOrder;
+
+    #[test]
+    fn replayed_and_reordered_repairs_are_rejected() {
+        let mut order = RepairOrder::default();
+        assert!(order.accept(4)); // pending file may precede manifest order
+        assert!(order.accept(1));
+        assert!(!order.accept(1));
+        assert!(!order.accept(4));
+        assert!(order.accept(3));
+        assert!(!order.accept(2));
+        assert!(order.accept(5));
     }
 }
