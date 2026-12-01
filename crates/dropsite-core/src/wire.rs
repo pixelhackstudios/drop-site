@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use dropsite_identity::{DeviceCertificate, LocalIdentity, SecretBytes};
+use dropsite_protocol::folder_resume::EXT_CAP_FOLDER_RESUME_V1;
 use dropsite_protocol::{
     Capability, EXT_CAP_FILE_RESUME_V1, EXT_CAP_FOLDER_TRANSFER_V1, ExtCapabilitiesV2,
     HandshakeRole, IdentityHello, IdentityProof, MAX_HANDSHAKE_FRAME_BYTES, PROTOCOL_VERSION_V1,
@@ -28,6 +29,7 @@ pub use crate::wire_io::{
 pub struct HandshakePolicy {
     pub advertise_single_file_transfer: bool,
     pub(crate) advertise_folder_transfer: bool,
+    pub(crate) advertise_folder_resume: bool,
     pub(crate) advertise_file_resume: bool,
     pub enable_protocol_v2: bool,
 }
@@ -42,6 +44,7 @@ impl HandshakePolicy {
         Self {
             advertise_single_file_transfer: single_file,
             advertise_folder_transfer: folder && FOLDER_TRANSFER_SUPPORTED,
+            advertise_folder_resume: false,
             advertise_file_resume: false,
             enable_protocol_v2: true,
         }
@@ -51,6 +54,7 @@ impl HandshakePolicy {
         Self {
             advertise_single_file_transfer,
             advertise_folder_transfer: false,
+            advertise_folder_resume: false,
             advertise_file_resume: false,
             enable_protocol_v2: false,
         }
@@ -85,6 +89,12 @@ impl VerifiedPeerSession {
         self.negotiated_version >= PROTOCOL_VERSION_V2
             && self.local_ext_caps.contains(EXT_CAP_FILE_RESUME_V1)
             && self.remote_ext_caps.contains(EXT_CAP_FILE_RESUME_V1)
+    }
+
+    pub fn supports_folder_resume(&self) -> bool {
+        self.supports_folder_transfer()
+            && self.local_ext_caps.contains(EXT_CAP_FOLDER_RESUME_V1)
+            && self.remote_ext_caps.contains(EXT_CAP_FOLDER_RESUME_V1)
     }
 }
 
@@ -265,6 +275,11 @@ pub async fn run_identity_handshake_with_policy(
         if policy.advertise_folder_transfer && FOLDER_TRANSFER_SUPPORTED {
             my_caps.push(EXT_CAP_FOLDER_TRANSFER_V1.to_owned());
         }
+        #[cfg(test)]
+        if policy.advertise_folder_resume {
+            my_caps.push(EXT_CAP_FOLDER_RESUME_V1.to_owned());
+        }
+        my_caps.sort_unstable();
         let my_ext = ExtCapabilitiesV2 { caps: my_caps };
         let peer_ext: ExtCapabilitiesV2 = match role {
             HandshakeRole::Initiator => {

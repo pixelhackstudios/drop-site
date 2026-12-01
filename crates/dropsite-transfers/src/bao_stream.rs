@@ -267,15 +267,9 @@ pub async fn stream_send_resume_verified<S: TransferDataSink>(
     buf_permit: BufferPoolPermit,
     io_tracker: Arc<BlockingIoTracker>,
 ) -> Result<(), TransferError> {
-    validate_file_resume_ranges(commitment.total_bytes, ranges)?;
     if pinned.total_bytes() != commitment.total_bytes || outboard.root() != commitment.bao_root {
         return Err(TransferError::SourceMutated(
             "resume source no longer matches original commitment".into(),
-        ));
-    }
-    if buf_permit.bytes() < SENDER_STREAM_BUFFER_BYTES {
-        return Err(TransferError::BudgetExceeded(
-            "sender resume buffer permit too small".into(),
         ));
     }
     pinned.verify_unchanged(source_path)?;
@@ -283,6 +277,45 @@ pub async fn stream_send_resume_verified<S: TransferDataSink>(
         .file()
         .try_clone()
         .map_err(|e| TransferError::Io(format!("clone pinned resume source failed: {e}")))?;
+    stream_bao_ranges(
+        src_file,
+        commitment.total_bytes,
+        outboard,
+        ranges,
+        sink,
+        cancel,
+        bytes_sent,
+        src_clone_permit,
+        buf_permit,
+        io_tracker,
+    )
+    .await?;
+    pinned.verify_unchanged(source_path)?;
+    sink.finish()?;
+    Ok(())
+}
+
+/// Stream one bounded Bao response. The caller defines framing and verifies its
+/// own source identity before and after using the pinned handle.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_bao_ranges<S: TransferDataSink>(
+    src_file: File,
+    total: u64,
+    outboard: DiskBackedOutboard,
+    ranges: &[MissingFileRange],
+    sink: &mut S,
+    cancel: Arc<AtomicBool>,
+    bytes_sent: Arc<AtomicU64>,
+    src_permit: OpenFilePermit,
+    buf_permit: BufferPoolPermit,
+    io_tracker: Arc<BlockingIoTracker>,
+) -> Result<(), TransferError> {
+    validate_file_resume_ranges(total, ranges)?;
+    if buf_permit.bytes() < SENDER_STREAM_BUFFER_BYTES {
+        return Err(TransferError::BudgetExceeded(
+            "sender resume buffer permit too small".into(),
+        ));
+    }
     let mut requested = ChunkRanges::empty();
     for range in ranges {
         requested.union_with(&ChunkRanges::from(
@@ -292,11 +325,11 @@ pub async fn stream_send_resume_verified<S: TransferDataSink>(
     let mut writer = SlabStreamWriter::new(sink, DEFAULT_SLAB_BYTES, cancel.clone(), bytes_sent);
     encode_large_file_bao_into_slab(
         src_file,
-        commitment.total_bytes,
+        total,
         outboard,
         &mut writer,
         cancel,
-        src_clone_permit,
+        src_permit,
         Arc::new(buf_permit),
         io_tracker,
         StreamIoFaultHooks::default(),
@@ -304,10 +337,7 @@ pub async fn stream_send_resume_verified<S: TransferDataSink>(
         requested,
     )
     .await?;
-    writer.flush().await?;
-    pinned.verify_unchanged(source_path)?;
-    sink.finish()?;
-    Ok(())
+    writer.flush().await
 }
 
 #[allow(clippy::too_many_arguments)]

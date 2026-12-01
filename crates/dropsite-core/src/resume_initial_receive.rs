@@ -13,16 +13,16 @@ use dropsite_protocol::{
     ErrorCode, ReceiverTransferFsm, TransferCancelReason, TransferId, TransferMessage,
 };
 use dropsite_transfers::{
-    ResumeProofFile, SingleFileResumeCheckpoint, initialize_single_file_resume,
+    ConfinedReceiveRoot, ResumeProofFile, SingleFileResumeCheckpoint, TransferError,
+    initialize_single_file_resume,
 };
 use dropsite_transport::IrohSendStream;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 
-/// The receiver's half of the initial resume negotiation: read `Commit` or
-/// `Decline`, then reserve retention or decline before any durable state
-/// exists (D4). Returns the commitment to persist and the retention slot.
+/// The receiver's half of the initial resume negotiation. Reserve the stage
+/// before persisting the commitment or acknowledging resume eligibility (D4).
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn negotiate(
     shared: &Arc<RuntimeShared>,
@@ -33,24 +33,26 @@ pub(crate) async fn negotiate(
     send: &mut IrohSendStream,
     ctrl_rx: &mut ControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
-) -> Result<
-    (
-        Option<FileResumeCommitment>,
-        Option<crate::resume_capacity::ReceiveSlot>,
-    ),
-    TransferState,
-> {
+    root: Arc<ConfinedReceiveRoot>,
+    key: String,
+) -> Result<Option<FileResumeCommitment>, TransferState> {
     let Some(commitment) = read_commitment(
         shared, view, bao_root, wire_key, fsm, send, ctrl_rx, cancel_rx,
     )
     .await?
     else {
         view.resume_fallback = Some("sender resume capacity reached".into());
-        return Ok((None, None));
+        return Ok(None);
     };
-    if let Some(slot) = crate::resume_capacity::try_reserve(shared, view.peer_device_id).await {
-        return Ok((Some(commitment), Some(slot)));
-    }
+    let fallback =
+        match crate::resume_capacity::reserve(shared, root, key, view.peer_device_id).await {
+            Ok(()) => return Ok(Some(commitment)),
+            Err(TransferError::ResumeCapacityExhausted(_)) => "receiver resume capacity reached",
+            Err(_) => {
+                tracing::warn!("receiver resume capacity state unavailable");
+                "receiver resume storage unavailable"
+            }
+        };
     let declined = TransferMessage::Resume(FileResumeFrame {
         version: FILE_RESUME_VERSION,
         message: FileResumeMessage::Declined { id: commitment.id },
@@ -66,8 +68,8 @@ pub(crate) async fn negotiate(
             },
         });
     }
-    view.resume_fallback = Some("receiver resume capacity reached".into());
-    Ok((None, None))
+    view.resume_fallback = Some(fallback.into());
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]

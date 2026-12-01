@@ -7,7 +7,7 @@ use dropsite_protocol::{
 
 use crate::durability::FinalizationPhase;
 use crate::folder_confinement::{STAGED_MANIFEST_NAME, STAGED_MANIFEST_TMP_NAME};
-use crate::folder_durability::FolderFinalizationRecord;
+use crate::folder_journal::FolderFinalizationRecord;
 use crate::folder_manifest::{
     BudgetedFolderManifest, CanonicalManifestEncoder, StreamingManifestDecoder,
     ValidatedFolderOffer,
@@ -127,26 +127,7 @@ pub fn persist_recovery_manifest(
         open_child_file_create_new_nofollow(transfer_dir, STAGED_MANIFEST_TMP_NAME, None)
             .map_err(|e| TransferError::Io(format!("create manifest.tmp failed: {e}")))?;
 
-    let mut enc = CanonicalManifestEncoder::new(
-        manifest.root_name(),
-        manifest.dirs(),
-        manifest.files(),
-        budgets.clone(),
-        MAX_MANIFEST_CHUNK_BYTES,
-    )?;
-    while let Some(chunk) = enc.next_chunk()? {
-        tmp.write_all(chunk.data())
-            .map_err(|e| TransferError::Io(format!("write manifest.tmp chunk failed: {e}")))?;
-        drop(chunk);
-    }
-    if enc.emitted_bytes() != manifest.manifest_bytes()
-        || enc.finalize_hash() != manifest.manifest_hash()
-    {
-        return Err(TransferError::IntegrityMismatch(
-            "streamed recovery manifest diverged from canonical manifest commitment".into(),
-        ));
-    }
-    drop(enc);
+    write_canonical_section(&mut tmp, manifest, budgets)?;
 
     let mut root_buf = [0u8; 4096];
     let mut off = 0usize;
@@ -172,6 +153,90 @@ pub fn persist_recovery_manifest(
     let _sync_permit = budgets.try_acquire_open_file()?;
     let d_dir = sync_dir_handle(transfer_dir)?;
     Ok(combine_durability(d_file, d_dir))
+}
+
+/// Verify and flush the existing archive before writing a finalization
+/// journal. Its canonical bytes and roots are identical to the ordinary
+/// recovery format, so a retained folder needs no archive replacement.
+pub(crate) fn verify_committed_recovery_manifest(
+    staged: &crate::StagedFolderTransfer,
+    manifest: &BudgetedFolderManifest,
+    tree_root: [u8; 32],
+    budgets: &ResourceBudgetManager,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<DurabilityLevel, TransferError> {
+    use std::sync::atomic::Ordering;
+
+    use crate::platform::{OpenRwOutcome, open_child_file_rw_nofollow};
+
+    let permit = budgets.try_acquire_open_file()?;
+    let dir = &staged.transfer_dir;
+    let OpenRwOutcome::Opened(mut file) =
+        open_child_file_rw_nofollow(dir, STAGED_MANIFEST_NAME, false, Some(staged.tree_identity))?
+    else {
+        return Err(TransferError::IntegrityMismatch(
+            "committed folder recovery archive is missing".into(),
+        ));
+    };
+    let mut hash = crate::folder_manifest::new_manifest_hasher();
+    let mut remaining = manifest.manifest_bytes();
+    let mut scratch = [0; 4096];
+    while remaining != 0 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(TransferError::Cancelled);
+        }
+        let len = remaining.min(scratch.len() as u64) as usize;
+        file.read_exact(&mut scratch[..len]).map_err(|error| {
+            TransferError::Io(format!("read committed folder manifest: {error}"))
+        })?;
+        hash.update(&scratch[..len]);
+        remaining -= len as u64;
+    }
+    if hash.finalize().as_bytes() != &manifest.manifest_hash() {
+        return Err(TransferError::IntegrityMismatch(
+            "committed folder recovery manifest differs from the verified tree".into(),
+        ));
+    }
+    let catalog = crate::FolderResumeCatalog::reopen_after_prefix(
+        file,
+        permit,
+        manifest.files().len() as u64,
+        manifest.manifest_hash(),
+        tree_root,
+        budgets,
+        cancel,
+        manifest.manifest_bytes(),
+    )?;
+    let file_durability = catalog.sync_file()?;
+    drop(catalog);
+    Ok(combine_durability(file_durability, sync_dir_handle(dir)?))
+}
+
+pub(crate) fn write_canonical_section(
+    tmp: &mut std::fs::File,
+    manifest: &BudgetedFolderManifest,
+    budgets: &ResourceBudgetManager,
+) -> Result<(), TransferError> {
+    let mut enc = CanonicalManifestEncoder::new(
+        manifest.root_name(),
+        manifest.dirs(),
+        manifest.files(),
+        budgets.clone(),
+        MAX_MANIFEST_CHUNK_BYTES,
+    )?;
+    while let Some(chunk) = enc.next_chunk()? {
+        tmp.write_all(chunk.data())
+            .map_err(|e| TransferError::Io(format!("write manifest.tmp chunk failed: {e}")))?;
+        drop(chunk);
+    }
+    if enc.emitted_bytes() != manifest.manifest_bytes()
+        || enc.finalize_hash() != manifest.manifest_hash()
+    {
+        return Err(TransferError::IntegrityMismatch(
+            "streamed recovery manifest diverged from canonical manifest commitment".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Stream and verify `manifest.cbor` canonical commitment and trailing `file_roots` (`P1-02`, `P1-03`).
@@ -205,29 +270,7 @@ pub(crate) fn load_and_verify_recovery_manifest(
         chunk_group_log: BAO_CHUNK_GROUP_LOG,
         offer_commitment: [0u8; 32],
     };
-    let mut decoder = StreamingManifestDecoder::new(offer, budgets.clone())?;
-    let buf_len = (record.manifest_bytes as usize).min(MAX_MANIFEST_CHUNK_BYTES);
-    let read_buf_permit = budgets.try_reserve_manifest_memory(buf_len)?;
-    let mut buf = vec![0u8; buf_len];
-
-    let mut remaining = record.manifest_bytes;
-    while remaining > 0 {
-        let want = (remaining as usize).min(buf.len());
-        file.read_exact(&mut buf[..want]).map_err(|e| {
-            TransferError::Io(format!("read manifest.cbor canonical section failed: {e}"))
-        })?;
-        decoder.push_chunk(&buf[..want]).map_err(|e| {
-            TransferError::Io(format!("corrupt recovery manifest.cbor rejected: {e}"))
-        })?;
-        remaining -= want as u64;
-    }
-    drop((buf, read_buf_permit));
-
-    let manifest = decoder.finish().map_err(|e| {
-        TransferError::Io(format!(
-            "recovery manifest.cbor commitment verification failed: {e}"
-        ))
-    })?;
+    let manifest = read_canonical_section(&mut file, offer, budgets)?;
 
     let file_count = usize::try_from(record.file_count)
         .map_err(|_| TransferError::Io("recovery file_count exceeds usize".into()))?;
@@ -260,5 +303,36 @@ pub(crate) fn load_and_verify_recovery_manifest(
     Ok(VerifiedRecoveryManifest {
         manifest,
         file_roots,
+    })
+}
+
+pub(crate) fn read_canonical_section(
+    file: &mut std::fs::File,
+    offer: ValidatedFolderOffer,
+    budgets: &ResourceBudgetManager,
+) -> Result<BudgetedFolderManifest, TransferError> {
+    let manifest_bytes = offer.manifest_bytes;
+    let mut decoder = StreamingManifestDecoder::new(offer, budgets.clone())?;
+    let buf_len = (manifest_bytes as usize).min(MAX_MANIFEST_CHUNK_BYTES);
+    let read_buf_permit = budgets.try_reserve_manifest_memory(buf_len)?;
+    let mut buf = vec![0u8; buf_len];
+
+    let mut remaining = manifest_bytes;
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        file.read_exact(&mut buf[..want]).map_err(|e| {
+            TransferError::Io(format!("read manifest.cbor canonical section failed: {e}"))
+        })?;
+        decoder.push_chunk(&buf[..want]).map_err(|e| {
+            TransferError::Io(format!("corrupt recovery manifest.cbor rejected: {e}"))
+        })?;
+        remaining -= want as u64;
+    }
+    drop((buf, read_buf_permit));
+
+    decoder.finish().map_err(|e| {
+        TransferError::Io(format!(
+            "recovery manifest.cbor commitment verification failed: {e}"
+        ))
     })
 }

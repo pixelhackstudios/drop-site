@@ -3,13 +3,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cap_std::fs::Dir;
 
-use crate::confinement::{
-    ConfinedReceiveRoot, STAGING_LOCK_NAME, create_dir_restricted, validate_staging_key,
-};
+use crate::confinement::{ConfinedReceiveRoot, STAGING_LOCK_NAME, create_dir_restricted};
 use crate::folder_manifest::BudgetedFolderManifest;
 use crate::platform::{
-    OpenRwOutcome, open_child_dir_nofollow, open_child_file_create_new_nofollow,
-    open_child_file_rw_nofollow, sync_dir_handle, verify_staging_dir_security,
+    DurabilityLevel, OpenRwOutcome, combine_durability, open_child_dir_nofollow,
+    open_child_file_create_new_nofollow, open_child_file_rw_nofollow, sync_dir_handle,
+    verify_staging_dir_security,
 };
 use crate::source_dir_pin::DirHandleCache;
 use crate::{FileIdentity, OpenFilePermit, ResourceBudgetManager, TransferError, ValidatedRelPath};
@@ -29,6 +28,7 @@ pub struct StagedFolderTransfer {
     pub tree_dir: Dir,
     pub tree_identity: FileIdentity,
     pub lock_file: File,
+    pub(crate) resume_payload_active: AtomicBool,
     pub _transfer_dir_permit: OpenFilePermit,
     pub _tree_dir_permit: OpenFilePermit,
     pub _lock_permit: OpenFilePermit,
@@ -65,7 +65,7 @@ impl ConfinedReceiveRoot {
     where
         F: FnOnce(),
     {
-        validate_staging_key(staging_key)?;
+        crate::resume_ownership::validate_folder_staging_key(staging_key)?;
         let _coord_lock = self.acquire_coord_lock()?;
         create_dir_restricted(self.staging_dir(), staging_key)?;
         let init_res = (|| -> Result<(Dir, Dir, FileIdentity, File), TransferError> {
@@ -114,6 +114,7 @@ impl ConfinedReceiveRoot {
                 tree_dir,
                 tree_identity,
                 lock_file,
+                resume_payload_active: AtomicBool::new(false),
                 _transfer_dir_permit: transfer_dir_permit,
                 _tree_dir_permit: tree_dir_permit,
                 _lock_permit: lock_permit,
@@ -214,6 +215,34 @@ impl StagedFolderTransfer {
         Ok(())
     }
 
+    pub(crate) fn sync_manifest_dirs(
+        &self,
+        manifest: &BudgetedFolderManifest,
+        budgets: &ResourceBudgetManager,
+        cancel: &AtomicBool,
+        mut on_progress: impl FnMut(u64),
+    ) -> Result<DurabilityLevel, TransferError> {
+        let mut durability = DurabilityLevel::FullDirectoryAndFileSync;
+        for (index, dir) in manifest.dirs().iter().rev().enumerate() {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(TransferError::Cancelled);
+            }
+            let (sub, _sub_permit) =
+                open_staged_subdir(&self.tree_dir, dir, self.tree_identity, budgets)?;
+            let _sync_permit = budgets.try_acquire_open_file()?;
+            durability = combine_durability(durability, sync_dir_handle(&sub)?);
+            drop(sub);
+            drop((_sync_permit, _sub_permit));
+            on_progress(index as u64 + 1);
+        }
+        let tree_durability = {
+            let _sync_permit = budgets.try_acquire_open_file()?;
+            sync_dir_handle(&self.tree_dir)?
+        };
+        on_progress(manifest.dirs().len() as u64 + 1);
+        Ok(combine_durability(durability, tree_durability))
+    }
+
     /// Exclusively create (`create_new(true)`, no-follow, mode `0o600` on Unix) a staged regular
     /// file inside `payload-tree/`, using `dir_cache` so retained open dir handles stays `<= 1`.
     pub fn create_staged_file_exclusive(
@@ -254,6 +283,7 @@ impl StagedFolderTransfer {
             tree_dir,
             tree_identity: _,
             lock_file,
+            resume_payload_active: _,
             _transfer_dir_permit,
             _tree_dir_permit,
             _lock_permit,

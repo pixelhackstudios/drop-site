@@ -82,8 +82,12 @@ pub(crate) fn combine_durability(a: DurabilityLevel, b: DurabilityLevel) -> Dura
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux_source_identity;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_source_identity;
 #[cfg(unix)]
 mod unix_dir;
 #[cfg(windows)]
@@ -92,6 +96,8 @@ mod windows;
 mod windows_dir;
 #[cfg(windows)]
 mod windows_file;
+#[cfg(windows)]
+pub(crate) mod windows_source_identity;
 
 #[cfg(target_os = "linux")]
 use linux as imp;

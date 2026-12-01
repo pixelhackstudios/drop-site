@@ -7,7 +7,7 @@ use dropsite_protocol::{
 };
 use dropsite_transfers::{
     ConfinedReceiveRoot, RecoveryReport, ResourceBudgetManager, STAGING_DIR_NAME, TransferDataSink,
-    TransferDataSource, TransferError, recover_all_finalizing_with_budgets,
+    TransferDataSource, TransferError, recover_all_staging_for_receiver,
 };
 use dropsite_transport::{IrohConnection, IrohRecvStream, IrohSendStream, TransportError};
 use serde::Serialize;
@@ -299,11 +299,12 @@ pub(crate) async fn run_startup_recovery(
     receive_dir: Option<PathBuf>,
     budgets: ResourceBudgetManager,
     existing_root: Option<std::sync::Arc<ConfinedReceiveRoot>>,
+    receiver: dropsite_identity::DeviceId,
 ) -> Result<(RecoveryReport, Option<std::sync::Arc<ConfinedReceiveRoot>>), CoreError> {
     if let Some(root) = existing_root {
         let root_c = root.clone();
         let report = tokio::task::spawn_blocking(move || {
-            recover_all_finalizing_with_budgets(&root_c, &budgets)
+            recover_all_staging_for_receiver(&root_c, &budgets, receiver)
         })
         .await
         .map_err(|e| {
@@ -319,7 +320,7 @@ pub(crate) async fn run_startup_recovery(
             return Ok((RecoveryReport::default(), None));
         }
         let root = std::sync::Arc::new(ConfinedReceiveRoot::open(&dir)?);
-        let report = recover_all_finalizing_with_budgets(&root, &budgets)?;
+        let report = recover_all_staging_for_receiver(&root, &budgets, receiver)?;
         Ok((report, Some(root)))
     })
     .await

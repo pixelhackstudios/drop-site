@@ -71,7 +71,7 @@ impl StreamingManifestDecoder {
             offer,
             budgets,
             max_depth,
-            hasher: blake3::Hasher::new_derive_key("dropsite-v1-folder-manifest"),
+            hasher: crate::folder_manifest::new_manifest_hasher(),
             received_bytes: 0,
             len_buf: [0; 4],
             len_filled: 0,

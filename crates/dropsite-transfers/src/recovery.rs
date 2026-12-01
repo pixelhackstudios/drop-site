@@ -1,6 +1,8 @@
 use std::fs::TryLockError;
 use std::io::ErrorKind;
 
+use dropsite_identity::DeviceId;
+
 use crate::confinement::{ConfinedReceiveRoot, STAGED_PAYLOAD_NAME};
 use crate::durability::{
     FINALIZE_RECORD_NAME, FinalizationPhase, FinalizationRecord, STREAM_HASH_BUF_BYTES,
@@ -12,9 +14,11 @@ use crate::platform::{
     OpenChildDirOutcome, StagedFileEvidence, file_evidence_from_handle,
     open_child_dir_nofollow_classified,
 };
+pub use crate::recovery_scan::{recover_all_finalizing, recover_all_finalizing_with_budgets};
 use crate::resume_checkpoint::{
     RESUME_RECORD_NAME, load_single_file_resume_checkpoint, verify_single_file_resume_checkpoint,
 };
+use crate::resume_ownership::{FOLDER_RESUME_RECORD_NAME, folder_resume_stage_owner};
 use crate::staging_lock::{CleanupFaultHooks, open_or_create_staging_lock_file};
 use crate::{ResourceBudgetManager, TransferBudgetConfig, TransferError, ValidatedFileName};
 
@@ -47,6 +51,9 @@ pub enum RecoveryOutcome {
     /// A confined resume record and proof survived restart. Core must still
     /// authorize its trust generation and charge dormant resource ownership.
     RetainedSingleFileResume,
+    /// A folder resume record is present. Core must validate and claim it
+    /// before exposing it as available for retry.
+    RetainedFolderResume,
     /// Core discarded an expired, revoked, duplicate, or over-budget record.
     DiscardedIneligibleResume,
     /// The record belongs to another local identity sharing this receive
@@ -196,6 +203,40 @@ pub fn recover_post_finalization_crash_with_budgets_and_hooks(
     budgets: &ResourceBudgetManager,
     hooks: RecoveryFaultHooks,
 ) -> Result<RecoveryOutcome, TransferError> {
+    recover_entry(root, staging_key, budgets, hooks, None)
+}
+
+pub fn recover_staging_for_receiver(
+    root: &ConfinedReceiveRoot,
+    staging_key: &str,
+    budgets: &ResourceBudgetManager,
+    receiver: DeviceId,
+) -> Result<RecoveryOutcome, TransferError> {
+    recover_entry(
+        root,
+        staging_key,
+        budgets,
+        RecoveryFaultHooks::default(),
+        Some(receiver),
+    )
+}
+
+pub(crate) fn recover_entry(
+    root: &ConfinedReceiveRoot,
+    staging_key: &str,
+    budgets: &ResourceBudgetManager,
+    hooks: RecoveryFaultHooks,
+    receiver: Option<DeviceId>,
+) -> Result<RecoveryOutcome, TransferError> {
+    let folder_owner = folder_resume_stage_owner(staging_key);
+    if let Some(owner) = folder_owner {
+        if receiver != Some(owner) {
+            return Ok(RecoveryOutcome::PreservedForeignResume);
+        }
+    } else {
+        crate::confinement::validate_staging_key(staging_key)?;
+    }
+
     let coord_permit = budgets.try_acquire_open_file()?;
     let coord_lock = root.acquire_coord_lock()?;
     let transfer_dir_permit = budgets.try_acquire_open_file()?;
@@ -228,7 +269,15 @@ pub fn recover_post_finalization_crash_with_budgets_and_hooks(
     match transfer_dir.symlink_metadata(FINALIZE_RECORD_NAME) {
         Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            match transfer_dir.symlink_metadata(RESUME_RECORD_NAME) {
+            let resume_record_name = if folder_owner.is_some() {
+                FOLDER_RESUME_RECORD_NAME
+            } else {
+                RESUME_RECORD_NAME
+            };
+            match transfer_dir.symlink_metadata(resume_record_name) {
+                Ok(_) if folder_owner.is_some() => {
+                    return Ok(RecoveryOutcome::RetainedFolderResume);
+                }
                 Ok(_) => {
                     let record = load_single_file_resume_checkpoint(&transfer_dir, budgets)?;
                     if record.staging_key != staging_key {
@@ -243,7 +292,7 @@ pub fn recover_post_finalization_crash_with_budgets_and_hooks(
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
                 Err(err) => {
                     return Err(TransferError::Io(format!(
-                        "inspect resume.cbor for `{staging_key}` failed: {err}"
+                        "inspect {resume_record_name} for `{staging_key}` failed: {err}"
                     )));
                 }
             }
@@ -398,52 +447,4 @@ pub fn recover_post_finalization_crash_with_budgets_and_hooks(
     }
     cleanup(transfer_dir, lock_file)?;
     Ok(outcome)
-}
-
-/// Scan `.dropsite-staging/` on startup using default budgets (M1.2-compatible signature).
-pub fn recover_all_finalizing(root: &ConfinedReceiveRoot) -> Result<RecoveryReport, TransferError> {
-    recover_all_finalizing_with_budgets(
-        root,
-        &ResourceBudgetManager::new(TransferBudgetConfig::default()),
-    )
-}
-
-/// Budget-owned startup recovery scan (`P1-02`, `P1-04`).
-pub fn recover_all_finalizing_with_budgets(
-    root: &ConfinedReceiveRoot,
-    budgets: &ResourceBudgetManager,
-) -> Result<RecoveryReport, TransferError> {
-    let mut report = RecoveryReport::default();
-    let mut keys = Vec::new();
-    {
-        let _enum_permit = budgets.try_acquire_open_file()?;
-        let entries = root
-            .staging_dir()
-            .entries()
-            .map_err(|e| TransferError::Io(format!("read staging entries failed: {e}")))?;
-        for entry_res in entries {
-            let entry = match entry_res {
-                Ok(e) => e,
-                Err(e) => {
-                    report
-                        .errors
-                        .push(("<entry>".into(), format!("read staging entry failed: {e}")));
-                    continue;
-                }
-            };
-            let name = entry.file_name();
-            let Some(key) = name.to_str() else { continue };
-            if key.len() == 32 && key.bytes().all(|b| b.is_ascii_hexdigit()) {
-                keys.push(key.to_owned());
-            }
-        }
-    }
-    for key in keys {
-        match recover_post_finalization_crash_with_budgets(root, &key, budgets) {
-            Ok(RecoveryOutcome::NoRecord) => {}
-            Ok(outcome) => report.outcomes.push((key, outcome)),
-            Err(err) => report.errors.push((key, err.to_string())),
-        }
-    }
-    Ok(report)
 }

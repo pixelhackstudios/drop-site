@@ -208,6 +208,11 @@ pub(crate) fn cleanup_transfer_staging_locked_with_hooks(
         crate::resume_checkpoint::RESUME_PROOF_NAME,
         crate::resume_checkpoint::RESUME_RECORD_NAME,
         crate::resume_checkpoint::RESUME_TEMP_NAME,
+        crate::resume_ownership::FOLDER_RESUME_RECORD_NAME,
+        crate::resume_ownership::FOLDER_RESUME_TEMP_NAME,
+        crate::folder_resume_payload::PROGRESS,
+        crate::folder_resume_payload::PROGRESS_TEMP,
+        crate::folder_resume_payload::PROOF,
         crate::folder_confinement::STAGED_MANIFEST_NAME,
         crate::folder_confinement::STAGED_MANIFEST_TMP_NAME,
     ] {
@@ -350,7 +355,7 @@ impl ConfinedReceiveRoot {
         lock_file: File,
         hooks: CleanupFaultHooks,
     ) -> Result<(), TransferError> {
-        validate_staging_key(staging_key)?;
+        crate::resume_ownership::validate_folder_staging_key(staging_key)?;
         {
             let op = self.cleanup_allowance().enter_op();
             remove_dir_tree_confined(
@@ -392,8 +397,42 @@ impl ConfinedReceiveRoot {
         )
     }
 
+    pub(crate) fn sync_if_staging_absent(&self, staging_key: &str) -> Result<(), TransferError> {
+        crate::resume_ownership::validate_folder_staging_key(staging_key)?;
+        let _coord_lock = self.acquire_coord_lock()?;
+        let op = self.cleanup_allowance().enter_op();
+        let _coord_permit = op.acquire_handle();
+        let _child_permit = op.acquire_handle();
+        match open_child_dir_nofollow_classified(
+            self.staging_dir(),
+            staging_key,
+            Some(self.staging_identity()),
+        )? {
+            OpenChildDirOutcome::NotFound => {
+                sync_dir_handle(self.staging_dir())?;
+                Ok(())
+            }
+            _ => Err(TransferError::Io(
+                "folder staging still requires recovery".into(),
+            )),
+        }
+    }
+
     pub fn cleanup_transfer_staging(&self, staging_key: &str) -> Result<(), TransferError> {
         validate_staging_key(staging_key)?;
+        self.cleanup_unlocked_staging(staging_key)
+    }
+
+    pub(crate) fn cleanup_unlocked_folder_resume_staging(
+        &self,
+        staging_key: &str,
+    ) -> Result<(), TransferError> {
+        crate::resume_ownership::validate_folder_staging_key(staging_key)?;
+        self.cleanup_unlocked_staging(staging_key)?;
+        self.sync_if_staging_absent(staging_key)
+    }
+
+    fn cleanup_unlocked_staging(&self, staging_key: &str) -> Result<(), TransferError> {
         let _coord_lock = self.acquire_coord_lock()?;
         let op = self.cleanup_allowance().enter_op();
         let _coord_p = op.acquire_handle();

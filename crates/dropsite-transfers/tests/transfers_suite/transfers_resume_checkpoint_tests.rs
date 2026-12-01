@@ -17,7 +17,7 @@ use dropsite_transfers::{
     verify_single_file_resume_checkpoint,
 };
 
-struct EncodedSink(Vec<u8>);
+pub(super) struct EncodedSink(pub(super) Vec<u8>);
 
 impl TransferDataSink for EncodedSink {
     async fn write_all(&mut self, bytes: &[u8]) -> Result<(), TransferError> {

@@ -57,7 +57,7 @@ pub fn compute_manifest_digest(
     let cfg = budgets.config();
     let total_bytes = validate_manifest_inputs(dirs, files, cfg)?;
     let _scratch_permit = budgets.try_reserve_manifest_memory(ENCODER_SCRATCH_BYTES)?;
-    let mut hasher = blake3::Hasher::new_derive_key("dropsite-v1-folder-manifest");
+    let mut hasher = crate::folder_manifest::new_manifest_hasher();
     let mut total_manifest_bytes = 0u64;
 
     let mut feed_record = |rec_bytes: &[u8]| -> Result<(), TransferError> {
@@ -166,7 +166,7 @@ impl<'a> CanonicalManifestEncoder<'a> {
             pending_off: 0,
             emitted_bytes: 0,
             seq: 0,
-            hasher: blake3::Hasher::new_derive_key("dropsite-v1-folder-manifest"),
+            hasher: crate::folder_manifest::new_manifest_hasher(),
         })
     }
 

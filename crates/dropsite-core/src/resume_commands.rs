@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use dropsite_protocol::file_resume::FileResumeId;
+use dropsite_protocol::folder_resume::FolderResumeId;
 use dropsite_transfers::{SenderResumeStore, TransferError};
 use dropsite_transport::ConnectionTicket;
 
@@ -14,7 +15,7 @@ use crate::engine::{RuntimeShared, mutate_snapshot};
 use crate::resume_lifecycle::DiscardOutcome;
 use crate::resume_recovery::expires_at;
 use crate::state::{CommandResult, ResumableTransferView};
-use crate::transfer_state::{TransferDirection, TransferState};
+use crate::transfer_state::{TransferDirection, TransferKind, TransferState};
 use crate::{CoreError, CoreEvent};
 
 pub(crate) fn id_hex(id: FileResumeId) -> String {
@@ -37,6 +38,7 @@ pub(crate) async fn publish_resumable(shared: &Arc<RuntimeShared>) {
             let record = &claim.record;
             ResumableTransferView {
                 id_hex: id_hex(record.commitment.id),
+                kind: TransferKind::SingleFile,
                 role: TransferDirection::Inbound,
                 peer_device_id: record.commitment.sender,
                 file_name: record.commitment.file_name.clone(),
@@ -61,6 +63,7 @@ pub(crate) async fn publish_resumable(shared: &Arc<RuntimeShared>) {
                     .filter(|record| record.commitment.sender == local)
                     .map(|record| ResumableTransferView {
                         id_hex: id_hex(record.commitment.id),
+                        kind: TransferKind::SingleFile,
                         role: TransferDirection::Outbound,
                         peer_device_id: record.commitment.receiver,
                         file_name: record.commitment.file_name,
@@ -70,6 +73,9 @@ pub(crate) async fn publish_resumable(shared: &Arc<RuntimeShared>) {
                     }),
             );
         }
+    }
+    if shared.config.handshake_policy().advertise_folder_resume {
+        views.extend(crate::folder_resume_commands::views(shared).await);
     }
     let views: std::collections::BTreeMap<_, _> = views
         .into_iter()
@@ -85,13 +91,24 @@ pub(crate) async fn publish_resumable(shared: &Arc<RuntimeShared>) {
 /// One in-flight sender attempt per durable ID. Later requests coalesce.
 pub(crate) struct SenderRetryGuard {
     shared: Arc<RuntimeShared>,
-    id: FileResumeId,
+    id: [u8; 16],
 }
 
 impl SenderRetryGuard {
     pub(crate) fn claim(shared: &Arc<RuntimeShared>, id: FileResumeId) -> Option<Self> {
+        Self::claim_raw(shared, id.0)
+    }
+
+    pub(crate) fn claim_folder(
+        shared: &Arc<RuntimeShared>,
+        id: dropsite_protocol::folder_resume::FolderResumeId,
+    ) -> Option<Self> {
+        Self::claim_raw(shared, id.0)
+    }
+
+    fn claim_raw(shared: &Arc<RuntimeShared>, id: [u8; 16]) -> Option<Self> {
         let mut active = shared.sender_retries.lock().ok()?;
-        active.insert(id.0).then(|| Self {
+        active.insert(id).then(|| Self {
             shared: shared.clone(),
             id,
         })
@@ -101,7 +118,7 @@ impl SenderRetryGuard {
 impl Drop for SenderRetryGuard {
     fn drop(&mut self) {
         if let Ok(mut active) = self.shared.sender_retries.lock() {
-            active.remove(&self.id.0);
+            active.remove(&self.id);
         }
     }
 }
@@ -114,13 +131,13 @@ fn result(command_id: u64, accepted: bool, message: impl Into<String>) -> Comman
     }
 }
 
-fn local_role(shared: &RuntimeShared, id_hex: &str) -> Option<TransferDirection> {
+fn local_role(shared: &RuntimeShared, id_hex: &str) -> Option<(TransferKind, TransferDirection)> {
     shared
         .snapshot_tx
         .borrow()
         .resumable_transfers
         .get(id_hex)
-        .map(|view| view.role)
+        .map(|view| (view.kind, view.role))
 }
 
 pub(crate) async fn handle_retry(
@@ -138,7 +155,7 @@ pub(crate) async fn handle_retry(
     };
     publish_resumable(&shared).await;
     match local_role(&shared, &id_hex) {
-        Some(TransferDirection::Outbound) => {
+        Some((TransferKind::SingleFile, TransferDirection::Outbound)) => {
             tokio::spawn(async move {
                 if let Err(error) = crate::resume_retry_send::send_retry(shared, ticket, id).await {
                     tracing::debug!(error = %error, "sender retry ended before an attempt");
@@ -146,8 +163,19 @@ pub(crate) async fn handle_retry(
             });
             result(command_id, true, "retry started")
         }
-        Some(TransferDirection::Inbound) => {
+        Some((TransferKind::SingleFile, TransferDirection::Inbound)) => {
             match crate::resume_intent::request_retry(&shared, ticket, id).await {
+                Ok(()) => result(command_id, true, "retry requested from the original sender"),
+                Err(error) => result(command_id, false, error.to_string()),
+            }
+        }
+        Some((TransferKind::Folder, TransferDirection::Outbound)) => {
+            crate::folder_resume_commands::spawn_retry(shared, ticket, FolderResumeId(id.0));
+            result(command_id, true, "retry started")
+        }
+        Some((TransferKind::Folder, TransferDirection::Inbound)) => {
+            match crate::folder_resume_intent::request(&shared, ticket, FolderResumeId(id.0)).await
+            {
                 Ok(()) => result(command_id, true, "retry requested from the original sender"),
                 Err(error) => result(command_id, false, error.to_string()),
             }
@@ -164,7 +192,13 @@ pub(crate) async fn handle_discard(
     let Some(id) = parse_id(&id_hex) else {
         return result(command_id, false, "invalid resume ID");
     };
-    let outcome = discard(&shared, id).await;
+    publish_resumable(&shared).await;
+    let outcome = match local_role(&shared, &id_hex) {
+        Some((TransferKind::Folder, role)) => {
+            crate::folder_resume_commands::discard(&shared, FolderResumeId(id.0), role).await
+        }
+        _ => discard(&shared, id).await,
+    };
     publish_resumable(&shared).await;
     match outcome {
         Ok(DiscardOutcome::Completed) => result(command_id, true, "discarded"),

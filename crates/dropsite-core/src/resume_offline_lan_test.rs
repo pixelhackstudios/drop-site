@@ -24,7 +24,7 @@ use crate::resume_integration_test::{LAN_ONLY, interrupt};
 /// A usable default route: destination 0/0 without `RTF_REJECT` (0x0200).
 /// A fresh namespace keeps IPv6 `::/0` reject routes on `lo`; those deliver
 /// nothing and are not connectivity.
-fn default_route_present() -> bool {
+pub(crate) fn default_route_present() -> bool {
     const RTF_REJECT: u32 = 0x0200;
     let usable = |flags: Option<&str>| {
         flags

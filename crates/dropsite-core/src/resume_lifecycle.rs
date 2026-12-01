@@ -147,6 +147,7 @@ pub(crate) async fn run_sweeper(
 pub(crate) async fn sweep_once(shared: &Arc<RuntimeShared>) {
     retry_failed_discards(shared).await;
     discard_ineligible_claims(shared).await;
+    crate::folder_resume_retained::discard_ineligible(shared).await;
     reconcile_sender_records(shared).await;
     crate::resume_commands::publish_resumable(shared).await;
 }
@@ -221,24 +222,43 @@ async fn reconcile_sender_records(shared: &Arc<RuntimeShared>) {
     let Some(profile) = shared.config.resume_state_dir.clone() else {
         return;
     };
-    if !shared.config.handshake_policy().advertise_file_resume {
+    let policy = shared.config.handshake_policy();
+    if !policy.advertise_file_resume && !policy.advertise_folder_resume {
         return;
     }
     let trust = shared.trust.clone();
     let local = shared.identity.device_id();
     let config = shared.config.clone();
     let result = tokio::task::spawn_blocking(move || {
-        dropsite_transfers::SenderResumeStore::open(&profile)?.retain(|record| {
-            if record.commitment.sender != local
-                || !crate::resume_recovery::within_expiry(&config, record.accepted_at_unix)
-            {
-                return false;
-            }
-            match trust.trust_generation(&record.commitment.receiver) {
-                Ok(current) => current == Some(record.receiver_trust_generation),
-                Err(_) => true,
-            }
-        })
+        let store = dropsite_transfers::SenderResumeStore::open(&profile)?;
+        let eligible = |peer, generation, accepted| {
+            crate::resume_recovery::within_expiry(&config, accepted)
+                && match trust.trust_generation(&peer) {
+                    Ok(current) => current == Some(generation),
+                    Err(_) => true,
+                }
+        };
+        if policy.advertise_file_resume {
+            store.retain(|record| {
+                record.commitment.sender == local
+                    && eligible(
+                        record.commitment.receiver,
+                        record.receiver_trust_generation,
+                        record.accepted_at_unix,
+                    )
+            })?;
+        }
+        if policy.advertise_folder_resume {
+            store.retain_folders(|record| {
+                record.commitment.sender != local
+                    || eligible(
+                        record.commitment.receiver,
+                        record.receiver_trust_generation,
+                        record.accepted_at_unix,
+                    )
+            })?;
+        }
+        Ok::<_, dropsite_transfers::TransferError>(())
     })
     .await;
     if let Ok(Err(error)) = result {

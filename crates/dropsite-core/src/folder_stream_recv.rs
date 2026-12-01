@@ -7,8 +7,9 @@ use dropsite_protocol::{
     audit_phase_deadline_secs,
 };
 use dropsite_transfers::{
-    BlockingIoTracker, BudgetedFolderManifest, ConfinedReceiveRoot, FolderReceiveResult,
-    RECEIVER_STREAM_BUFFER_BYTES, StagedFolderTransfer, TransferError, stream_recv_folder_verified,
+    BlockingIoTracker, BudgetedFolderManifest, ConfinedReceiveRoot, RECEIVER_STREAM_BUFFER_BYTES,
+    StagedFolderTransfer, TransferError, stream_recv_folder_resume_initial,
+    stream_recv_folder_verified,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -18,11 +19,16 @@ use crate::folder_io::{
     PrefixedIrohTransferSource, classify_folder_read_error, cleanup_staged_folder_async,
     handle_terminal_or_bad_folder_recv_msg, send_folder_cancel, send_folder_protocol_error,
 };
-use crate::folder_stream_recv_fin::run_folder_receiver_finalize;
-use crate::transfer_io::{PROGRESS_COALESCE_INTERVAL, PrepareProgressLimiter, ProgressCoalescer};
+use crate::folder_resume_initial::discard_resume_on_terminal;
+use crate::folder_resume_initial_receive::InitialReceiverResume;
+use crate::folder_resume_retained::InitialFolderResumeOwnership;
+use crate::folder_stream_recv_fin::{VerifiedFolder, run_folder_receiver_finalize};
+use crate::transfer_io::{
+    IrohTransferSource, PROGRESS_COALESCE_INTERVAL, PrepareProgressLimiter, ProgressCoalescer,
+};
 use crate::transfer_registry::IncomingDataStream;
 use crate::transfer_state::{TransferState, TransferView};
-use crate::transfer_stream_recv_fin::cleanup_staging_async;
+use crate::transfer_stream_recv_fin::record_staging_cleanup_error;
 
 /// Receive verified folder stream (`0x07`) while monitoring rate-limited sender liveness frames
 /// (`FolderPrepareProgress` + `FolderAuditProgress`) with an independent absolute audit deadline
@@ -31,7 +37,7 @@ use crate::transfer_stream_recv_fin::cleanup_staging_async;
 pub(crate) async fn run_folder_receiver_streaming(
     shared: &Arc<RuntimeShared>,
     recv_root: Arc<ConfinedReceiveRoot>,
-    staged: StagedFolderTransfer,
+    staged: Arc<StagedFolderTransfer>,
     manifest: Arc<BudgetedFolderManifest>,
     fsm: &mut ReceiverFolderFsm,
     view: &mut TransferView,
@@ -41,6 +47,8 @@ pub(crate) async fn run_folder_receiver_streaming(
     mut data_rx: oneshot::Receiver<IncomingDataStream>,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
     cancel_flag: Arc<AtomicBool>,
+    resume: Option<InitialReceiverResume>,
+    ownership: Option<InitialFolderResumeOwnership>,
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
     let idle_timeout = shared.config.transfer_idle_timeout;
@@ -57,21 +65,22 @@ pub(crate) async fn run_folder_receiver_streaming(
         tokio::select! {
             biased;
             Ok(()) = cancel_rx.changed() => {
-                cleanup_staged_folder_async(shared, recv_root, staged).await;
                 let reason = cancel_rx.borrow().unwrap_or(TransferCancelReason::UserCancelled);
+                let term = TransferState::Cancelled { reason: format!("{reason:?}") };
+                release_stage(shared, recv_root, staged, ownership, discard_resume_on_terminal(&term)).await;
                 send_folder_cancel(send, tid, reason, setup_timeout).await;
-                return TransferState::Cancelled { reason: format!("{reason:?}") };
+                return term;
             }
             res = &mut data_rx => match res {
                 Ok(IncomingDataStream::Folder { header_frame, stream }) => break (header_frame, stream),
                 _ => {
-                    cleanup_staged_folder_async(shared, recv_root, staged).await;
+                    release_stage(shared, recv_root, staged, ownership, false).await;
                     send_folder_cancel(send, tid, TransferCancelReason::TimedOut, setup_timeout).await;
                     return TransferState::Failed { reason: "folder data rendezvous closed".into() };
                 }
             },
             () = &mut data_deadline => {
-                cleanup_staged_folder_async(shared, recv_root, staged).await;
+                release_stage(shared, recv_root, staged, ownership, false).await;
                 send_folder_cancel(send, tid, TransferCancelReason::TimedOut, setup_timeout).await;
                 return TransferState::Failed { reason: "timed out awaiting folder data stream".into() };
             }
@@ -81,7 +90,7 @@ pub(crate) async fn run_folder_receiver_streaming(
                     &mut prep_limiter, &mut audit_limiter, &mut last_progress_at,
                     &mut audit_deadline, total_entries,
                 ).await {
-                    cleanup_staged_folder_async(shared, recv_root, staged).await;
+                    release_stage(shared, recv_root, staged, ownership, discard_resume_on_terminal(&term)).await;
                     return term;
                 }
             }
@@ -93,7 +102,7 @@ pub(crate) async fn run_folder_receiver_streaming(
         .try_reserve_buffer_bytes(RECEIVER_STREAM_BUFFER_BYTES)
     else {
         let _ = data_recv.stop(5);
-        cleanup_staged_folder_async(shared, recv_root, staged).await;
+        release_stage(shared, recv_root, staged, ownership, false).await;
         send_folder_cancel(
             send,
             tid,
@@ -106,7 +115,6 @@ pub(crate) async fn run_folder_receiver_streaming(
         };
     };
 
-    let staged_arc = Arc::new(staged);
     let bytes_received = Arc::new(AtomicU64::new(0));
     let mut coalescer = ProgressCoalescer::new();
     let mut prog_tick = tokio::time::interval(PROGRESS_COALESCE_INTERVAL);
@@ -114,20 +122,62 @@ pub(crate) async fn run_folder_receiver_streaming(
     let mut last_seen = 0u64;
     let io_tracker = BlockingIoTracker::new();
 
-    let recv_outcome: Result<FolderReceiveResult, TransferState> = {
-        let mut src = PrefixedIrohTransferSource::new(header_frame, &mut data_recv);
-        let recv_fut = stream_recv_folder_verified(
-            &mut src,
-            tid,
-            &manifest,
-            staged_arc.clone(),
-            shared.budgets.clone(),
-            buf_permit,
-            cancel_flag.clone(),
-            bytes_received.clone(),
-            io_tracker.clone(),
-            shared.config.stream_io_fault_hooks,
-        );
+    let recv_outcome: Result<VerifiedFolder, TransferState> = {
+        let worker_cancel = cancel_flag.clone();
+        let worker_received = bytes_received.clone();
+        let tracker = io_tracker.clone();
+        let recv_fut = async {
+            if let Some(resume) = resume {
+                let _buffer = buf_permit;
+                let mut src = IrohTransferSource(&mut data_recv);
+                #[cfg(test)]
+                let mut src = InterruptFolderPayload {
+                    source: &mut src,
+                    received: &worker_received.clone(),
+                    at: shared.config.interrupt_folder_payload_at,
+                    on_interrupt: shared.config.folder_payload_interrupt_hook.as_deref(),
+                };
+                let tree_root = resume.record.commitment.tree_root;
+                let durability = stream_recv_folder_resume_initial(
+                    &mut src,
+                    resume.record,
+                    manifest.clone(),
+                    staged.clone(),
+                    resume.catalog,
+                    shared.budgets.clone(),
+                    resume.durability,
+                    worker_cancel,
+                    worker_received,
+                    tracker,
+                )
+                .await?;
+                Ok(VerifiedFolder {
+                    tree_root,
+                    files_durability: durability,
+                    file_roots: None,
+                })
+            } else {
+                let mut src = PrefixedIrohTransferSource::new(header_frame, &mut data_recv);
+                let result = stream_recv_folder_verified(
+                    &mut src,
+                    tid,
+                    &manifest,
+                    staged.clone(),
+                    shared.budgets.clone(),
+                    buf_permit,
+                    worker_cancel,
+                    worker_received,
+                    tracker,
+                    shared.config.stream_io_fault_hooks,
+                )
+                .await?;
+                Ok(VerifiedFolder {
+                    tree_root: result.tree_root,
+                    files_durability: result.files_durability,
+                    file_roots: Some(result.file_roots),
+                })
+            }
+        };
         tokio::pin!(recv_fut);
         loop {
             tokio::select! {
@@ -198,21 +248,21 @@ pub(crate) async fn run_folder_receiver_streaming(
             }
             let _ = data_recv.stop(5);
             io_tracker.wait_idle().await;
-            match Arc::try_unwrap(staged_arc) {
-                Ok(s) => {
-                    cleanup_staged_folder_async(shared, recv_root, s).await;
-                }
-                Err(arc_s) => {
-                    cleanup_staging_async(shared, recv_root, arc_s.staging_key.clone()).await
-                }
-            }
+            release_stage(
+                shared,
+                recv_root,
+                staged,
+                ownership,
+                discard_resume_on_terminal(&term_state),
+            )
+            .await;
             drop(manifest);
             return term_state;
         }
     };
 
     io_tracker.wait_idle().await;
-    let Ok(staged_owned) = Arc::try_unwrap(staged_arc) else {
+    let Ok(staged_owned) = Arc::try_unwrap(staged) else {
         drop(recv_res.file_roots);
         drop(manifest);
         return TransferState::Failed {
@@ -220,9 +270,9 @@ pub(crate) async fn run_folder_receiver_streaming(
         };
     };
 
-    run_folder_receiver_finalize(
+    let terminal = run_folder_receiver_finalize(
         shared,
-        recv_root,
+        recv_root.clone(),
         staged_owned,
         manifest,
         recv_res,
@@ -234,7 +284,43 @@ pub(crate) async fn run_folder_receiver_streaming(
         cancel_rx,
         cancel_flag,
     )
-    .await
+    .await;
+    if let Some(ownership) = ownership {
+        return crate::folder_resume_retained::settle_after_finalize(
+            shared, recv_root, ownership, terminal,
+        )
+        .await;
+    }
+    terminal
+}
+
+pub(crate) async fn release_stage(
+    shared: &Arc<RuntimeShared>,
+    root: Arc<ConfinedReceiveRoot>,
+    stage: Arc<StagedFolderTransfer>,
+    ownership: Option<InitialFolderResumeOwnership>,
+    discard: bool,
+) {
+    let stage = match Arc::try_unwrap(stage) {
+        Ok(stage) => stage,
+        Err(stage) => {
+            record_staging_cleanup_error(
+                shared,
+                &stage.staging_key,
+                "staged folder worker still active".into(),
+            )
+            .await;
+            return;
+        }
+    };
+    match ownership {
+        Some(ownership) => {
+            crate::folder_resume_retained::release(shared, root, stage, ownership, discard).await;
+        }
+        None => {
+            cleanup_staged_folder_async(shared, root, stage).await;
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -366,5 +452,31 @@ async fn handle_streaming_ctrl_frame(
             "Streaming",
         )
         .await),
+    }
+}
+
+#[cfg(test)]
+struct InterruptFolderPayload<'a, S> {
+    source: &'a mut S,
+    received: &'a AtomicU64,
+    at: Option<u64>,
+    on_interrupt: Option<&'a (dyn Fn() + Send + Sync)>,
+}
+
+#[cfg(test)]
+impl<S: dropsite_transfers::TransferDataSource> dropsite_transfers::TransferDataSource
+    for InterruptFolderPayload<'_, S>
+{
+    async fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>, TransferError> {
+        if self
+            .at
+            .is_some_and(|limit| self.received.load(Ordering::Relaxed) >= limit)
+        {
+            if let Some(on_interrupt) = self.on_interrupt {
+                on_interrupt();
+            }
+            return Err(TransferError::ResumeInterrupted);
+        }
+        self.source.read(buf).await
     }
 }

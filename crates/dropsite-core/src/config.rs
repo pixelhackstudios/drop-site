@@ -44,6 +44,16 @@ pub struct CoreConfig {
     pub free_space: Option<Arc<dyn FreeSpaceProvider>>,
     pub advertise_single_file_transfer: bool,
     pub advertise_folder_transfer: bool,
+    #[cfg(test)]
+    pub(crate) advertise_folder_resume: bool,
+    #[cfg(test)]
+    pub(crate) before_folder_resume_ack: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) after_first_folder_catalog_chunk: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) interrupt_folder_payload_at: Option<u64>,
+    #[cfg(test)]
+    pub(crate) folder_payload_interrupt_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub advertise_file_resume: bool,
     pub enable_protocol_v2: bool,
     #[doc(hidden)]
@@ -80,6 +90,12 @@ impl CoreConfig {
         HandshakePolicy {
             advertise_single_file_transfer: self.advertise_single_file_transfer,
             advertise_folder_transfer: self.advertise_folder_transfer && FOLDER_TRANSFER_SUPPORTED,
+            #[cfg(test)]
+            advertise_folder_resume: self.advertise_folder_resume
+                && self.advertise_folder_transfer
+                && self.resume_state_dir.is_some(),
+            #[cfg(not(test))]
+            advertise_folder_resume: false,
             advertise_file_resume: self.advertise_file_resume
                 && FILE_RESUME_SUPPORTED
                 && self.resume_state_dir.is_some(),
@@ -129,6 +145,16 @@ impl Default for CoreConfig {
             free_space: None,
             advertise_single_file_transfer: true,
             advertise_folder_transfer: FOLDER_TRANSFER_SUPPORTED,
+            #[cfg(test)]
+            advertise_folder_resume: false,
+            #[cfg(test)]
+            before_folder_resume_ack: None,
+            #[cfg(test)]
+            after_first_folder_catalog_chunk: None,
+            #[cfg(test)]
+            interrupt_folder_payload_at: None,
+            #[cfg(test)]
+            folder_payload_interrupt_hook: None,
             advertise_file_resume: false,
             enable_protocol_v2: true,
             finalize_fault_hooks: FinalizeFaultHooks::default(),

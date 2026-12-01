@@ -91,9 +91,9 @@ async fn external_revocation_at_publication_prevents_publishing() {
 
 /// Delays `commit_if_trusted` before taking the store lock, modelling another
 /// process holding the profile trust lock at the publication instant.
-struct ContendedLock {
-    inner: FileTrustStore,
-    waiting: Arc<AtomicBool>,
+pub(crate) struct ContendedLock {
+    pub(crate) inner: FileTrustStore,
+    pub(crate) waiting: Arc<AtomicBool>,
 }
 
 impl dropsite_identity::TrustStore for ContendedLock {

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::folder_resume::FolderResumeFrame;
 use crate::messages::ErrorCode;
 use crate::transfer::{
     BAO_CHUNK_GROUP_LOG, CompletionDurability, MAX_TRANSFER_ERROR_DETAIL_BYTES,
@@ -170,6 +171,7 @@ pub enum FolderMessage {
     Cancel(FolderCancel),
     Complete(FolderComplete),
     Error(FolderErrorFrame),
+    Resume(FolderResumeFrame),
 }
 
 impl FolderMessage {
@@ -187,11 +189,13 @@ impl FolderMessage {
             Self::Cancel(m) => Some(m.transfer_id),
             Self::Complete(m) => Some(m.transfer_id),
             Self::Error(m) => m.transfer_id,
+            Self::Resume(m) => Some(m.transfer_id),
         }
     }
 
     pub fn validate_bounds(&self) -> Result<(), ProtocolError> {
         match self {
+            Self::Resume(frame) => frame.validate_bounds(),
             Self::Offer(offer) => offer.validate_bounds(),
             Self::ManifestChunk(chunk) => {
                 if chunk.data.is_empty() || chunk.data.len() > MAX_MANIFEST_CHUNK_BYTES {

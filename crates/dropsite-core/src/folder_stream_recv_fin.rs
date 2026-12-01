@@ -7,9 +7,9 @@ use dropsite_protocol::{
     finalize_phase_deadline_secs,
 };
 use dropsite_transfers::{
-    BudgetedFolderManifest, ConfinedReceiveRoot, FinalizeOutcome, FolderReceiveResult,
-    RecoveryOutcome, StagedFolderTransfer, TransferError, finalize_folder_durable_with_hooks,
-    recover_post_finalization_crash_with_budgets,
+    BudgetedFolderManifest, ConfinedReceiveRoot, DurabilityLevel, FinalizeOutcome, RecoveryOutcome,
+    StagedFolderTransfer, TransferError, finalize_folder_durable_guarded,
+    finalize_resumed_folder_durable_guarded, recover_staging_for_receiver,
 };
 use tokio::sync::watch;
 
@@ -19,6 +19,7 @@ use crate::folder_io::{
     classify_folder_read_error, cleanup_staged_folder_async,
     handle_terminal_or_bad_folder_recv_msg, send_folder_cancel,
 };
+use crate::publication_guard::PublicationGuard;
 use crate::transfer_io::{PREPARE_HEARTBEAT_INTERVAL, publish_transfer_state};
 use crate::transfer_state::{TransferState, TransferView};
 use crate::transfer_stream_recv_fin::record_staging_cleanup_error;
@@ -41,8 +42,9 @@ pub(crate) async fn recover_after_finalize_failure_async(
 ) -> FinalizeFailureRecovery {
     let key_c = staging_key.clone();
     let budgets = shared.budgets.clone();
+    let receiver = shared.identity.device_id();
     let rec_res = tokio::task::spawn_blocking(move || {
-        recover_post_finalization_crash_with_budgets(&recv_root, &key_c, &budgets)
+        recover_staging_for_receiver(&recv_root, &key_c, &budgets, receiver)
     })
     .await;
     match rec_res {
@@ -69,6 +71,7 @@ pub(crate) async fn recover_after_finalize_failure_async(
         },
         Ok(Ok(
             RecoveryOutcome::RetainedSingleFileResume
+            | RecoveryOutcome::RetainedFolderResume
             | RecoveryOutcome::DiscardedIneligibleResume
             | RecoveryOutcome::PreservedForeignResume,
         )) => FinalizeFailureRecovery::PreserveAsUncertain {
@@ -133,6 +136,12 @@ pub(crate) async fn recover_after_finalize_failure_async(
     }
 }
 
+pub(crate) struct VerifiedFolder {
+    pub tree_root: [u8; 32],
+    pub files_durability: DurabilityLevel,
+    pub file_roots: Option<Vec<[u8; 32]>>,
+}
+
 /// Phase 4 durable atomic folder publication enforcing pre-commit vs post-commit boundaries,
 /// an explicit overall finalize deadline (`P2-2`), journal-aware error/panic recovery (`P1-03`),
 /// and keeping `BudgetedFolderManifest` alive strictly past `file_roots` and finalization.
@@ -142,7 +151,7 @@ pub(crate) async fn run_folder_receiver_finalize(
     recv_root: Arc<ConfinedReceiveRoot>,
     staged: StagedFolderTransfer,
     manifest: Arc<BudgetedFolderManifest>,
-    recv_res: FolderReceiveResult,
+    recv_res: VerifiedFolder,
     fsm: &mut ReceiverFolderFsm,
     view: &mut TransferView,
     tid: TransferId,
@@ -189,6 +198,8 @@ pub(crate) async fn run_folder_receiver_finalize(
         return term;
     }
 
+    let guard = PublicationGuard::new(shared, view.local_id, view.peer_device_id).await;
+    let denied = guard.denied.clone();
     let dirs_synced = Arc::new(AtomicU64::new(0));
     let hooks = shared.config.finalize_fault_hooks;
     let mut fin_task = tokio::task::spawn_blocking({
@@ -199,19 +210,36 @@ pub(crate) async fn run_folder_receiver_finalize(
         let file_roots = recv_res.file_roots;
         let files_dur = recv_res.files_durability;
         move || {
-            let res = finalize_folder_durable_with_hooks(
-                &rr,
-                staged,
-                &manifest,
-                tree_root,
-                &file_roots,
-                files_dur,
-                &budgets_fin,
-                &cf,
-                hooks,
-                |n| ds.store(n, Ordering::Relaxed),
-            );
-            drop(file_roots);
+            let on_progress = |n| ds.store(n, Ordering::Relaxed);
+            let commit: dropsite_transfers::CommitGuard<'_> = &|rename| guard.commit(rename);
+            let res = if let Some(file_roots) = file_roots {
+                finalize_folder_durable_guarded(
+                    &rr,
+                    staged,
+                    &manifest,
+                    tree_root,
+                    &file_roots,
+                    files_dur,
+                    &budgets_fin,
+                    &cf,
+                    hooks,
+                    commit,
+                    on_progress,
+                )
+            } else {
+                finalize_resumed_folder_durable_guarded(
+                    &rr,
+                    staged,
+                    &manifest,
+                    tree_root,
+                    files_dur,
+                    &budgets_fin,
+                    &cf,
+                    hooks,
+                    commit,
+                    on_progress,
+                )
+            };
             drop(manifest);
             res
         }
@@ -307,9 +335,13 @@ pub(crate) async fn run_folder_receiver_finalize(
                     reason: "folder finalization deadline exceeded".into(),
                 };
             }
-            let reason = cancel_rx
-                .borrow()
-                .unwrap_or(TransferCancelReason::UserCancelled);
+            let reason = if denied.load(Ordering::SeqCst) {
+                TransferCancelReason::TrustRevoked
+            } else {
+                cancel_rx
+                    .borrow()
+                    .unwrap_or(TransferCancelReason::UserCancelled)
+            };
             send_folder_cancel(send, tid, reason, setup_timeout).await;
             TransferState::Cancelled {
                 reason: format!("{reason:?}"),

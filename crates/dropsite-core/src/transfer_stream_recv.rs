@@ -96,19 +96,6 @@ pub(crate) async fn run_receiver_streaming(
         }
     };
 
-    let (resume_commitment, _resume_slot) = if resume_enabled {
-        match crate::resume_initial_receive::negotiate(
-            shared, view, bao_root, wire_key, fsm, send, ctrl_rx, cancel_rx,
-        )
-        .await
-        {
-            Ok(negotiated) => negotiated,
-            Err(state) => return state,
-        }
-    } else {
-        (None, None)
-    };
-
     if let Some(term) = check_auth_or_cancel(
         shared,
         view.local_id,
@@ -182,6 +169,31 @@ pub(crate) async fn run_receiver_streaming(
                 reason: format!("staging worker panicked: {e}"),
             };
         }
+    };
+
+    let resume_commitment = if resume_enabled {
+        match crate::resume_initial_receive::negotiate(
+            shared,
+            view,
+            bao_root,
+            wire_key,
+            fsm,
+            send,
+            ctrl_rx,
+            cancel_rx,
+            recv_root.clone(),
+            staged.staging_key.clone(),
+        )
+        .await
+        {
+            Ok(commitment) => commitment,
+            Err(state) => {
+                cleanup_staged_async(shared, recv_root, staged).await;
+                return state;
+            }
+        }
+    } else {
+        None
     };
 
     let (staged, mut resume_state) = if let Some(commitment) = resume_commitment {

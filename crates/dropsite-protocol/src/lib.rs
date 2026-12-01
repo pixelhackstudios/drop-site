@@ -11,6 +11,7 @@ pub mod file_resume;
 pub mod file_resume_wire;
 pub mod folder_fsm;
 mod folder_manifest_wire;
+pub mod folder_resume;
 mod folder_sender_fsm;
 pub mod folder_transfer;
 pub mod messages;

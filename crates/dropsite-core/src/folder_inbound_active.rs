@@ -2,12 +2,13 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use dropsite_protocol::{
-    FolderDataHeader, FolderMessage, MAX_FOLDER_DATA_HEADER_BYTES, ReceiverFolderFsm,
+    FolderDataHeader, FolderMessage, FolderOffer, MAX_FOLDER_DATA_HEADER_BYTES, ReceiverFolderFsm,
     TransferCancelReason, TransferRejectReason,
 };
 use dropsite_transfers::{
     PendingOfferPermit, StreamAdmissionPermit, TransferError, ValidatedFolderOffer,
-    folder_estimated_staging_bytes, folder_required_inodes, same_filesystem,
+    folder_estimated_staging_bytes, folder_required_inodes, folder_resume_staging_key,
+    same_filesystem,
 };
 use dropsite_transport::IrohRecvStream;
 use rand::RngCore;
@@ -20,6 +21,8 @@ use crate::folder_io::{
     FolderControlFrameReader, FolderControlFrameWriter, check_folder_auth_or_cancel,
     cleanup_staged_folder_async, send_folder_cancel, send_folder_reject,
 };
+use crate::folder_resume_initial::{InitialFolderResumeIo, discard_resume_on_terminal};
+use crate::folder_resume_initial_receive::prepare_receiver;
 use crate::folder_stream_recv::run_folder_receiver_streaming;
 use crate::state::CoreEvent;
 use crate::transfer_io::{ControlWriteAbort, publish_transfer_state};
@@ -33,6 +36,7 @@ pub(crate) async fn run_post_consent_folder_receiver(
     shared: &Arc<RuntimeShared>,
     wire_key: WireTransferKey,
     validated: ValidatedFolderOffer,
+    resume_offer: Option<FolderOffer>,
     fsm: &mut ReceiverFolderFsm,
     view: &mut TransferView,
     pending_permit: PendingOfferPermit,
@@ -104,7 +108,7 @@ pub(crate) async fn run_post_consent_folder_receiver(
             reason: "ResourceLimit".into(),
         };
     };
-    let Ok(_staging_permit) = shared.budgets.try_reserve_staging_and_inodes(
+    let Ok(staging_permit) = shared.budgets.try_reserve_staging_and_inodes(
         est_bytes,
         req_inodes,
         avail,
@@ -230,7 +234,21 @@ pub(crate) async fn run_post_consent_folder_receiver(
     };
     let mut key_bytes = [0u8; 16];
     OsRng.fill_bytes(&mut key_bytes);
-    let staging_key = hex::encode(key_bytes);
+    let nonce = hex::encode(key_bytes);
+    let staging_key = if resume_offer.is_some() {
+        match folder_resume_staging_key(shared.identity.device_id(), &nonce) {
+            Ok(key) => key,
+            Err(_) => {
+                send_folder_cancel(send, tid, TransferCancelReason::StorageError, setup_timeout)
+                    .await;
+                return TransferState::Failed {
+                    reason: "invalid generated folder staging key".into(),
+                };
+            }
+        }
+    } else {
+        nonce
+    };
 
     let stage_open = tokio::task::spawn_blocking({
         let root_c = recv_root.clone();
@@ -274,11 +292,16 @@ pub(crate) async fn run_post_consent_folder_receiver(
         Err(term) => return term,
     };
 
-    let data_rx = shared
-        .transfer_registry
-        .lock()
-        .await
-        .register_data_rendezvous(wire_key, TransferKind::Folder);
+    let mut data_rx = None;
+    if resume_offer.is_none() {
+        data_rx = Some(
+            shared
+                .transfer_registry
+                .lock()
+                .await
+                .register_data_rendezvous(wire_key, TransferKind::Folder),
+        );
+    }
     let Ok(start) = fsm.on_local_start() else {
         cleanup_staged_folder_async(shared, recv_root, staged).await;
         return TransferState::Failed {
@@ -300,6 +323,85 @@ pub(crate) async fn run_post_consent_folder_receiver(
         };
     }
 
+    let staged = Arc::new(staged);
+    let (resume, reply) = if let Some(offer) = resume_offer {
+        let mut io = InitialFolderResumeIo {
+            shared,
+            key: wire_key,
+            send,
+            recv: ctrl_rx,
+            cancel: cancel_rx,
+        };
+        match prepare_receiver(
+            &mut io,
+            view,
+            &offer,
+            recv_root.clone(),
+            staged.clone(),
+            manifest.clone(),
+            (avail, avail_inodes, share_fs),
+        )
+        .await
+        {
+            Ok(prepared) => prepared,
+            Err(term) => {
+                crate::folder_stream_recv::release_stage(shared, recv_root, staged, None, true)
+                    .await;
+                return term;
+            }
+        }
+    } else {
+        (None, None)
+    };
+    let (resume, ownership, _ordinary_space) = match resume {
+        Some((resume, extra)) => {
+            let ownership = crate::folder_resume_retained::InitialFolderResumeOwnership {
+                record: resume.record.clone(),
+                storage: vec![staging_permit, extra],
+            };
+            view.resume_id_hex = Some(hex::encode(resume.record.commitment.id.0));
+            (Some(resume), Some(ownership), None)
+        }
+        None => (None, None, Some(staging_permit)),
+    };
+    let data_rx = match data_rx {
+        Some(rx) => rx,
+        None => shared
+            .transfer_registry
+            .lock()
+            .await
+            .register_data_rendezvous(wire_key, TransferKind::Folder),
+    };
+    #[cfg(test)]
+    if resume.is_some()
+        && shared
+            .config
+            .before_folder_resume_ack
+            .as_ref()
+            .is_some_and(|hook| !hook())
+    {
+        send.reset(4);
+        crate::folder_stream_recv::release_stage(shared, recv_root, staged, ownership, false).await;
+        return TransferState::Failed {
+            reason: "interrupted before folder resume acknowledgment".into(),
+        };
+    }
+    if let Some(message) = reply {
+        let mut io = InitialFolderResumeIo {
+            shared,
+            key: wire_key,
+            send,
+            recv: ctrl_rx,
+            cancel: cancel_rx,
+        };
+        if let Err(term) = io.write(message).await {
+            let delete = resume.is_none() || discard_resume_on_terminal(&term);
+            crate::folder_stream_recv::release_stage(shared, recv_root, staged, ownership, delete)
+                .await;
+            return term;
+        }
+    }
+
     publish_transfer_state(shared, view, TransferState::Streaming).await;
     run_folder_receiver_streaming(
         shared,
@@ -314,6 +416,8 @@ pub(crate) async fn run_post_consent_folder_receiver(
         data_rx,
         cancel_rx,
         cancel_flag,
+        resume,
+        ownership,
     )
     .await
 }

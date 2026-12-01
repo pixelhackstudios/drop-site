@@ -1,5 +1,6 @@
 use std::time::Duration;
 
+use dropsite_protocol::folder_resume::{FolderResumeFrame, FolderResumeMessage};
 use dropsite_protocol::{
     FolderManifestChunk, FolderMessage, MAX_CONTROL_FRAME_BYTES, ProtocolError,
     TransferCancelReason, TransferId, decode_canonical_bounded, encode_cde_bounded,
@@ -29,6 +30,24 @@ pub(crate) fn decode_frame_scratch_bytes(body_len: usize) -> usize {
 fn retained_folder_msg_bytes(msg: &FolderMessage) -> usize {
     match msg {
         FolderMessage::ManifestChunk(c) => c.data.capacity().max(c.data.len()).saturating_add(256),
+        FolderMessage::Resume(FolderResumeFrame {
+            message: FolderResumeMessage::Catalog(c),
+            ..
+        }) => c.roots.capacity().saturating_add(512),
+        FolderMessage::Resume(FolderResumeFrame {
+            message: FolderResumeMessage::Prepare(c),
+            ..
+        }) => c.offer.root_name.capacity().saturating_add(512),
+        FolderMessage::Resume(FolderResumeFrame {
+            message: FolderResumeMessage::Repair(repair),
+            ..
+        }) => repair
+            .ranges
+            .capacity()
+            .saturating_mul(std::mem::size_of::<
+                dropsite_protocol::file_resume::MissingFileRange,
+            >())
+            .saturating_add(512),
         FolderMessage::Offer(o) => o.root_name.capacity().saturating_add(512),
         FolderMessage::Error(e) => e.detail.capacity().saturating_add(512),
         _ => 512,

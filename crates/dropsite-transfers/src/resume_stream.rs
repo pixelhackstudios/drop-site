@@ -1,5 +1,6 @@
 //! Bounded Bao response decoding into durable receiver checkpoints.
 
+use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -8,6 +9,7 @@ use bao_tree::io::sync::WriteAt;
 use bao_tree::io::{BaoContentItem, DecodeError};
 use bao_tree::{BaoTree, ChunkNum, ChunkRanges};
 use bytes::Bytes;
+use cap_std::fs::Dir;
 
 use crate::bao_slab::{BlockingIoTracker, DEFAULT_SLAB_BYTES, SlabStreamReader};
 use crate::resume_checkpoint::{
@@ -62,6 +64,52 @@ impl PendingBatch {
     }
 }
 
+pub(crate) struct BaoCheckpointTarget<'a> {
+    pub payload: &'a File,
+    pub proof: Option<&'a File>,
+    pub directory: &'a Dir,
+}
+
+pub(crate) trait BaoCheckpoint: Clone + Send + 'static {
+    fn total_and_root(&self) -> (u64, [u8; 32]);
+    fn prefix(&self) -> u64;
+    fn advance(&mut self, prefix: u64);
+    fn persist(
+        &self,
+        target: &BaoCheckpointTarget<'_>,
+        budgets: &ResourceBudgetManager,
+    ) -> Result<(), TransferError>;
+}
+
+impl BaoCheckpoint for SingleFileResumeCheckpoint {
+    fn total_and_root(&self) -> (u64, [u8; 32]) {
+        (self.commitment.total_bytes, self.commitment.bao_root)
+    }
+
+    fn prefix(&self) -> u64 {
+        self.checkpointed_prefix
+    }
+
+    fn advance(&mut self, prefix: u64) {
+        self.checkpointed_prefix = prefix;
+    }
+
+    fn persist(
+        &self,
+        target: &BaoCheckpointTarget<'_>,
+        budgets: &ResourceBudgetManager,
+    ) -> Result<(), TransferError> {
+        persist_single_file_resume_checkpoint(
+            target.directory,
+            target.payload,
+            target.proof.ok_or_else(missing_proof)?,
+            self,
+            budgets,
+        )?;
+        Ok(())
+    }
+}
+
 /// Decode only the negotiated missing ranges. Each Bao leaf is authenticated
 /// before buffering, and a checkpoint records no bytes until its payload,
 /// proof, record, and directory have been synchronized in order.
@@ -77,9 +125,37 @@ pub async fn stream_recv_resume_verified<S: TransferDataSource>(
     payload_received: Arc<AtomicU64>,
     tracker: Arc<BlockingIoTracker>,
 ) -> Result<(), TransferError> {
-    let total = record.commitment.total_bytes;
+    stream_bao_checkpointed(
+        source,
+        BaoCheckpointTarget {
+            payload: &staged.payload_file,
+            proof: Some(&proof.file),
+            directory: &staged.transfer_dir,
+        },
+        record,
+        ranges,
+        budgets,
+        cancel,
+        payload_received,
+        tracker,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn stream_bao_checkpointed<S: TransferDataSource, C: BaoCheckpoint>(
+    source: &mut S,
+    target: BaoCheckpointTarget<'_>,
+    record: &mut C,
+    ranges: &[MissingFileRange],
+    budgets: &ResourceBudgetManager,
+    cancel: Arc<AtomicBool>,
+    payload_received: Arc<AtomicU64>,
+    tracker: Arc<BlockingIoTracker>,
+) -> Result<(), TransferError> {
+    let (total, root) = record.total_and_root();
     validate_file_resume_ranges(total, ranges)?;
-    if total == 0 && record.commitment.bao_root != *blake3::hash(&[]).as_bytes() {
+    if total == 0 && root != *blake3::hash(&[]).as_bytes() {
         return Err(TransferError::IntegrityMismatch(
             "empty resume Bao root mismatch".into(),
         ));
@@ -93,13 +169,8 @@ pub async fn stream_recv_resume_verified<S: TransferDataSource>(
     }
     let tree = BaoTree::new(total, BAO_BLOCK_SIZE);
     let reader = SlabStreamReader::new(source, DEFAULT_SLAB_BYTES, cancel.clone());
-    let mut decoder = ResponseDecoder::new(
-        blake3::Hash::from(record.commitment.bao_root),
-        requested,
-        tree,
-        reader,
-    );
-    let mut pending = PendingBatch::new(record.checkpointed_prefix);
+    let mut decoder = ResponseDecoder::new(blake3::Hash::from(root), requested, tree, reader);
+    let mut pending = PendingBatch::new(record.prefix());
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err(TransferError::Cancelled);
@@ -120,9 +191,9 @@ pub async fn stream_recv_resume_verified<S: TransferDataSource>(
                 step = &mut next => break step,
                 _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due_at)) => {
                     let batch = std::mem::replace(&mut pending, PendingBatch::new(0));
-                    flush_batch(staged, proof, record, budgets, &tracker, memory.clone(), batch)
+                    flush_batch(&target, record, budgets, &tracker, memory.clone(), batch)
                         .await?;
-                    pending = PendingBatch::new(record.checkpointed_prefix);
+                    pending = PendingBatch::new(record.prefix());
                 }
             }
         };
@@ -178,8 +249,7 @@ pub async fn stream_recv_resume_verified<S: TransferDataSource>(
                             .get_or_insert_with(std::time::Instant::now);
                         if pending.due() {
                             flush_batch(
-                                staged,
-                                proof,
+                                &target,
                                 record,
                                 budgets,
                                 &tracker,
@@ -187,7 +257,7 @@ pub async fn stream_recv_resume_verified<S: TransferDataSource>(
                                 pending,
                             )
                             .await?;
-                            pending = PendingBatch::new(record.checkpointed_prefix);
+                            pending = PendingBatch::new(record.prefix());
                         }
                     }
                     Err(DecodeError::ParentHashMismatch(_))
@@ -219,9 +289,9 @@ pub async fn stream_recv_resume_verified<S: TransferDataSource>(
                         clean = &mut eof => break clean,
                         _ = tokio::time::sleep_until(tokio::time::Instant::from_std(due_at)) => {
                             let batch = std::mem::replace(&mut pending, PendingBatch::new(0));
-                            flush_batch(staged, proof, record, budgets, &tracker, memory.clone(), batch)
+                            flush_batch(&target, record, budgets, &tracker, memory.clone(), batch)
                                 .await?;
-                            pending = PendingBatch::new(record.checkpointed_prefix);
+                            pending = PendingBatch::new(record.prefix());
                         }
                     }
                 };
@@ -232,16 +302,8 @@ pub async fn stream_recv_resume_verified<S: TransferDataSource>(
                     });
                 }
                 if !pending.is_empty() {
-                    flush_batch(
-                        staged,
-                        proof,
-                        record,
-                        budgets,
-                        &tracker,
-                        memory.clone(),
-                        pending,
-                    )
-                    .await?;
+                    flush_batch(&target, record, budgets, &tracker, memory.clone(), pending)
+                        .await?;
                 }
                 return Ok(());
             }
@@ -249,37 +311,42 @@ pub async fn stream_recv_resume_verified<S: TransferDataSource>(
     }
 }
 
-async fn flush_batch(
-    staged: &StagedTransfer,
-    proof: &ResumeProofFile,
-    record: &mut SingleFileResumeCheckpoint,
+async fn flush_batch<C: BaoCheckpoint>(
+    target: &BaoCheckpointTarget<'_>,
+    record: &mut C,
     budgets: &ResourceBudgetManager,
     tracker: &Arc<BlockingIoTracker>,
     memory: Arc<BufferPoolPermit>,
     pending: PendingBatch,
 ) -> Result<(), TransferError> {
     let payload_permit = budgets.try_acquire_open_file()?;
-    let payload = staged
-        .payload_file
+    let payload = target
+        .payload
         .try_clone()
         .map_err(|e| TransferError::Io(format!("clone resume payload failed: {e}")))?;
-    let proof_permit = budgets.try_acquire_open_file()?;
-    let proof = proof
-        .try_clone()
-        .map_err(|e| TransferError::Io(format!("clone resume proof failed: {e}")))?;
+    let proof = target
+        .proof
+        .map(|proof| {
+            let permit = budgets.try_acquire_open_file()?;
+            let proof = proof.try_clone().map_err(|error| {
+                TransferError::Io(format!("clone resume proof failed: {error}"))
+            })?;
+            Ok::<_, TransferError>((proof, permit))
+        })
+        .transpose()?;
     let dir_permit = budgets.try_acquire_open_file()?;
-    let dir = staged
-        .transfer_dir
+    let dir = target
+        .directory
         .try_clone()
         .map_err(|e| TransferError::Io(format!("clone resume directory failed: {e}")))?;
     let mut next_record = record.clone();
-    next_record.checkpointed_prefix = pending.high_water;
+    next_record.advance(pending.high_water);
     let budgets = budgets.clone();
     let worker_token = tracker.begin();
     tokio::task::spawn_blocking(move || {
         let _worker = worker_token;
         let _memory = memory;
-        let _handles = (payload_permit, proof_permit, dir_permit);
+        let _handles = (payload_permit, dir_permit);
         let mut payload = payload;
         let mut proof = proof;
         for (offset, data) in pending.leaves {
@@ -288,11 +355,19 @@ async fn flush_batch(
             })?;
         }
         for (offset, pair) in pending.parents {
+            let (proof, _) = proof.as_mut().ok_or_else(missing_proof)?;
             proof.write_all_at(offset, &pair).map_err(|e| {
                 TransferError::Io(format!("write verified resume proof failed: {e}"))
             })?;
         }
-        persist_single_file_resume_checkpoint(&dir, &payload, &proof, &next_record, &budgets)?;
+        next_record.persist(
+            &BaoCheckpointTarget {
+                directory: &dir,
+                payload: &payload,
+                proof: proof.as_ref().map(|(proof, _)| proof),
+            },
+            &budgets,
+        )?;
         Ok::<_, TransferError>(next_record)
     })
     .await
@@ -301,4 +376,8 @@ async fn flush_batch(
     .map(|next| {
         *record = next;
     })
+}
+
+fn missing_proof() -> TransferError {
+    TransferError::IntegrityMismatch("missing expected resume proof file".into())
 }

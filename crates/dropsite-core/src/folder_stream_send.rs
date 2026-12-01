@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use dropsite_protocol::{
@@ -7,8 +7,9 @@ use dropsite_protocol::{
     STREAM_KIND_FOLDER_DATA, SenderFolderFsm, TransferCancelReason, TransferId,
 };
 use dropsite_transfers::{
-    BlockingIoTracker, FolderSendProgress, SENDER_STREAM_BUFFER_BYTES, ScannedFolderPlan,
-    TransferError, stream_send_folder_verified,
+    BlockingIoTracker, FolderResumeCatalog, FolderSendProgress, SENDER_STREAM_BUFFER_BYTES,
+    ScannedFolderPlan, TransferError, stream_send_folder_resume_initial,
+    stream_send_folder_verified,
 };
 use dropsite_transport::IrohConnection;
 use tokio::sync::watch;
@@ -41,6 +42,7 @@ pub(crate) async fn run_folder_sender_streaming(
     send: &mut FolderControlFrameWriter,
     ctrl_rx: &mut FolderControlFrameReader,
     cancel_rx: &mut watch::Receiver<Option<TransferCancelReason>>,
+    resume_catalog: Option<FolderResumeCatalog>,
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
     let idle_timeout = shared.config.transfer_idle_timeout;
@@ -92,6 +94,8 @@ pub(crate) async fn run_folder_sender_streaming(
     hb_tick.tick().await;
 
     let mut last_sent = 0u64;
+    let mut last_stream_bytes = 0u64;
+    let stream_bytes = Arc::new(AtomicU64::new(0));
     let mut last_prep_tick: Option<(u64, u64)> = None;
     let mut last_activity_at = Instant::now();
     let mut last_sent_prep: Option<(u64, u64)> = None;
@@ -101,19 +105,43 @@ pub(crate) async fn run_folder_sender_streaming(
     let io_tracker = BlockingIoTracker::new();
     let stream_outcome: Result<[u8; 32], TransferState> = {
         let mut sink = IrohTransferSink(&mut data_send);
-        let send_fut = stream_send_folder_verified(
-            plan.clone(),
-            tid,
-            &mut sink,
-            shared.budgets.clone(),
-            shared.free_space.clone(),
-            shared.config.receive_dir.clone(),
-            buf_permit,
-            cancel_flag.clone(),
-            progress,
-            io_tracker.clone(),
-            shared.config.stream_io_fault_hooks,
-        );
+        let worker_cancel = cancel_flag.clone();
+        let tracker = io_tracker.clone();
+        let encoded = stream_bytes.clone();
+        let send_fut = async {
+            if let Some(catalog) = resume_catalog {
+                let _buffer = buf_permit;
+                stream_send_folder_resume_initial(
+                    &mut sink,
+                    tid,
+                    plan.clone(),
+                    catalog,
+                    shared.budgets.clone(),
+                    shared.free_space.clone(),
+                    shared.config.receive_dir.clone(),
+                    worker_cancel,
+                    progress,
+                    encoded,
+                    tracker,
+                )
+                .await
+            } else {
+                stream_send_folder_verified(
+                    plan.clone(),
+                    tid,
+                    &mut sink,
+                    shared.budgets.clone(),
+                    shared.free_space.clone(),
+                    shared.config.receive_dir.clone(),
+                    buf_permit,
+                    worker_cancel,
+                    progress,
+                    tracker,
+                    shared.config.stream_io_fault_hooks,
+                )
+                .await
+            }
+        };
         tokio::pin!(send_fut);
         loop {
             tokio::select! {
@@ -153,12 +181,14 @@ pub(crate) async fn run_folder_sender_streaming(
                 _ = prog_tick.tick() => {
                     let cur = progress_reader.payload_bytes_sent.load(Ordering::Relaxed);
                     let cur_prep = progress_reader.snapshot_prep();
+                    let encoded = stream_bytes.load(Ordering::Relaxed);
                     let cur_aud = progress_reader.entries_audited.load(Ordering::Relaxed);
                     if cur > last_sent {
                         last_sent = cur;
                         last_activity_at = Instant::now();
                         coalescer.maybe_emit(shared, view, cur).await;
-                    } else if (cur_prep.is_some() && cur_prep != last_prep_tick) || cur_aud > last_sent_audited {
+                    } else if encoded > last_stream_bytes || (cur_prep.is_some() && cur_prep != last_prep_tick) || cur_aud > last_sent_audited {
+                        last_stream_bytes = encoded;
                         last_prep_tick = cur_prep;
                         last_activity_at = Instant::now();
                     } else if last_activity_at.elapsed() >= idle_timeout {

@@ -27,7 +27,6 @@ use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{
     TransferDirection, TransferKind, TransferState, TransferView, WireTransferKey,
 };
-use crate::trust_gate::TrustRequirement;
 use crate::wire::VerifiedPeerSession;
 
 /// Handle an inbound `STREAM_KIND_FOLDER_CONTROL` (`0x06`) stream (`PROTOCOL.md` §6).
@@ -109,6 +108,20 @@ pub(crate) async fn handle_inbound_folder_control(
         .await;
         return Ok(());
     }
+    if verified.supports_folder_resume()
+        && let FolderMessage::Resume(frame) = offer_frame.msg
+    {
+        drop(offer_frame._permit);
+        return crate::folder_resume_retry::receive(
+            shared,
+            verified,
+            frame,
+            send,
+            ctrl_rx,
+            admission_permit,
+        )
+        .await;
+    }
     let FolderMessage::Offer(offer) = offer_frame.msg else {
         send_folder_protocol_error(
             &mut send,
@@ -163,6 +176,7 @@ pub(crate) async fn handle_inbound_folder_control(
         return Ok(());
     };
     let mut fsm = ReceiverFolderFsm::new(verified.h_id);
+    let resume_offer = verified.supports_folder_resume().then(|| offer.clone());
     if fsm.on_offer(offer).is_err() {
         send_folder_reject(
             &mut send,
@@ -185,17 +199,21 @@ pub(crate) async fn handle_inbound_folder_control(
     };
     let (consent_tx, consent_rx) = oneshot::channel();
     let reg_res = {
-        let decision = shared
-            .trust_decision(peer_id, TrustRequirement::Member)
+        let (decision, generation) = shared
+            .admission_decision(peer_id, verified.supports_folder_resume())
             .await;
         let mut reg = shared.transfer_registry.lock().await;
-        reg.register_inbound_if_trusted(
+        let registered = reg.register_inbound_if_trusted(
             wire_key,
             TransferKind::Folder,
             local_id,
             consent_tx,
             || decision.trusted(),
-        )
+        );
+        if let (Ok(_), Some(generation)) = (&registered, generation) {
+            reg.bind_resume_generation(local_id, generation);
+        }
+        registered
     };
     let mut cancel_rx = match reg_res {
         Ok(rx) => rx,
@@ -282,7 +300,7 @@ pub(crate) async fn handle_inbound_folder_control(
         decision = &mut consent_rx => match decision {
             Ok(true) => {
                 run_post_consent_folder_receiver(
-                    &shared, wire_key, validated, &mut fsm, &mut view, pending_permit,
+                    &shared, wire_key, validated, resume_offer, &mut fsm, &mut view, pending_permit,
                     &mut send, &mut ctrl_rx, &mut cancel_rx,
                 )
                 .await

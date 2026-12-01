@@ -35,13 +35,14 @@ pub(crate) async fn claim_on_startup(
     owned: &mut BTreeMap<String, RetainedResumeClaim>,
 ) -> Result<StartupClaim, CoreError> {
     let root_for_worker = root.clone();
+    let worker_budgets = budgets.clone();
     let claim = tokio::task::spawn_blocking(move || {
         // Identify the owner before taking the liveness lock, so a profile
         // starting beside a foreign stage never blocks its owner's claim.
-        if retained_resume_receiver(&root_for_worker, &key, &budgets)? != local {
+        if retained_resume_receiver(&root_for_worker, &key, &worker_budgets)? != local {
             return Ok(None);
         }
-        claim_retained_single_file_resume(&root_for_worker, &key, &budgets).map(Some)
+        claim_retained_single_file_resume(&root_for_worker, &key, &worker_budgets).map(Some)
     })
     .await
     .map_err(|e| {
@@ -69,7 +70,24 @@ pub(crate) async fn claim_on_startup(
     let eligible = checked_trust == Some(generation)
         && within_expiry(config, record.accepted_at_unix)
         && can_retain(owned, &claim);
-    if eligible {
+    let capacity = if eligible && let Some(profile) = config.resume_state_dir.clone() {
+        match crate::resume_capacity::reserve_in_profile(
+            profile,
+            root.clone(),
+            record.staging_key.clone(),
+            peer,
+            budgets,
+        )
+        .await
+        {
+            Ok(()) => true,
+            Err(dropsite_transfers::TransferError::ResumeCapacityExhausted(_)) => false,
+            Err(error) => return Err(error.into()),
+        }
+    } else {
+        eligible
+    };
+    if capacity {
         owned.insert(record.staging_key.clone(), claim);
         Ok(StartupClaim::Retained)
     } else {

@@ -1,46 +1,21 @@
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cap_std::fs::Dir;
-use serde::{Deserialize, Serialize};
 
 use crate::confinement::{ConfinedReceiveRoot, MAX_COLLISION_SUFFIXES};
-use crate::durability::{
-    FINALIZE_RECORD_NAME, FINALIZE_TMP_NAME, FinalizationPhase, FinalizeFaultHooks, FinalizeOutcome,
-};
-use crate::folder_confinement::{
-    STAGED_FOLDER_TREE_NAME, StagedFolderTransfer, open_staged_subdir,
-};
+use crate::durability::{CommitGuard, FinalizationPhase, FinalizeFaultHooks, FinalizeOutcome};
+use crate::folder_confinement::{STAGED_FOLDER_TREE_NAME, StagedFolderTransfer};
+use crate::folder_journal::{FolderFinalizationRecord, persist_folder_record};
 use crate::folder_manifest::BudgetedFolderManifest;
-use crate::folder_recovery_manifest::persist_recovery_manifest;
+use crate::folder_recovery_manifest::{
+    persist_recovery_manifest, verify_committed_recovery_manifest,
+};
 use crate::path_guard::candidate_dir_name;
 use crate::platform::{
-    DurabilityLevel, RenameOutcome, StagedFileEvidence, combine_durability,
-    dir_evidence_from_handle, open_child_file_create_new_nofollow, sync_dir_handle,
-    sync_file_durable_level,
+    DurabilityLevel, RenameOutcome, combine_durability, dir_evidence_from_handle, sync_dir_handle,
 };
 use crate::{ResourceBudgetManager, TransferError};
-
-/// Persistent crash-recovery journal record for an atomic folder publication (`INV-FS-04`, `P1-03`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FolderFinalizationRecord {
-    pub staging_key: String,
-    pub desired_name: String,
-    pub attempted_name: String,
-    pub staged_evidence: StagedFileEvidence,
-    pub total_bytes: u64,
-    pub file_count: u64,
-    pub dir_count: u64,
-    pub manifest_bytes: u64,
-    #[serde(with = "serde_bytes")]
-    pub manifest_hash: [u8; 32],
-    #[serde(with = "serde_bytes")]
-    pub tree_root: [u8; 32],
-    pub pre_rename_durability: DurabilityLevel,
-    pub final_durability: Option<DurabilityLevel>,
-    pub phase: FinalizationPhase,
-}
 
 /// Durably publish a verified staged folder with bottom-up directory sync, streamed budgeted
 /// `manifest.cbor` + `finalize.cbor` persistence, crash-safe pre-commit abandonment, pinned atomic
@@ -85,43 +60,125 @@ pub fn finalize_folder_durable_with_hooks<F>(
     budgets: &ResourceBudgetManager,
     cancel_flag: &AtomicBool,
     hooks: FinalizeFaultHooks,
-    mut on_sync_progress: F,
+    on_sync_progress: F,
 ) -> Result<FinalizeOutcome, TransferError>
 where
     F: FnMut(u64),
 {
-    // 1. Bottom-up sync of all staged subdirectories, then `payload-tree/` itself (`P1-05`, `P1-06`).
-    let mut durability = files_durability;
-    let mut synced_dirs = 0u64;
-    for dir_rel in manifest.dirs().iter().rev() {
-        if cancel_flag.load(Ordering::SeqCst) {
+    finalize_folder_durable_guarded(
+        root,
+        staged,
+        manifest,
+        tree_root,
+        file_roots,
+        files_durability,
+        budgets,
+        cancel_flag,
+        hooks,
+        &|rename| {
+            rename();
+            true
+        },
+        on_sync_progress,
+    )
+}
+
+/// Publish each candidate through the caller’s authorization guard.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_folder_durable_guarded<F>(
+    root: &ConfinedReceiveRoot,
+    staged: StagedFolderTransfer,
+    manifest: &BudgetedFolderManifest,
+    tree_root: [u8; 32],
+    file_roots: &[[u8; 32]],
+    files_durability: DurabilityLevel,
+    budgets: &ResourceBudgetManager,
+    cancel_flag: &AtomicBool,
+    hooks: FinalizeFaultHooks,
+    commit_guard: CommitGuard<'_>,
+    on_sync_progress: F,
+) -> Result<FinalizeOutcome, TransferError>
+where
+    F: FnMut(u64),
+{
+    finalize_verified_folder(
+        root,
+        staged,
+        manifest,
+        tree_root,
+        files_durability,
+        budgets,
+        cancel_flag,
+        hooks,
+        commit_guard,
+        on_sync_progress,
+        |staged| persist_recovery_manifest(&staged.transfer_dir, manifest, file_roots, budgets),
+    )
+}
+
+/// Publish a completely verified resumable folder using its committed
+/// recovery archive and the same guarded journal and rename as ordinary folders.
+#[allow(clippy::too_many_arguments)]
+pub fn finalize_resumed_folder_durable_guarded<F>(
+    root: &ConfinedReceiveRoot,
+    staged: StagedFolderTransfer,
+    manifest: &BudgetedFolderManifest,
+    tree_root: [u8; 32],
+    files_durability: DurabilityLevel,
+    budgets: &ResourceBudgetManager,
+    cancel_flag: &AtomicBool,
+    hooks: FinalizeFaultHooks,
+    commit_guard: CommitGuard<'_>,
+    on_sync_progress: F,
+) -> Result<FinalizeOutcome, TransferError>
+where
+    F: FnMut(u64),
+{
+    finalize_verified_folder(
+        root,
+        staged,
+        manifest,
+        tree_root,
+        files_durability,
+        budgets,
+        cancel_flag,
+        hooks,
+        commit_guard,
+        on_sync_progress,
+        |staged| {
+            verify_committed_recovery_manifest(staged, manifest, tree_root, budgets, cancel_flag)
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_verified_folder(
+    root: &ConfinedReceiveRoot,
+    staged: StagedFolderTransfer,
+    manifest: &BudgetedFolderManifest,
+    tree_root: [u8; 32],
+    files_durability: DurabilityLevel,
+    budgets: &ResourceBudgetManager,
+    cancel_flag: &AtomicBool,
+    hooks: FinalizeFaultHooks,
+    commit_guard: CommitGuard<'_>,
+    on_sync_progress: impl FnMut(u64),
+    recovery_manifest: impl FnOnce(&StagedFolderTransfer) -> Result<DurabilityLevel, TransferError>,
+) -> Result<FinalizeOutcome, TransferError> {
+    let precommit_durability = staged
+        .sync_manifest_dirs(manifest, budgets, cancel_flag, on_sync_progress)
+        .and_then(|tree| {
+            recovery_manifest(&staged).map(|archive| combine_durability(tree, archive))
+        });
+    let mut durability = match precommit_durability {
+        Err(TransferError::Cancelled) => {
             staged
                 .cleanup(root)
                 .map_err(|e| TransferError::PreCommitFailure(e.to_string()))?;
             return Ok(FinalizeOutcome::CancelledBeforeCommit);
         }
-        let (sub, sub_permit) =
-            open_staged_subdir(&staged.tree_dir, dir_rel, staged.tree_identity, budgets)?;
-        let sync_permit = budgets.try_acquire_open_file()?;
-        let d = sync_dir_handle(&sub)?;
-        drop(sync_permit);
-        drop(sub);
-        drop(sub_permit);
-        durability = combine_durability(durability, d);
-        synced_dirs += 1;
-        on_sync_progress(synced_dirs);
-    }
-    let tree_dur = {
-        let _sync_permit = budgets.try_acquire_open_file()?;
-        sync_dir_handle(&staged.tree_dir)?
+        result => combine_durability(files_durability, result?),
     };
-    durability = combine_durability(durability, tree_dur);
-    synced_dirs += 1;
-    on_sync_progress(synced_dirs);
-
-    // 2. Stream budgeted canonical recovery manifest (`manifest.cbor`) before releasing `tree_dir`.
-    let man_dur = persist_recovery_manifest(&staged.transfer_dir, manifest, file_roots, budgets)?;
-    durability = combine_durability(durability, man_dur);
 
     let staged_evidence = {
         let _ev_permit = budgets.try_acquire_open_file()?;
@@ -133,6 +190,7 @@ where
         tree_dir,
         tree_identity: _,
         lock_file,
+        resume_payload_active: _,
         _transfer_dir_permit,
         _tree_dir_permit,
         _lock_permit,
@@ -194,7 +252,20 @@ where
 
         // Pre-commit cancel boundary: persist `AbortingPreCommit` durably BEFORE deleting
         // `payload-tree/` so a crash mid-cleanup never misroutes recovery post-commit (`P1-04`).
-        if cancel_flag.load(Ordering::SeqCst) {
+        let mut renamed = None;
+        let authorized = !cancel_flag.load(Ordering::SeqCst)
+            && commit_guard(&mut || {
+                // Cancellation can arrive while the guard waits for the trust lock.
+                if !cancel_flag.load(Ordering::SeqCst) {
+                    renamed = Some(root.finalize_dir_candidate_atomic(
+                        &transfer_dir,
+                        STAGED_FOLDER_TREE_NAME,
+                        &cand,
+                        staged_evidence.identity,
+                    ));
+                }
+            });
+        let Some(renamed) = renamed.filter(|_| authorized) else {
             record.phase = FinalizationPhase::AbortingPreCommit;
             persist_folder_record(
                 &transfer_dir,
@@ -212,14 +283,9 @@ where
             drop(_transfer_dir_permit);
             drop(_lock_permit);
             return Ok(FinalizeOutcome::CancelledBeforeCommit);
-        }
+        };
 
-        match root.finalize_dir_candidate_atomic(
-            &transfer_dir,
-            STAGED_FOLDER_TREE_NAME,
-            &cand,
-            staged_evidence.identity,
-        ) {
+        match renamed {
             Ok(RenameOutcome::AlreadyExists) => {
                 attempt += 1;
                 if attempt > MAX_COLLISION_SUFFIXES {
@@ -304,58 +370,6 @@ where
     }
 }
 
-/// Publish claims that hold as soon as the flushed journal replaces the previous record.
-/// The caller can incorporate the returned sync level into a live completion after directory sync.
-pub(crate) fn persist_folder_record(
-    dir: &Dir,
-    record: &mut FolderFinalizationRecord,
-    budgets: &ResourceBudgetManager,
-    hooks: FinalizeFaultHooks,
-) -> Result<DurabilityLevel, TransferError> {
-    let conservative_pre_dir_sync = DurabilityLevel::FileFlushedDirectorySyncUnavailable;
-    record.pre_rename_durability = conservative_pre_dir_sync;
-    if matches!(
-        record.phase,
-        FinalizationPhase::Completed { .. } | FinalizationPhase::CompletedIdentityUncertain { .. }
-    ) {
-        record.final_durability = Some(conservative_pre_dir_sync);
-    }
-    let mut encoded = Vec::new();
-    ciborium::into_writer(&*record, &mut encoded)
-        .map_err(|e| TransferError::Io(format!("encode finalization record failed: {e}")))?;
-
-    let _permit = budgets.try_acquire_open_file()?;
-    let d_file = {
-        let _ = dir.remove_file(FINALIZE_TMP_NAME);
-        let (mut tmp, _) = open_child_file_create_new_nofollow(dir, FINALIZE_TMP_NAME, None)
-            .map_err(|e| TransferError::Io(format!("create finalize.tmp failed: {e}")))?;
-        tmp.write_all(&encoded)
-            .map_err(|e| TransferError::Io(format!("write finalize.tmp failed: {e}")))?;
-        let raw_file_dur = sync_file_durable_level(&tmp)?;
-        match hooks.simulate_journal_file_sync_durability {
-            Some(ov) => combine_durability(raw_file_dur, ov),
-            None => raw_file_dur,
-        }
-    };
-
-    dir.rename(FINALIZE_TMP_NAME, dir, FINALIZE_RECORD_NAME)
-        .map_err(|e| TransferError::Io(format!("atomic replace finalize.cbor failed: {e}")))?;
-    if hooks.simulate_crash_after_completed_journal_replace {
-        return Err(TransferError::Io(
-            "simulated crash immediately after journal replacement before directory sync".into(),
-        ));
-    }
-
-    let d_dir = {
-        let raw_dir_dur = sync_dir_handle(dir)?;
-        match hooks.simulate_journal_dir_sync_durability {
-            Some(ov) => combine_durability(raw_dir_dur, ov),
-            None => raw_dir_dur,
-        }
-    };
-    Ok(combine_durability(d_file, d_dir))
-}
-
 pub(crate) fn sync_folder_post_rename(
     root: &ConfinedReceiveRoot,
     transfer_dir: &Dir,
@@ -374,59 +388,4 @@ pub(crate) fn sync_folder_post_rename(
         root.sync_staging_dir()?
     };
     Ok(combine_durability(combine_durability(d1, d2), d3))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::durability::load_stored_record_bounded;
-    use crate::{StoredFinalizationRecord, TransferBudgetConfig};
-
-    #[test]
-    fn persisted_completed_durability_never_overstates_journal_sync() {
-        let td = tempfile::tempdir().unwrap();
-        let dir = Dir::open_ambient_dir(td.path(), cap_std::ambient_authority()).unwrap();
-        let budgets = ResourceBudgetManager::new(TransferBudgetConfig::default());
-        let ev = dir_evidence_from_handle(&dir).unwrap();
-        let mut record = FolderFinalizationRecord {
-            staging_key: "0123456789abcdef0123456789abcdef".into(),
-            desired_name: "demo".into(),
-            attempted_name: "demo".into(),
-            staged_evidence: ev,
-            total_bytes: 0,
-            file_count: 0,
-            dir_count: 0,
-            manifest_bytes: 16,
-            manifest_hash: [0x11; 32],
-            tree_root: [0x22; 32],
-            pre_rename_durability: DurabilityLevel::FullDirectoryAndFileSync,
-            final_durability: None,
-            phase: FinalizationPhase::Completed {
-                final_name: "demo".into(),
-            },
-        };
-        let weak = DurabilityLevel::FileFlushedDirectorySyncUnavailable;
-        for hooks in [
-            FinalizeFaultHooks {
-                simulate_journal_file_sync_durability: Some(weak),
-                ..Default::default()
-            },
-            FinalizeFaultHooks {
-                simulate_journal_dir_sync_durability: Some(weak),
-                ..Default::default()
-            },
-        ] {
-            record.final_durability = Some(DurabilityLevel::FullDirectoryAndFileSync);
-            let achieved = persist_folder_record(&dir, &mut record, &budgets, hooks).unwrap();
-            assert_eq!(achieved, weak, "{hooks:?}");
-            assert_eq!(record.final_durability, Some(weak));
-            let StoredFinalizationRecord::Folder(loaded) =
-                load_stored_record_bounded(&dir).unwrap()
-            else {
-                panic!("expected folder finalization record");
-            };
-            assert_eq!(loaded.final_durability, Some(weak));
-            assert_eq!(budgets.snapshot().active_open_files, 0);
-        }
-    }
 }

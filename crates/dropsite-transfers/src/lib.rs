@@ -19,6 +19,7 @@ mod dir_enum;
 pub mod durability;
 pub mod folder_confinement;
 pub mod folder_durability;
+mod folder_journal;
 pub mod folder_manifest;
 mod folder_manifest_accounting;
 mod folder_manifest_decode;
@@ -26,6 +27,13 @@ mod folder_manifest_encode;
 mod folder_recovery;
 mod folder_recovery_manifest;
 mod folder_recovery_tree;
+mod folder_resume_catalog;
+mod folder_resume_checkpoint;
+mod folder_resume_payload;
+mod folder_resume_segment;
+mod folder_resume_send;
+mod folder_resume_source;
+mod folder_resume_stream;
 pub mod folder_stream;
 mod folder_stream_send;
 pub mod fs;
@@ -33,12 +41,17 @@ pub mod metadata;
 pub mod path_guard;
 mod platform;
 pub mod recovery;
+mod recovery_scan;
 mod resume_checkpoint;
 mod resume_discard;
 mod resume_fault;
 mod resume_ownership;
+mod resume_receive_capacity;
 mod resume_sender;
+mod resume_sender_records;
+mod resume_store_fs;
 mod resume_stream;
+mod resume_verify;
 mod source_dir_audit;
 pub mod source_dir_pin;
 pub mod source_pin;
@@ -80,12 +93,26 @@ pub use folder_confinement::{
     STAGED_FOLDER_TREE_NAME, STAGED_MANIFEST_NAME, STAGED_MANIFEST_TMP_NAME, StagedFolderTransfer,
     persist_recovery_manifest,
 };
-pub use folder_durability::{finalize_folder_durable, finalize_folder_durable_with_hooks};
+pub use folder_durability::{
+    finalize_folder_durable, finalize_folder_durable_guarded, finalize_folder_durable_with_hooks,
+    finalize_resumed_folder_durable_guarded,
+};
 pub use folder_manifest::{
     BudgetedFolderManifest, BudgetedManifestChunk, CanonicalFolderManifest,
     CanonicalManifestEncoder, ENCODER_SCRATCH_BYTES, FIXED_DECODE_SCRATCH_BYTES, ManifestFileEntry,
     StreamingManifestDecoder, UNICODE_CASEFOLD_POLICY_VERSION, ValidatedFolderOffer,
     canonical_caseless_key, compute_manifest_digest, normalized_collision_path,
+};
+pub use folder_resume_catalog::{FolderResumeCatalog, FolderResumeCatalogWriter};
+pub use folder_resume_checkpoint::{
+    FolderResumeReceiverPreparation, FolderResumeReceiverRecord, load_folder_resume_receiver,
+};
+pub use folder_resume_payload::FolderResumePayload;
+pub use folder_resume_send::FolderResumeSendFile;
+pub use folder_resume_source::folder_source_identity_digest;
+pub use folder_resume_stream::{
+    stream_recv_folder_resume_initial, stream_send_folder_resume_initial,
+    write_folder_resume_data_header,
 };
 pub use folder_stream::{
     FolderReceiveResult, FolderSendProgress, stream_recv_folder_verified,
@@ -103,10 +130,13 @@ pub use path_guard::{
 pub use platform::{DurabilityLevel, RenameOutcome, StagedFileEvidence, file_evidence_from_handle};
 pub use recovery::{
     IdentityMatchQuality, RecoveryFaultHooks, RecoveryOutcome, RecoveryReport,
-    recover_all_finalizing, recover_all_finalizing_with_budgets, recover_post_finalization_crash,
-    recover_post_finalization_crash_with_budgets,
+    recover_post_finalization_crash, recover_post_finalization_crash_with_budgets,
     recover_post_finalization_crash_with_budgets_and_hooks,
-    recover_post_finalization_crash_with_hooks, verify_recovery_evidence,
+    recover_post_finalization_crash_with_hooks, recover_staging_for_receiver,
+    verify_recovery_evidence,
+};
+pub use recovery_scan::{
+    recover_all_finalizing, recover_all_finalizing_with_budgets, recover_all_staging_for_receiver,
 };
 pub use resume_checkpoint::{
     ActiveResumeClaim, MAX_RESUME_RECORDS_PER_PEER, MAX_RESUME_RECORDS_PER_PROFILE,
@@ -115,9 +145,12 @@ pub use resume_checkpoint::{
     load_single_file_resume_checkpoint, persist_single_file_resume_checkpoint,
     resume_staging_charge, verify_single_file_resume_checkpoint,
 };
-pub use resume_discard::{DiscardFailure, ResidualResumeStage};
-pub use resume_ownership::retained_resume_receiver;
-pub use resume_sender::{SenderResumeRecord, SenderResumeStore};
+pub use resume_discard::{DiscardFailure, ResidualResumeStage, RetainedFolderResumeClaim};
+pub use resume_ownership::{
+    FOLDER_RESUME_RECORD_NAME, folder_resume_staging_key, retained_resume_receiver,
+};
+pub use resume_receive_capacity::reserve_receiver_resume_stage;
+pub use resume_sender::{SenderFolderResumeRecord, SenderResumeRecord, SenderResumeStore};
 pub use resume_stream::{
     CHECKPOINT_MAX_AGE, RESUME_RECEIVE_BUFFER_BYTES, stream_recv_resume_verified,
 };
@@ -129,7 +162,7 @@ pub use staging_lock::StagedCleanupHandle;
 
 #[derive(Debug, Error)]
 pub enum TransferError {
-    #[error("duplicate single-file resume ID")]
+    #[error("duplicate resume ID")]
     DuplicateResumeId,
     #[error("invalid file name: {0}")]
     InvalidFileName(String),

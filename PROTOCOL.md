@@ -265,3 +265,50 @@ For a retry, the `TransferComplete.offer_commitment` field contains the retry
 binding. Completion still requires verified contents and durable publication.
 A sender that transmitted FIN without receiving verified completion reports
 completion uncertainty.
+
+## 8. Folder resume negotiation (M1.4 Slice 2)
+
+Both peers must advertise `dropsite.folder-resume.v1` as well as the ordinary
+folder capability. The folder resume capability is withheld in production
+pending acceptance. A peer that lacks the capability uses the ordinary folder
+exchange.
+
+After folder consent and Start, the sender persists a commitment containing
+the original offer, the sender and receiver device IDs, a durable resume ID,
+and the tree root. The sender sends `Prepare`. The receiver reserves capacity
+before replying `CatalogReady`. The sender sends contiguous, ordered chunks of
+32-byte Bao file roots in manifest file order, with at most 48 KiB of roots per
+chunk. The receiver verifies the catalog against the committed tree root and
+durably persists the catalog and its eligibility record before replying
+`Committed`. That reply binds the original commitment, the authenticated
+session, and the current attempt. Resumable payload starts after that reply.
+A precommit decline allows ordinary streaming. A committed transfer or explicit
+retry never falls back to ordinary streaming.
+
+Only the original sender opens a retry attempt. The receiver can request it
+by sending `Intent` with its own ticket on a fresh authenticated session. The
+intent does not replace verification of the sender's durable record or mutual
+authentication on the subsequent retry connection. The sender sends
+`Reconcile` using a new attempt ID. The receiver requires its own eligible
+record, exact participants and a matching session binding before returning
+`Committed`. Both sides require their persisted peer trust generation to remain
+current. The receiver checks the generation again under the persistent trust
+lock at every publication rename.
+
+The receiver independently rehashes completed retained files. For missing
+bytes it requests Bao ranges from the authenticated local checkpoint, with
+the pending checkpoint file first and other requested files in manifest
+order. Each file gets at most 32 canonical ranges. The existing bounded range
+algorithm may retransmit verified bytes to stay within that limit. The sender
+responds one file at a time on the retry data stream. Each Bao segment uses
+four-byte big-endian block lengths, with up to 256 KiB per block and a zero
+length terminating the segment. After `RepairsDone` the data stream must end
+with FIN. Empty files and directories are included in the exact committed tree.
+
+Reopening the source requires a matching confined persistent identity for
+the tree as well as the committed contents. If the platform and filesystem
+cannot provide adequate identity evidence, initial resumability is declined
+and an existing record cannot be retried. A durable finalization journal takes
+precedence over resume metadata. Loss of a completion reply after FIN can
+leave the sender uncertain. A receiver that has renamed the staged tree
+cannot offer its stage as a retry or publish that transfer again.

@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use dropsite_protocol::{
-    ErrorCode, FolderMessage, SenderFolderFsm, TransferCancelReason, TransferId,
+    ErrorCode, FolderMessage, FolderOffer, SenderFolderFsm, TransferCancelReason, TransferId,
     finalize_phase_deadline_secs, staging_phase_deadline_secs,
 };
 use dropsite_transfers::{OutboundPrepPermit, ScannedFolderPlan};
@@ -17,9 +17,12 @@ use crate::folder_io::{
     send_folder_protocol_error,
 };
 use crate::folder_outbound_manifest::send_canonical_manifest_stream;
+use crate::folder_resume_initial::{
+    InitialFolderResumeIo, discard_resume_on_terminal, prepare_sender, remove_sender_record,
+};
 use crate::folder_stream_send::run_folder_sender_streaming;
 use crate::transfer_io::{PrepareProgressLimiter, publish_transfer_state};
-use crate::transfer_state::{TransferState, TransferView};
+use crate::transfer_state::{TransferState, TransferView, WireTransferKey};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_post_accept_folder_sender(
@@ -28,7 +31,8 @@ pub(crate) async fn run_post_accept_folder_sender(
     plan: Arc<ScannedFolderPlan>,
     fsm: &mut SenderFolderFsm,
     view: &mut TransferView,
-    tid: TransferId,
+    key: WireTransferKey,
+    resume_offer: Option<FolderOffer>,
     prep_permit: OutboundPrepPermit,
     send: &mut FolderControlFrameWriter,
     ctrl_rx: &mut FolderControlFrameReader,
@@ -36,6 +40,7 @@ pub(crate) async fn run_post_accept_folder_sender(
 ) -> TransferState {
     let setup_timeout = shared.config.stream_setup_timeout;
     let peer_id = view.peer_device_id;
+    let tid = key.transfer_id;
 
     let Ok(_active_permit) = shared.budgets.try_acquire_active_transfer() else {
         drop(prep_permit);
@@ -76,7 +81,44 @@ pub(crate) async fn run_post_accept_folder_sender(
         return term;
     }
 
-    run_folder_sender_streaming(shared, conn, plan, fsm, view, tid, send, ctrl_rx, cancel_rx).await
+    let resume = if let Some(offer) = resume_offer {
+        let mut io = InitialFolderResumeIo {
+            shared,
+            key,
+            send,
+            recv: ctrl_rx,
+            cancel: cancel_rx,
+        };
+        match prepare_sender(&mut io, view, offer, plan.clone()).await {
+            Ok(resume) => resume,
+            Err(term) => return term,
+        }
+    } else {
+        None
+    };
+    let cleanup = resume.as_ref().map(|resume| resume.cleanup_handle());
+    let state = run_folder_sender_streaming(
+        shared,
+        conn,
+        plan,
+        fsm,
+        view,
+        tid,
+        send,
+        ctrl_rx,
+        cancel_rx,
+        resume.map(|resume| resume.catalog),
+    )
+    .await;
+    if let Some(handle) = cleanup
+        && discard_resume_on_terminal(&state)
+    {
+        remove_sender_record(handle).await;
+    }
+    if shared.config.handshake_policy().advertise_folder_resume {
+        crate::resume_commands::publish_resumable(shared).await;
+    }
+    state
 }
 
 #[allow(clippy::too_many_arguments)]

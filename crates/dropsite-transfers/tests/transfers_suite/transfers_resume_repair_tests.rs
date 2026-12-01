@@ -14,9 +14,9 @@ use dropsite_transfers::{
     verify_single_file_resume_checkpoint,
 };
 
-struct EncodedSource {
-    bytes: Vec<u8>,
-    offset: usize,
+pub(super) struct EncodedSource {
+    pub(super) bytes: Vec<u8>,
+    pub(super) offset: usize,
 }
 
 impl TransferDataSource for EncodedSource {

@@ -5,14 +5,9 @@ use std::fs::TryLockError;
 use std::io::{Read, Write};
 use std::ops::Deref;
 
-use bao_tree::io::outboard::PreOrderOutboard;
-use bao_tree::io::sync::valid_ranges;
-use bao_tree::{BaoTree, ChunkNum, ChunkRanges};
 use cap_std::fs::Dir;
 use dropsite_identity::TrustGeneration;
-use dropsite_protocol::file_resume::{
-    FileResumeCommitment, MissingFileRange, validate_file_resume_ranges,
-};
+use dropsite_protocol::file_resume::{FileResumeCommitment, MissingFileRange};
 use dropsite_protocol::{decode_canonical_bounded, encode_cde_bounded};
 use serde::{Deserialize, Serialize};
 
@@ -21,18 +16,16 @@ use crate::platform::{
     open_child_file_create_new_nofollow, open_child_file_nofollow, open_child_file_rw_nofollow,
     sync_dir_handle, sync_file_durable_level, verify_staging_dir_security,
 };
+use crate::resume_verify::{GROUP_BYTES, RetainedBao};
 use crate::{
-    BAO_BLOCK_SIZE, ConfinedReceiveRoot, OpenFilePermit, ResourceBudgetManager,
-    RetainedStagingPermit, StagedTransfer, StagingSpacePermit, TransferError, ValidatedFileName,
-    expected_outboard_bytes,
+    ConfinedReceiveRoot, OpenFilePermit, ResourceBudgetManager, RetainedStagingPermit,
+    StagedTransfer, StagingSpacePermit, TransferError, ValidatedFileName, expected_outboard_bytes,
 };
 
 pub const RESUME_PROOF_NAME: &str = "proof.part";
 pub const RESUME_RECORD_NAME: &str = "resume.cbor";
 pub(crate) const RESUME_TEMP_NAME: &str = "resume.tmp";
 const MAX_RESUME_RECORD_BYTES: usize = 2048;
-const GROUP_BYTES: u64 = 16 * 1024;
-const MAX_REUSABLE_ISLANDS: usize = 31;
 pub const MAX_RESUME_RECORDS_PER_PROFILE: usize = 8;
 pub const MAX_RESUME_RECORDS_PER_PEER: usize = 2;
 /// Stage directory, liveness lock, payload, proof, resume record and temp,
@@ -59,7 +52,7 @@ pub struct SingleFileResumeCheckpoint {
 
 /// Keeps the proof handle charged for its complete lifetime.
 pub struct ResumeProofFile {
-    file: File,
+    pub(crate) file: File,
     _permit: OpenFilePermit,
 }
 
@@ -313,27 +306,44 @@ pub fn persist_single_file_resume_checkpoint(
 ) -> Result<DurabilityLevel, TransferError> {
     record.validate()?;
     let encoded = encode_cde_bounded(record, MAX_RESUME_RECORD_BYTES)?;
+    persist_bao_checkpoint(
+        transfer_dir,
+        payload,
+        proof,
+        (RESUME_RECORD_NAME, RESUME_TEMP_NAME),
+        &encoded,
+        record.checkpointed_prefix,
+        budgets,
+    )
+}
+
+pub(crate) fn persist_bao_checkpoint(
+    transfer_dir: &Dir,
+    payload: &File,
+    proof: &File,
+    (record_name, temp_name): (&str, &str),
+    encoded: &[u8],
+    prefix: u64,
+    budgets: &ResourceBudgetManager,
+) -> Result<DurabilityLevel, TransferError> {
     use crate::resume_fault::{CheckpointBoundary, reached};
     let payload_durability = sync_file_durable_level(payload)?;
     let proof_durability = sync_file_durable_level(proof)?;
-    reached(
-        CheckpointBoundary::PayloadSynced,
-        record.checkpointed_prefix,
-    );
-    let _ = transfer_dir.remove_file(RESUME_TEMP_NAME);
+    reached(CheckpointBoundary::PayloadSynced, prefix);
+    let _ = transfer_dir.remove_file(temp_name);
     let _temp_permit = budgets.try_acquire_open_file()?;
-    let (mut temp, _) = open_child_file_create_new_nofollow(transfer_dir, RESUME_TEMP_NAME, None)?;
-    temp.write_all(&encoded)
+    let (mut temp, _) = open_child_file_create_new_nofollow(transfer_dir, temp_name, None)?;
+    temp.write_all(encoded)
         .map_err(|e| TransferError::Io(format!("write resume record failed: {e}")))?;
     let record_durability = sync_file_durable_level(&temp)?;
     drop(temp);
-    reached(CheckpointBoundary::TempSynced, record.checkpointed_prefix);
+    reached(CheckpointBoundary::TempSynced, prefix);
     transfer_dir
-        .rename(RESUME_TEMP_NAME, transfer_dir, RESUME_RECORD_NAME)
+        .rename(temp_name, transfer_dir, record_name)
         .map_err(|e| TransferError::Io(format!("replace resume record failed: {e}")))?;
-    reached(CheckpointBoundary::Renamed, record.checkpointed_prefix);
+    reached(CheckpointBoundary::Renamed, prefix);
     let dir_durability = sync_dir_handle(transfer_dir)?;
-    reached(CheckpointBoundary::DirSynced, record.checkpointed_prefix);
+    reached(CheckpointBoundary::DirSynced, prefix);
     Ok(combine_durability(
         combine_durability(payload_durability, proof_durability),
         combine_durability(record_durability, dir_durability),
@@ -376,81 +386,17 @@ pub fn verify_single_file_resume_checkpoint(
     let _payload_permit = budgets.try_acquire_open_file()?;
     let (payload, payload_evidence) =
         open_child_file_nofollow(transfer_dir, crate::STAGED_PAYLOAD_NAME, None, true)?;
-    if payload_evidence.size < record.checkpointed_prefix || payload_evidence.size > total {
-        return Err(TransferError::Io(
-            "resume payload length contradicts record".into(),
-        ));
-    }
     let _proof_permit = budgets.try_acquire_open_file()?;
     let (proof, proof_evidence) =
         open_child_file_nofollow(transfer_dir, RESUME_PROOF_NAME, None, true)?;
-    if proof_evidence.size != expected_outboard_bytes(total) {
-        return Err(TransferError::Io(
-            "resume proof length contradicts commitment".into(),
-        ));
+    RetainedBao {
+        payload: &payload,
+        payload_size: payload_evidence.size,
+        proof: &proof,
+        proof_size: proof_evidence.size,
+        bao_root: record.commitment.bao_root,
+        total,
+        checkpointed_prefix: record.checkpointed_prefix,
     }
-    if total == 0 && record.commitment.bao_root != *blake3::hash(&[]).as_bytes() {
-        return Err(TransferError::IntegrityMismatch(
-            "empty resume Bao root mismatch".into(),
-        ));
-    }
-    if record.checkpointed_prefix == 0 {
-        return Ok(if total == 0 {
-            Vec::new()
-        } else {
-            vec![MissingFileRange {
-                start: 0,
-                end: total,
-            }]
-        });
-    }
-    let tree = BaoTree::new(total, BAO_BLOCK_SIZE);
-    let outboard = PreOrderOutboard {
-        root: blake3::Hash::from(record.commitment.bao_root),
-        tree,
-        data: proof,
-    };
-    let requested =
-        ChunkRanges::from(ChunkNum::full_chunks(0)..ChunkNum::chunks(record.checkpointed_prefix));
-    let mut verified = Vec::<(u64, u64)>::new();
-    for span in valid_ranges(outboard, payload, &requested) {
-        let span = span.map_err(|e| TransferError::Io(format!("verify Bao proof failed: {e}")))?;
-        let start = span.start.to_bytes();
-        let end = span.end.to_bytes().min(record.checkpointed_prefix);
-        if start >= end || !start.is_multiple_of(GROUP_BYTES) {
-            continue;
-        }
-        if end != total && !end.is_multiple_of(GROUP_BYTES) {
-            continue;
-        }
-        if let Some(last) = verified.last_mut()
-            && last.1 == start
-        {
-            last.1 = end;
-            continue;
-        }
-        if verified.len() == MAX_REUSABLE_ISLANDS {
-            break;
-        }
-        verified.push((start, end));
-    }
-    let mut missing = Vec::new();
-    let mut cursor = 0;
-    for (start, end) in verified {
-        if cursor < start {
-            missing.push(MissingFileRange {
-                start: cursor,
-                end: start,
-            });
-        }
-        cursor = end;
-    }
-    if cursor < total {
-        missing.push(MissingFileRange {
-            start: cursor,
-            end: total,
-        });
-    }
-    validate_file_resume_ranges(total, &missing)?;
-    Ok(missing)
+    .missing_ranges(|| false)
 }

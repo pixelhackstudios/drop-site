@@ -86,7 +86,7 @@ impl RuntimeShared {
         }
     }
 
-    /// Admission read for a single-file transfer. When resume is negotiated, the
+    /// Admission read for a transfer. When resume is negotiated, the
     /// peer's current generation is read in the same storage operation so the
     /// transfer can be bound to the grant that admitted it. Bind it before
     /// dropping the decision.

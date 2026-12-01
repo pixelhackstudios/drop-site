@@ -5,7 +5,8 @@ use std::sync::atomic::AtomicU64;
 use dropsite_identity::{LocalIdentity, TrustStore};
 use dropsite_transfers::{
     BudgetSnapshot, ConfinedReceiveRoot, FreeSpaceProvider, OsFreeSpaceProvider, RecoveryOutcome,
-    RecoveryReport, ResourceBudgetManager, RetainedResumeClaim, STAGING_DIR_NAME,
+    RecoveryReport, ResourceBudgetManager, RetainedFolderResumeClaim, RetainedResumeClaim,
+    STAGING_DIR_NAME,
 };
 use dropsite_transport::{DiscoveryEvent, IrohEndpoint, LanTransportConfig};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
@@ -38,11 +39,10 @@ pub(crate) struct RuntimeShared {
     pub trust_gate: crate::trust_gate::TrustGate,
     pub receive_root: Mutex<Option<Arc<ConfinedReceiveRoot>>>,
     pub retained_resumes: Mutex<BTreeMap<String, RetainedResumeClaim>>,
+    pub retained_folder_resumes: Mutex<BTreeMap<String, RetainedFolderResumeClaim>>,
     pub failed_discards: Mutex<Vec<dropsite_transfers::DiscardFailure>>,
     /// Sender resume IDs with an attempt in flight; duplicate requests coalesce.
     pub sender_retries: std::sync::Mutex<std::collections::BTreeSet<[u8; 16]>>,
-    /// Live resumable receives counted against retention limits (D4).
-    pub resume_receive_slots: std::sync::Mutex<Vec<(u64, dropsite_identity::DeviceId)>>,
     pub next_transfer_local_id: AtomicU64,
     pub state_lock: Mutex<CoreSnapshot>,
 }
@@ -140,6 +140,7 @@ impl CoreHandle {
             self.shared.config.receive_dir.clone(),
             self.shared.budgets.clone(),
             root_opt,
+            self.shared.identity.device_id(),
         )
         .await?;
         Ok(report)
@@ -199,11 +200,13 @@ pub async fn start_core_with_config(
     let mut startup_recovery_errors = Vec::new();
     let mut initial_receive_root = None;
     let mut retained_resumes = BTreeMap::new();
+    let mut retained_folder_resumes = BTreeMap::new();
     let mut failed_discards = Vec::new();
     match crate::transfer_io::run_startup_recovery(
         config.receive_dir.clone(),
         budgets.clone(),
         None,
+        identity.device_id(),
     )
     .await
     {
@@ -243,6 +246,28 @@ pub async fn start_core_with_config(
                         Err(error) => {
                             tracing::warn!(staging_key = %staging_key, error = %error, "resume stage claim failed");
                             startup_recovery_errors.push(format!("{staging_key}: {error}"));
+                        }
+                    }
+                }
+                if outcome == RecoveryOutcome::RetainedFolderResume {
+                    let root = initial_receive_root
+                        .as_ref()
+                        .expect("retained stage requires opened receive root")
+                        .clone();
+                    match crate::folder_resume_retained::claim_on_startup(
+                        root,
+                        staging_key.clone(),
+                        budgets.clone(),
+                        identity.device_id(),
+                    )
+                    .await
+                    {
+                        Ok(Some(claim)) => {
+                            retained_folder_resumes.insert(staging_key.clone(), claim);
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            startup_recovery_errors.push(format!("{staging_key}: {error}"))
                         }
                     }
                 }
@@ -314,9 +339,9 @@ pub async fn start_core_with_config(
         trust_gate: Default::default(),
         receive_root: Mutex::new(initial_receive_root),
         retained_resumes: Mutex::new(retained_resumes),
+        retained_folder_resumes: Mutex::new(retained_folder_resumes),
         failed_discards: Mutex::new(failed_discards),
         sender_retries: Default::default(),
-        resume_receive_slots: Default::default(),
         next_transfer_local_id: AtomicU64::new(1),
         state_lock: Mutex::new(initial),
     });

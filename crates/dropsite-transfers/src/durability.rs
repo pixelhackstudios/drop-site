@@ -23,7 +23,7 @@ pub(crate) const STREAM_HASH_BUF_BYTES: usize = 64 * 1024;
 /// Hard upper bound for `finalize.cbor` journal decoding (`P1-11`).
 pub const MAX_FINALIZE_RECORD_BYTES: usize = 8 * 1024;
 
-pub use crate::folder_durability::FolderFinalizationRecord;
+pub use crate::folder_journal::FolderFinalizationRecord;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub enum FinalizationPhase {
@@ -108,11 +108,23 @@ pub(crate) fn stream_blake3_file_with_buf(
     file: &mut File,
     buf: &mut [u8],
 ) -> Result<(u64, [u8; 32]), TransferError> {
+    stream_blake3_file_checked(file, buf, u64::MAX, || false)
+}
+
+pub(crate) fn stream_blake3_file_checked(
+    file: &mut File,
+    buf: &mut [u8],
+    max_bytes: u64,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<(u64, [u8; 32]), TransferError> {
     file.seek(SeekFrom::Start(0))
         .map_err(|e| TransferError::Io(format!("seek before incremental hash failed: {e}")))?;
     let mut hasher = blake3::Hasher::new();
     let mut total = 0u64;
     loop {
+        if is_cancelled() {
+            return Err(TransferError::Cancelled);
+        }
         let n = file
             .read(buf)
             .map_err(|e| TransferError::Io(format!("incremental hash read failed: {e}")))?;
@@ -121,6 +133,11 @@ pub(crate) fn stream_blake3_file_with_buf(
         }
         hasher.update(&buf[..n]);
         total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(TransferError::SourceMutated(
+                "file grew during hashing".into(),
+            ));
+        }
     }
     Ok((total, *hasher.finalize().as_bytes()))
 }

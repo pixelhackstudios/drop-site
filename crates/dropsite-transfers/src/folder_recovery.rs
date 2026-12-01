@@ -6,7 +6,8 @@ use cap_std::fs::Dir;
 use crate::confinement::ConfinedReceiveRoot;
 use crate::durability::{FinalizationPhase, FolderFinalizationRecord};
 use crate::folder_confinement::STAGED_FOLDER_TREE_NAME;
-use crate::folder_durability::{persist_folder_record, sync_folder_post_rename};
+use crate::folder_durability::sync_folder_post_rename;
+use crate::folder_journal::persist_folder_record;
 use crate::folder_recovery_manifest::{
     load_and_verify_recovery_manifest, validate_folder_journal_basic,
 };

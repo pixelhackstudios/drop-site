@@ -20,8 +20,8 @@ fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_dropsite-cli")
 }
 
-fn cli(args: &[&str]) -> Command {
-    let mut command = Command::new(bin());
+fn cli(binary: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(binary);
     command.env("DROPSITE_PASSPHRASE", PASS).args(args);
     command
 }
@@ -113,6 +113,8 @@ fn field<'a>(line: &'a str, key: &str) -> &'a str {
 }
 
 struct Peers {
+    sender_bin: PathBuf,
+    receiver_bin: PathBuf,
     sender: tempfile::TempDir,
     receiver: tempfile::TempDir,
     receive_dir: PathBuf,
@@ -121,39 +123,51 @@ struct Peers {
 }
 
 /// Two initialized, mutually paired persistent profiles and a source file.
-fn paired_peers() -> Peers {
+fn paired_peers(sender_bin: &Path, receiver_bin: &Path) -> Peers {
     let sender = tempfile::tempdir().unwrap();
     let receiver = tempfile::tempdir().unwrap();
-    for (dir, label) in [(&sender, "resume-sender"), (&receiver, "resume-receiver")] {
-        let out = cli(&["init", "--data-dir", path(dir.path()), "--label", label])
-            .output()
-            .unwrap();
+    for (binary, dir, label) in [
+        (sender_bin, &sender, "resume-sender"),
+        (receiver_bin, &receiver, "resume-receiver"),
+    ] {
+        let out = cli(
+            binary,
+            &["init", "--data-dir", path(dir.path()), "--label", label],
+        )
+        .output()
+        .unwrap();
         assert!(
             out.status.success(),
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    let listener = Running::spawn(cli(&[
-        "listen",
-        "--data-dir",
-        path(receiver.path()),
-        "--auto-accept",
-        "--loopback",
-        "--timeout-secs",
-        "30",
-    ]));
+    let listener = Running::spawn(cli(
+        receiver_bin,
+        &[
+            "listen",
+            "--data-dir",
+            path(receiver.path()),
+            "--auto-accept",
+            "--loopback",
+            "--timeout-secs",
+            "30",
+        ],
+    ));
     let ticket =
         listener.wait_line("TICKET=", Duration::from_secs(10))["TICKET=".len()..].to_owned();
-    let pair = cli(&[
-        "pair",
-        "--data-dir",
-        path(sender.path()),
-        "--ticket",
-        &ticket,
-        "--auto-accept",
-        "--loopback",
-    ])
+    let pair = cli(
+        sender_bin,
+        &[
+            "pair",
+            "--data-dir",
+            path(sender.path()),
+            "--ticket",
+            &ticket,
+            "--auto-accept",
+            "--loopback",
+        ],
+    )
     .output()
     .unwrap();
     assert!(
@@ -171,6 +185,8 @@ fn paired_peers() -> Peers {
     let source = sender.path().join("payload.bin");
     std::fs::write(&source, &payload).unwrap();
     Peers {
+        sender_bin: sender_bin.to_path_buf(),
+        receiver_bin: receiver_bin.to_path_buf(),
         sender,
         receiver,
         receive_dir,
@@ -180,6 +196,15 @@ fn paired_peers() -> Peers {
 }
 
 impl Peers {
+    fn cli(&self, profile: &Path, args: &[&str]) -> Command {
+        let binary = if profile == self.receiver.path() {
+            &self.receiver_bin
+        } else {
+            &self.sender_bin
+        };
+        cli(binary, args)
+    }
+
     fn listen(&self, profile: &Path, extra_env: &[(&str, &str)]) -> (Running, String) {
         let mut args = vec![
             "listen",
@@ -193,7 +218,7 @@ impl Peers {
         if profile == self.receiver.path() {
             args.extend(["--receive-dir", path(&self.receive_dir)]);
         }
-        let mut command = cli(&args);
+        let mut command = self.cli(profile, &args);
         for (key, value) in extra_env {
             command.env(key, value);
         }
@@ -204,18 +229,21 @@ impl Peers {
     }
 
     fn send_throttled(&self, ticket: &str) -> Running {
-        Running::spawn(cli(&[
-            "send",
-            "--data-dir",
-            path(self.sender.path()),
-            "--ticket",
-            ticket,
-            "--file",
-            path(&self.source),
-            "--loopback",
-            "--test-read-delay-ms",
-            "15",
-        ]))
+        Running::spawn(self.cli(
+            self.sender.path(),
+            &[
+                "send",
+                "--data-dir",
+                path(self.sender.path()),
+                "--ticket",
+                ticket,
+                "--file",
+                path(&self.source),
+                "--loopback",
+                "--test-read-delay-ms",
+                "15",
+            ],
+        ))
     }
 
     /// Only the receiver's profile owns the receive directory.
@@ -224,7 +252,7 @@ impl Peers {
         if profile == self.receiver.path() {
             args.extend(["--receive-dir", path(&self.receive_dir)]);
         }
-        let out = cli(&args).output().unwrap();
+        let out = self.cli(profile, &args).output().unwrap();
         assert!(
             out.status.success(),
             "{}",
@@ -278,7 +306,20 @@ impl Peers {
 
 #[test]
 fn separate_processes_survive_abrupt_kill_and_repair_only_missing_bytes() {
-    let peers = paired_peers();
+    let current = Path::new(bin());
+    exercise_interrupted_resume(paired_peers(current, current));
+}
+
+#[test]
+#[ignore = "requires the closed Slice 1 CLI binary in DROPSITE_HISTORICAL_RESUME_CLI"]
+fn closed_slice1_peer_repairs_interrupted_file_in_both_directions() {
+    let historical = PathBuf::from(std::env::var_os("DROPSITE_HISTORICAL_RESUME_CLI").unwrap());
+    let current = Path::new(bin());
+    exercise_interrupted_resume(paired_peers(current, &historical));
+    exercise_interrupted_resume(paired_peers(&historical, current));
+}
+
+fn exercise_interrupted_resume(peers: Peers) {
     let (listener, ticket) = peers.listen(peers.receiver.path(), &[]);
     let send = peers.send_throttled(&ticket);
     listener.wait_line("TRANSFER_OFFER", Duration::from_secs(15));
@@ -296,20 +337,24 @@ fn separate_processes_survive_abrupt_kill_and_repair_only_missing_bytes() {
     );
 
     let (listener, ticket) = peers.listen(peers.receiver.path(), &[]);
-    let retry = cli(&[
-        "retry",
-        "--data-dir",
-        path(peers.sender.path()),
-        "--id",
-        &id,
-        "--ticket",
-        &ticket,
-        "--loopback",
-        "--timeout-secs",
-        "120",
-    ])
-    .output()
-    .unwrap();
+    let retry = peers
+        .cli(
+            peers.sender.path(),
+            &[
+                "retry",
+                "--data-dir",
+                path(peers.sender.path()),
+                "--id",
+                &id,
+                "--ticket",
+                &ticket,
+                "--loopback",
+                "--timeout-secs",
+                "120",
+            ],
+        )
+        .output()
+        .unwrap();
     assert!(
         retry.status.success(),
         "{} listener: {:?}",
@@ -329,7 +374,8 @@ fn separate_processes_survive_abrupt_kill_and_repair_only_missing_bytes() {
 
 #[test]
 fn receiver_exit_at_each_checkpoint_boundary_resumes_from_the_durable_prefix() {
-    let peers = paired_peers();
+    let current = Path::new(bin());
+    let peers = paired_peers(current, current);
     for (boundary, second_visible) in [
         ("payload_synced", false),
         ("temp_synced", false),
@@ -379,22 +425,26 @@ fn receiver_exit_at_each_checkpoint_boundary_resumes_from_the_durable_prefix() {
 
         // Receiver-initiated retry: the original sender is online and starts it.
         let (sender_listener, sender_ticket) = peers.listen(peers.sender.path(), &[]);
-        let retry = cli(&[
-            "retry",
-            "--data-dir",
-            path(peers.receiver.path()),
-            "--receive-dir",
-            path(&peers.receive_dir),
-            "--id",
-            &id,
-            "--ticket",
-            &sender_ticket,
-            "--loopback",
-            "--timeout-secs",
-            "120",
-        ])
-        .output()
-        .unwrap();
+        let retry = peers
+            .cli(
+                peers.receiver.path(),
+                &[
+                    "retry",
+                    "--data-dir",
+                    path(peers.receiver.path()),
+                    "--receive-dir",
+                    path(&peers.receive_dir),
+                    "--id",
+                    &id,
+                    "--ticket",
+                    &sender_ticket,
+                    "--loopback",
+                    "--timeout-secs",
+                    "120",
+                ],
+            )
+            .output()
+            .unwrap();
         sender_listener.kill();
         let stdout = String::from_utf8_lossy(&retry.stdout);
         assert!(

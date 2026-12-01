@@ -16,11 +16,12 @@ pub struct StartupRecoveryItem {
     pub outcome: RecoveryOutcome,
 }
 
-/// A retained single-file transfer that this device can retry or discard.
+/// A retained file or folder transfer that this device can retry or discard.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResumableTransferView {
     /// Durable resume identifier, lowercase hexadecimal.
     pub id_hex: String,
+    pub kind: TransferKind,
     /// `Outbound` when this device is the original sender.
     pub role: TransferDirection,
     pub peer_device_id: DeviceId,
@@ -88,7 +89,7 @@ pub enum CoreCommand {
     CancelTransfer {
         local_id: u64,
     },
-    /// Retry a retained single-file transfer. The original sender starts the
+    /// Retry a retained file or folder transfer. The original sender starts the
     /// attempt itself; a receiver asks the sender at `ticket` to start it.
     RetryTransfer {
         id_hex: String,

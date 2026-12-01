@@ -21,7 +21,6 @@ use crate::transfer_inbound_active::finalize_transfer_record;
 use crate::transfer_io::publish_transfer_state;
 use crate::transfer_registry::RegisterError;
 use crate::transfer_state::{TransferState, TransferView, WireTransferKey};
-use crate::trust_gate::TrustRequirement;
 use crate::wire::{
     connect_ticket_with_timeout, open_bi_with_timeout, run_identity_handshake_with_policy_timeout,
     write_stream_kind_with_timeout,
@@ -165,11 +164,16 @@ pub(crate) async fn run_outbound_folder_transfer(
         transfer_id,
     };
     let attach_res = {
-        let decision = shared
-            .trust_decision(peer_id, TrustRequirement::Member)
+        let (decision, generation) = shared
+            .admission_decision(peer_id, verified.supports_folder_resume())
             .await;
         let mut reg = shared.transfer_registry.lock().await;
-        reg.attach_outbound_wire_if_trusted(view.local_id, wire_key, || decision.trusted())
+        let attached =
+            reg.attach_outbound_wire_if_trusted(view.local_id, wire_key, || decision.trusted());
+        if let (Ok(()), Some(generation)) = (&attached, generation) {
+            reg.bind_resume_generation(view.local_id, generation);
+        }
+        attached
     };
     match attach_res {
         Ok(()) => {}
@@ -289,7 +293,7 @@ pub(crate) async fn run_outbound_folder_transfer(
         return;
     };
     if let Err(e) = send
-        .write_cbor(&FolderMessage::Offer(offer), setup_timeout)
+        .write_cbor(&FolderMessage::Offer(offer.clone()), setup_timeout)
         .await
     {
         drop(prep_permit);
@@ -326,7 +330,8 @@ pub(crate) async fn run_outbound_folder_transfer(
                             Ok(()) => {
                                 drop(frame._permit);
                                 run_post_accept_folder_sender(
-                                    &shared, &conn, plan, &mut fsm, &mut view, transfer_id,
+                                    &shared, &conn, plan, &mut fsm, &mut view, wire_key,
+                                    verified.supports_folder_resume().then_some(offer),
                                     prep_permit, &mut send, &mut ctrl_rx, &mut cancel_rx,
                                 )
                                 .await

@@ -15,7 +15,7 @@ use dropsite_transfers::{
     recover_post_finalization_crash_with_hooks,
 };
 
-fn stage_verified_folder(
+pub(super) fn stage_verified_folder(
     root: &ConfinedReceiveRoot,
     budgets: &ResourceBudgetManager,
     key: &str,

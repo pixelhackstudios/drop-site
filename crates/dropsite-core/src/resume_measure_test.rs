@@ -31,7 +31,7 @@ pub(crate) fn filesystem_of(path: &Path) -> String {
 }
 
 /// Process user plus system CPU time in milliseconds (`CLK_TCK` = 100).
-fn cpu_ms() -> u64 {
+pub(crate) fn cpu_ms() -> u64 {
     let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
     let fields: Vec<_> = stat
         .rsplit(')')
@@ -42,7 +42,7 @@ fn cpu_ms() -> u64 {
     (fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()) * 10
 }
 
-fn vmhwm_kib() -> u64 {
+pub(crate) fn vmhwm_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .unwrap()
         .lines()
@@ -65,7 +65,7 @@ pub(crate) fn percentiles(mut samples: Vec<Duration>) -> String {
 }
 
 /// Write a deterministic pattern in 1 MiB chunks to keep test memory flat.
-fn write_pattern(path: &Path, bytes: u64) {
+pub(crate) fn write_pattern(path: &Path, bytes: u64) {
     use std::io::Write;
     let mut file = std::io::BufWriter::new(std::fs::File::create(path).unwrap());
     let chunk = (0..MIB).map(|i| (i % 251) as u8).collect::<Vec<_>>();
@@ -74,7 +74,7 @@ fn write_pattern(path: &Path, bytes: u64) {
     }
 }
 
-fn same_contents(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_contents(left: &Path, right: &Path) -> bool {
     use std::io::Read;
     let (mut a, mut b) = (
         std::fs::File::open(left).unwrap(),

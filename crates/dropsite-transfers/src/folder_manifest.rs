@@ -14,6 +14,10 @@ pub use crate::folder_manifest_encode::{
     BudgetedManifestChunk, CanonicalManifestEncoder, ENCODER_SCRATCH_BYTES, compute_manifest_digest,
 };
 
+pub(crate) fn new_manifest_hasher() -> blake3::Hasher {
+    blake3::Hasher::new_derive_key("dropsite-v1-folder-manifest")
+}
+
 /// Pinned, versioned Unicode canonical caseless matching policy (`PROTOCOL.md` §6.2).
 /// Implemented via official Unicode Consortium ICU4X `2.4.0` (Unicode 18.0.0) without custom tables.
 pub const UNICODE_CASEFOLD_POLICY_VERSION: &str = "Unicode-18.0.0-D145-ICU4X-2.4.0";

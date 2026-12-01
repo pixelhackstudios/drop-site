@@ -70,6 +70,19 @@ impl ReceiverFolderFsm {
         }
     }
 
+    /// Activate the existing completion protocol after durable resume reconciliation.
+    pub fn from_reconciled_offer(
+        h_session: [u8; 32],
+        mut offer: FolderOffer,
+        attempt: crate::TransferId,
+    ) -> Result<Self, ProtocolError> {
+        offer.transfer_id = attempt;
+        let mut fsm = Self::new(h_session);
+        fsm.on_offer(offer)?;
+        fsm.phase = FolderWirePhase::Streaming;
+        Ok(fsm)
+    }
+
     pub fn phase(&self) -> FolderWirePhase {
         self.phase
     }

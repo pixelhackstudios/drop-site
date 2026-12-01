@@ -16,6 +16,14 @@ mod folder_outbound;
 mod folder_outbound_active;
 mod folder_outbound_cmd;
 mod folder_outbound_manifest;
+mod folder_resume_commands;
+mod folder_resume_initial;
+mod folder_resume_initial_receive;
+mod folder_resume_intent;
+mod folder_resume_repair;
+mod folder_resume_retained;
+mod folder_resume_retry;
+mod folder_resume_retry_send;
 mod folder_stream_recv;
 mod folder_stream_recv_fin;
 mod folder_stream_send;
@@ -100,6 +108,16 @@ pub enum CoreError {
     NotTrusted(DeviceId),
 }
 
+#[cfg(test)]
+mod folder_publication_test;
+#[cfg(test)]
+mod folder_resume_concurrent_test;
+#[cfg(test)]
+mod folder_resume_initial_test;
+#[cfg(all(test, target_os = "linux"))]
+mod folder_resume_measure_test;
+#[cfg(all(test, target_os = "linux"))]
+mod folder_resume_process_test;
 #[cfg(test)]
 mod resume_capacity_test;
 #[cfg(test)]

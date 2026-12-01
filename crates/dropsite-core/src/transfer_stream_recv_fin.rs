@@ -335,22 +335,6 @@ pub(crate) async fn cleanup_handle_async(
     }
 }
 
-pub(crate) async fn cleanup_staging_async(
-    shared: &Arc<RuntimeShared>,
-    root: Arc<ConfinedReceiveRoot>,
-    staging_key: String,
-) {
-    let key = staging_key.clone();
-    match tokio::task::spawn_blocking(move || root.cleanup_transfer_staging(&staging_key)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => record_staging_cleanup_error(shared, &key, e.to_string()).await,
-        Err(e) => {
-            record_staging_cleanup_error(shared, &key, format!("cleanup worker panicked: {e}"))
-                .await
-        }
-    }
-}
-
 pub(crate) async fn handle_terminal_or_bad_recv_msg(
     fsm: &mut ReceiverTransferFsm,
     msg: &TransferMessage,
