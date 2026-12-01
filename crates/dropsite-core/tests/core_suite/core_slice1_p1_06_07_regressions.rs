@@ -25,7 +25,7 @@ fn loopback_cfg() -> LanTransportConfig {
     }
 }
 
-struct BarrierFreeSpaceProvider {
+pub(super) struct BarrierFreeSpaceProvider {
     available: u64,
     calls: AtomicUsize,
     state: Mutex<(bool, bool)>, // (entered_second_call, released)
@@ -33,7 +33,7 @@ struct BarrierFreeSpaceProvider {
 }
 
 impl BarrierFreeSpaceProvider {
-    fn new(available: u64) -> Self {
+    pub(super) fn new(available: u64) -> Self {
         Self {
             available,
             calls: AtomicUsize::new(0),
@@ -42,7 +42,7 @@ impl BarrierFreeSpaceProvider {
         }
     }
 
-    fn wait_entered(&self, timeout: Duration) -> bool {
+    pub(super) fn wait_entered(&self, timeout: Duration) -> bool {
         let guard = self.state.lock().unwrap();
         let (guard, _) = self
             .cv
@@ -51,7 +51,7 @@ impl BarrierFreeSpaceProvider {
         guard.0
     }
 
-    fn release(&self) {
+    pub(super) fn release(&self) {
         let mut guard = self.state.lock().unwrap();
         guard.1 = true;
         self.cv.notify_all();

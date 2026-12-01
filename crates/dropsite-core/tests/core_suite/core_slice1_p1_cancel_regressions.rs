@@ -15,6 +15,8 @@ use dropsite_protocol::{
 };
 use dropsite_transport::{ConnectionTicket, InterfacePolicy, IrohEndpoint, LanTransportConfig};
 
+use super::core_slice1_p1_06_07_regressions::BarrierFreeSpaceProvider;
+
 fn loopback_cfg() -> LanTransportConfig {
     LanTransportConfig {
         enable_mdns: false,
@@ -51,6 +53,7 @@ async fn test_p1_01_revocation_between_consent_and_activation_prevents_accept() 
         Arc::new(FileTrustStore::ephemeral()),
     );
     trust_pair(&id_a, &trust_a, &id_b, &trust_b);
+    let free_space = Arc::new(BarrierFreeSpaceProvider::new(u64::MAX));
 
     let core_b = start_core_with_config(
         id_b,
@@ -58,6 +61,7 @@ async fn test_p1_01_revocation_between_consent_and_activation_prevents_accept() 
         CoreConfig {
             transport: loopback_cfg(),
             receive_dir: Some(recv_dir.path().to_path_buf()),
+            free_space: Some(free_space.clone()),
             advertise_single_file_transfer: true,
             transfer_budgets: TransferBudgetConfig {
                 min_free_space_bytes: 1024,
@@ -102,9 +106,6 @@ async fn test_p1_01_revocation_between_consent_and_activation_prevents_accept() 
     .unwrap();
     let lid = wait_offer_id(&mut ev_b).await;
 
-    // Directly revoke in the underlying TrustStore right before consent acceptance fires
-    // (simulating the exact race between consent delivery and post-consent activation!).
-    assert!(trust_b.revoke_device(&dev_a).unwrap());
     assert!(
         core_b
             .send(
@@ -117,6 +118,17 @@ async fn test_p1_01_revocation_between_consent_and_activation_prevents_accept() 
             .await
             .accepted
     );
+    // Pause post-consent activation before its authorization check, then revoke
+    // directly in the store, independently of the core's trust command.
+    let barrier = free_space.clone();
+    assert!(
+        tokio::task::spawn_blocking(move || barrier.wait_entered(Duration::from_secs(3)))
+            .await
+            .unwrap(),
+        "post-consent free-space check did not start"
+    );
+    assert!(trust_b.revoke_device(&dev_a).unwrap());
+    free_space.release();
 
     let rep: TransferMessage = read_cbor_frame(&mut r, MAX_CONTROL_FRAME_BYTES)
         .await
