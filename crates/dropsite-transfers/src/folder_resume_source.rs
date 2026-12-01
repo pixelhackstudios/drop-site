@@ -214,7 +214,9 @@ mod tests {
     use dropsite_identity::{FileTrustStore, LocalIdentity, TrustStore, TrustedDeviceRecord};
     use dropsite_protocol::folder_resume::{FolderResumeCommitment, FolderResumeId};
     use dropsite_protocol::{BAO_CHUNK_GROUP_LOG, FolderOffer, PROTOCOL_VERSION_V2, TransferId};
-    use std::fs::{File, FileTimes};
+    #[cfg(not(windows))]
+    use std::fs::File;
+    use std::fs::FileTimes;
 
     use crate::{OsFreeSpaceProvider, SenderResumeStore};
 
@@ -300,10 +302,24 @@ mod tests {
         let dir_mtime = std::fs::metadata(&source).unwrap().modified().unwrap();
         let file_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let restore_time = |path: &Path, mtime| {
-            File::open(path)
-                .unwrap()
-                .set_times(FileTimes::new().set_modified(mtime))
+            #[cfg(windows)]
+            let file = {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES,
+                };
+
+                std::fs::OpenOptions::new()
+                    .access_mode(FILE_WRITE_ATTRIBUTES)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                    .open(path)
+                    .unwrap()
+            };
+            #[cfg(not(windows))]
+            let file = File::open(path).unwrap();
+            file.set_times(FileTimes::new().set_modified(mtime))
                 .unwrap();
+            assert_eq!(std::fs::metadata(path).unwrap().modified().unwrap(), mtime);
         };
         let expect_manifest_change = || {
             assert!(matches!(
