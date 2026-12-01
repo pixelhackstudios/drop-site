@@ -1,12 +1,42 @@
 # M1.4 Slice 1 acceptance inventory
 
-Status: release-activated candidate
-`780b4ee7109c67ca39a3390bb988834b873e0a46` passed local gates, a normal
-release-binary interrupt, restart and retry, and three-platform production CI
-([run 46211670816](https://github.com/pixelhackstudios/drop-site/actions/runs/46211670816):
-210 Linux, 207 Windows and 208 macOS passing test executions). The engineering
-baseline before activation, `7a3863e`, was accepted by independent review.
-Slice 1 closes on independent acceptance of `780b4ee`.
+Status: **accepted and closed** by independent review on 2026-11-30. Accepted
+production candidate `780b4ee7109c67ca39a3390bb988834b873e0a46`; repository
+baseline at acceptance `8af21a4bf914df643155cf550a914151e16fb68d`
+(documentation only on top of `780b4ee`). Native production CI
+[run 46211670816](https://github.com/pixelhackstudios/drop-site/actions/runs/46211670816)
+passed governance, Ubuntu, Windows and macOS: 210 Linux, 207 Windows and 208
+macOS passing test executions, independently counted. This document is now a
+closed historical record; Slice 2 work is tracked separately.
+
+## Independent acceptance
+
+The review inspected the repository history, the complete release-activation
+diff, the relevant implementation, Cargo manifests, governance checks, this
+inventory and the native CI logs, and confirmed execution of the critical
+regressions on all three platforms. It accepted the stalled-EOF correction,
+production capability activation, test-hook feature isolation, repository
+doctrine compliance and this inventory. The normal release-binary
+interruption, restart and exact missing-payload repair satisfies the final
+functional requirement. It identified no open Slice 1 blocking findings and
+requested no further Slice 1 implementation, optimization or refactoring.
+
+The release-binary experiment, historical interoperability, offline namespace
+measurements and benchmarks are reported local evidence the review did not
+rerun. The acceptance is not an exhaustive security audit.
+
+Accepted residual limitations, explicitly unverified: physical power-loss
+safety on every platform (the Windows rollback class in `SECURITY.md` is
+accepted for this milestone under owner decision D2), interactive macOS LAN
+discovery, offline and egress verification on Windows and macOS, and
+historical interoperability in CI.
+
+Carried into M1.4 Slice 2: the mandatory folder publication authorization
+correction (see "Mandatory Slice 2 work"), and a reminder to reuse the Slice 1
+resume primitives through deliberate module boundaries rather than extending
+modules already near the 500-line threshold (`file_resume_wire.rs` 482,
+`transfer_stream_recv.rs` 480, `transfer_inbound.rs` 464,
+`resume_checkpoint.rs` 456, `folder_stream_recv_fin.rs` 451).
 
 This inventory applies the corrective directive and independent review alongside
 [the approved spike contract](../spikes/transfer-resume/README.md), the
